@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>金颜 · 爆款颜值视频复刻工作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Mira Left Sidebar -->
+    <aside class="sidebar">
+      <div>
+        <a class="brand" href="#">
+          <span class="brand-icon">金</span>
+          <strong>金颜</strong>
+        </a>
+        <p class="nav-label">工作空间</p>
+        <nav class="nav">
+          <a href="#" class="active"><span>＋</span>爆款复刻</a>
+          <a href="#"><span>▤</span>爆款库</a>
+          <a href="#"><span>◷</span>任务记录</a>
+          <a href="#"><span>♙</span>我的人物</a>
+          <a href="#"><span>▦</span>场景库</a>
+        </nav>
+      </div>
+      <div class="sidebar-foot">金颜 Agent · by mira</div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-col">
+      <header class="header">
+        <div class="header-left">
+          <p>「复刻爆款颜值视频，让人人都能拍出颜值大片」</p>
+          <span>爆款复刻</span>
+        </div>
+        <a class="header-right" href="#runsStrip">任务记录 (<span id="runCount">0</span>)</a>
+      </header>
+
+      <main class="content">
+        <div class="intro">
+          <p class="eyebrow">JINYAN AGENT / BY MIRA</p>
+          <h1>复刻爆款颜值，人人都能拍大片。</h1>
+          <p>选一条心仪的爆款颜值视频，一键替换你的脸、身材、穿搭与场景，轻松拍出同款氛围感大片。</p>
+        </div>
+
+        <!-- 3 Required Cards (Mira Native) -->
+        <section class="asset-grid">
+          <!-- 01 参考视频 -->
+          <article class="asset-entry">
+            <div class="asset-heading">
+              <span class="num">01</span>
+              <h3>爆款参考视频</h3>
+              <small>必填 · 复刻运镜与氛围</small>
+            </div>
+
+            <label class="asset-picker" id="videoPicker">
+              <div class="asset-empty" id="videoEmpty">
+                <b>＋</b>
+                <strong>上传参考视频</strong>
+                <small>或下方粘贴小红书 / 抖音链接</small>
+              </div>
+              <div id="videoFilled" style="display:none;width:100%;text-align:left;">
+                <div class="breakdown-title">
+                  <span id="videoTitle">二世谷雪夜氛围感·一镜到底</span>
+                  <span class="tag" id="videoTypeTag">单人氛围感</span>
+                </div>
+                <p class="field-hint" id="videoMeta">12 秒 · 小红书链接已解析</p>
+              </div>
+              <input type="file" id="videoFileInput" accept="video/*" hidden />
+            </label>
+
+            <div class="inline-url-box">
+              <input type="text" class="input" id="videoUrlInput" placeholder="粘贴小红书 / 抖音链接或分享文案" />
+              <button type="button" class="btn-secondary" id="importUrlBtn">导入</button>
+            </div>
+
+            <div class="asset-footer">
+              <span>示例快速填入：</span>
+              <div>
+                <button type="button" class="link-btn" id="demoAtmosBtn">氛围感</button>
+                <button type="button" class="link-btn" id="demoTransBtn">转场变装</button>
+              </div>
+            </div>
+            <p class="field-hint warn" id="transitionHint" style="display:none;">
+              检测到转场/变装镜头，提交时将自动按转场帧拆段生成。
+            </p>
+          </article>
+
+          <!-- 02 衣服参考图（自动拆搭配图 + 折叠身材设置） -->
+          <article class="asset-entry">
+            <div class="asset-heading">
+              <span class="num">02</span>
+              <h3>穿搭与身材</h3>
+              <small>必填 · 自动拆成搭配图</small>
+            </div>
+
+            <label class="asset-picker filled" id="clothingPicker">
+              <div class="breakdown-box">
+                <div class="breakdown-title">
+                  <span id="garmentTitle">修身双板滑雪穿搭组</span>
+                  <span class="tag">已自动拆搭配图</span>
+                </div>
+                <div class="breakdown-chips" id="garmentParts"></div>
+                <p class="field-hint" style="margin-top:8px;">不限品牌 · 上传任意穿搭图，自动去头/去长发遮挡拆成平铺搭配图</p>
+              </div>
+              <input type="file" id="garmentFileInput" accept="image/*" hidden />
+            </label>
+
+            <div class="asset-footer">
+              <span>点击卡片上传新穿搭图</span>
+              <button type="button" class="link-btn" id="cycleGarmentBtn">切换示例穿搭</button>
+            </div>
+
+            <!-- Compact Collapsible Body Drawer (Optional) -->
+            <details class="mira-details body-mini-drawer" id="bodyDrawer">
+              <summary>
+                <span>身材设置（合衣用）</span>
+                <span class="summary-state" id="bodySummaryText">默认 · 沙漏 168cm / 49kg</span>
+              </summary>
+              <div class="details-body">
+                <div class="body-mini-grid">
+                  <canvas id="miniMannequinCanvas" width="112" height="158"></canvas>
+                  <div>
+                    <div class="preset-pills" id="bodyPresetPills"></div>
+                    <div class="mini-slider">
+                      <label>身高 <strong id="lblHeight">168 cm</strong></label>
+                      <input type="range" id="slHeight" min="150" max="182" value="168" />
+                    </div>
+                    <div class="mini-slider" style="margin-bottom:0;">
+                      <label>体重 <strong id="lblWeight">49 kg</strong></label>
+                      <input type="range" id="slWeight" min="38" max="68" value="49" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </article>
+
+          <!-- 03 人物参考（三视图资产库） -->
+          <article class="asset-entry">
+            <div class="asset-heading">
+              <span class="num">03</span>
+              <h3>人物颜值</h3>
+              <small>必填 · 三视图锁脸 ✓</small>
+            </div>
+
+            <div class="asset-picker filled" id="personPicker">
+              <div class="breakdown-box">
+                <div class="breakdown-title">
+                  <span id="charTitle">金颜 · 齐刘海温柔纯欲</span>
+                  <span class="tag">三视图已就绪</span>
+                </div>
+                <div class="breakdown-chips">
+                  <span class="part-chip">正面特写</span>
+                  <span class="part-chip">45° 侧颜</span>
+                  <span class="part-chip">后脑发际</span>
+                </div>
+                <p class="field-hint" id="charDesc" style="margin-top:8px;">高可得性温柔纯欲风，锁定资产发型防漂移。</p>
+              </div>
+            </div>
+
+            <select class="select" id="charSelect" aria-label="从人物库选择"></select>
+
+            <div class="asset-footer">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="chkLockHair" checked />
+                锁定资产发型
+              </label>
+              <button type="button" class="link-btn">管理人物库 ↗</button>
+            </div>
+          </article>
+        </section>
+
+        <!-- Collapsible Optional Adjustments (Mira Native Pattern) -->
+        <section class="optional-group" aria-label="可选调整">
+          <!-- 场景设置（库 + 入库） -->
+          <details class="mira-details" id="sceneDetails">
+            <summary>
+              <span>场景设置（场景库 +）</span>
+              <span class="summary-state" id="sceneStateText">保留原视频场景</span>
+            </summary>
+            <div class="details-body">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+                  <input type="checkbox" id="chkEnableScene" />
+                  更换场景（关闭时保留原视频场景）
+                </label>
+                <label class="btn-secondary" style="cursor:pointer;">
+                  ＋ 上传新场景并清洗入库
+                  <input type="file" id="addSceneFile" accept="image/*" hidden />
+                </label>
+              </div>
+
+              <div id="sceneLibraryWrap" style="display:none;">
+                <div class="library-grid" id="sceneLibraryGrid"></div>
+              </div>
+            </div>
+          </details>
+
+          <!-- 姿势参考 · PoseAtlas（非必选 · 结合场地推荐） -->
+          <details class="mira-details" id="poseDetails">
+            <summary>
+              <span>姿势参考 · PoseAtlas</span>
+              <span class="summary-state" id="poseStateText">可选 · 跟随原视频动作</span>
+            </summary>
+            <div class="details-body">
+              <div class="pose-top-bar">
+                <div class="seg-tabs" id="poseModeTabs">
+                  <button type="button" class="seg-btn active" data-mode="none">跟随原视频（不选）</button>
+                  <button type="button" class="seg-btn" data-mode="static">静态参考 / 起始姿</button>
+                  <button type="button" class="seg-btn" data-mode="dynamic">动态动作 (起→止)</button>
+                </div>
+                <span class="field-hint" id="poseSceneHint">全部姿势均可任选 · 自动结合场景标注推荐</span>
+              </div>
+
+              <div id="posePickerArea" style="display:none;">
+                <!-- Dynamic Controls -->
+                <div class="dynamic-bar" id="dynamicBar" style="display:none;">
+                  <button type="button" class="btn-secondary" id="playPauseBtn">⏸ 暂停</button>
+                  <button type="button" class="pill-btn active" id="slotStartBtn">起始：<span id="slotStartLbl">PA-089</span></button>
+                  <span>→</span>
+                  <button type="button" class="pill-btn" id="slotEndBtn">结束：<span id="slotEndLbl">PA-014</span></button>
+                  <input type="range" id="timelineSlider" min="0" max="100" value="0" style="flex:1;min-width:110px;accent-color:#8e789f;" />
+                </div>
+
+                <div class="pose-layout">
+                  <canvas id="posePreviewCanvas" width="180" height="230"></canvas>
+                  <div>
+                    <div class="preset-pills" id="poseFilterPills"></div>
+                    <div class="pose-cards" id="poseCardsGrid"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- 更多搭配 -->
+          <details class="mira-details" id="accDetails">
+            <summary>
+              <span>更多搭配</span>
+              <span class="summary-state" id="accStateText">可选</span>
+            </summary>
+            <div class="details-body">
+              <div class="acc-row" id="accRow"></div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Bottom Compact Generation Bar (Mira Native) -->
+        <section class="generation-bar">
+          <div class="gen-controls">
+            <select id="modelSelect">
+              <option>Seedance 2.0</option>
+              <option>Seedance 2.5</option>
+            </select>
+            <select id="durationSelect">
+              <option>10 秒</option>
+              <option>15 秒</option>
+              <option>5 秒</option>
+            </select>
+            <label>
+              <input type="checkbox" id="chkSilent" checked />
+              无声生成（防音乐版权）
+            </label>
+            <label>
+              <input type="checkbox" id="chkGrain" checked />
+              胶片颗粒柔化
+            </label>
+          </div>
+          <button type="button" class="btn-submit" id="submitBtn">开始生成</button>
+        </section>
+
+        <!-- Lightweight Recent Runs -->
+        <section class="runs-strip" id="runsStrip"></section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
