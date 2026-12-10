@@ -390,6 +390,7 @@ export function mountGeneration(readForm) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           bucket: byId('tosBucket').value.trim(),
+          region: byId('tosRegion').value,
           access: byId('tosAccess').value.trim(),
           secret: byId('tosSecret').value.trim(),
           token: byId('tosToken').value.trim(),
