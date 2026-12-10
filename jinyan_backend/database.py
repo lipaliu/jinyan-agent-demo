@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -20,6 +20,30 @@ def apply_schema(db, schema):
     for statement in schema.split(";"):
         if statement.strip():
             db.execute(statement)
+
+
+def upgrade_followup(db):
+    db.execute("ALTER TABLE model_point_rates ADD COLUMN pricing TEXT NOT NULL DEFAULT '{}'")
+    db.execute("ALTER TABLE job_point_records ADD COLUMN quote_snapshot TEXT")
+    apply_schema(db, """
+        CREATE TABLE video_previews (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id), state TEXT NOT NULL,
+            updated_at REAL NOT NULL, error TEXT
+        );
+        CREATE TABLE worker_status (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance TEXT NOT NULL,
+            revision TEXT NOT NULL, updated_at REAL NOT NULL, capabilities TEXT NOT NULL
+        );
+        CREATE TABLE hold_assignments (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id), reviewer TEXT REFERENCES users(id),
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE reference_checks (
+            owner_id TEXT NOT NULL, url_hash TEXT NOT NULL, metadata TEXT NOT NULL,
+            expires_at REAL NOT NULL, PRIMARY KEY(owner_id,url_hash)
+        );
+        CREATE INDEX image_history_order ON image_jobs(owner_id,created_at DESC,id DESC);
+    """)
 
 
 def upgrade_wallet(db, schema):
@@ -163,7 +187,7 @@ def check_database(path):
             "users", "sessions", "jobs", "assets", "service_secrets", "operations", "points_ledger",
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
-            "provider_submit_gates", "image_jobs",
+            "provider_submit_gates", "image_jobs", "video_previews", "worker_status", "hold_assignments", "reference_checks",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {

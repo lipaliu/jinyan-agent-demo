@@ -38,13 +38,34 @@ export async function recoverSubmission(payload) {
   }
 }
 
-export async function upload(file, kind) {
+export async function upload(file, kind, { signal, progress } = {}) {
   const cached = recentUploads.get(file);
   if (cached?.kind === kind) return cached.request;
   const data = new FormData();
   data.append('kind', kind);
   data.append('file', file);
-  const request = api('/api/assets', { method: 'POST', body: data })
+  const transport = progress ? new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    if (signal?.aborted) {
+      reject(new DOMException('上传已取消', 'AbortError'));
+      return;
+    }
+    xhr.open('POST', '/api/assets');
+    xhr.responseType = 'json';
+    xhr.timeout = 180000;
+    xhr.upload.onprogress = event => { if (event.lengthComputable) progress(event.loaded, event.total); };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.id) resolve(xhr.response);
+      else reject(new ApiError(xhr.response?.error || '上传响应异常。', xhr.status, xhr.getResponseHeader('X-Request-Id')));
+    };
+    xhr.onerror = xhr.ontimeout = () => reject(new ApiError('上传连接中断或超时。', 0));
+    xhr.onabort = () => reject(new DOMException('上传已取消', 'AbortError'));
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort);
+    signal?.addEventListener('abort', abort, { once: true });
+    xhr.send(data);
+  }) : api('/api/assets', { method: 'POST', body: data, signal });
+  const request = transport
     .then(asset => ({ upload_id: asset.id }));
   recentUploads.set(file, { kind, request });
   try {
@@ -143,6 +164,59 @@ export function addPreviewError(video, host) {
   host.append(hint);
   video.addEventListener('error', () => { hint.hidden = false; });
   video.addEventListener('loadedmetadata', () => { hint.hidden = true; });
+}
+
+export function wireVideoPreview(host, video, job) {
+  let attempt = 0;
+  let timer;
+  const hint = el('p', 'field-hint');
+  hint.setAttribute('role', 'status');
+  host.append(hint);
+  const retry = el('button', 'btn-secondary', '生成兼容预览');
+  retry.type = 'button';
+  retry.hidden = true;
+  host.append(retry);
+  async function load(method, compat, current) {
+    try {
+      const path = '/api/jobs/' + job.id + '/preview' + (compat ? '?compat=1' : '');
+      const result = await api(path, { method });
+      if (current !== attempt || !host.open || !host.isConnected) return;
+      if (result.state === 'ready') {
+        hint.textContent = '';
+        video.src = result.url;
+      } else if (result.state === 'failed') {
+        hint.textContent = result.error;
+        retry.hidden = false;
+      } else {
+        hint.textContent = '正在准备兼容预览…';
+        timer = setTimeout(() => void load('GET', compat, current), 1300);
+      }
+    } catch (error) {
+      if (current === attempt) {
+        hint.textContent = error.message;
+        retry.hidden = false;
+      }
+    }
+  }
+  const start = compat => {
+    clearTimeout(timer);
+    retry.hidden = true;
+    hint.textContent = '正在读取成片…';
+    void load('POST', compat, ++attempt);
+  };
+  retry.onclick = () => start(true);
+  video.addEventListener('error', () => {
+    hint.textContent = '浏览器无法播放此文件。可生成兼容预览或下载原片。';
+    retry.hidden = false;
+  });
+  host.addEventListener('toggle', () => {
+    if (host.open && !video.getAttribute('src')) start(false);
+    if (!host.open) {
+      ++attempt;
+      clearTimeout(timer);
+      video.pause();
+    }
+  });
 }
 
 function stamp(seconds) {
@@ -277,6 +351,21 @@ function jobElement(job, onAction, canReconcile) {
     confirm.type = 'button';
     confirm.hidden = true;
     repeat.append(preview, quote, confirm);
+    const edit = el('button', 'btn-secondary', '载入原参数编辑');
+    const editStatus = el('p', 'field-hint warn');
+    editStatus.setAttribute('role', 'status');
+    edit.type = 'button';
+    edit.addEventListener('click', async () => {
+      edit.disabled = true;
+      editStatus.textContent = '';
+      try {
+        await onAction(job.id, 'repeat-edit');
+      } catch (error) {
+        editStatus.textContent = error.message;
+      } finally {
+        edit.disabled = false;
+      }
+    });
     let draft, attempt = 0;
     repeat.addEventListener('toggle', async () => {
       if (!repeat.open) return;
@@ -306,7 +395,7 @@ function jobElement(job, onAction, canReconcile) {
         confirm.disabled = false;
       }
     });
-    detail.append(repeat);
+    detail.append(edit, editStatus, repeat);
   }
 
   if (job.video_url) {
@@ -317,9 +406,8 @@ function jobElement(job, onAction, canReconcile) {
     video.preload = 'none';
     video.controls = true;
     video.playsInline = true;
-    video.src = job.video_url;
     preview.append(video);
-    addPreviewError(video, preview);
+    wireVideoPreview(preview, video, job);
     const link = el('a', 'link-btn', '下载 MP4');
     link.href = job.download_url;
     actions.append(preview, link);
@@ -335,8 +423,11 @@ function jobElement(job, onAction, canReconcile) {
   return item;
 }
 
-export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
+export function mountGeneration(readForm, { hasVideo, onConfig, onReady, editOriginal }) {
   let config = null;
+  let uploadController;
+  const cancelUpload = byId('cancelReferenceUpload');
+  cancelUpload.onclick = () => uploadController?.abort();
   let busy = false;
   let pending = null;
   let pendingKey = 'jinyan-pending-job';
@@ -412,8 +503,8 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   review.addEventListener('toggle', updateReview);
   document.addEventListener('input', updateReview);
 
-  function quoteKey({ model, duration, resolution, ratio } = readVideoOptions()) {
-    return [model, duration, resolution, ratio].join('|');
+  function quoteKey({ model, duration, resolution, ratio, audio = !byId('chkSilent').checked } = readVideoOptions()) {
+    return [model, duration, resolution, ratio, audio].join('|');
   }
 
   function showOutputHint() {
@@ -427,7 +518,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     }
     const codecHint = resolution === '4k' || model === 'seedance-2.5' && resolution === '1080p';
     hint.hidden = !codecHint;
-    hint.textContent = codecHint ? '高清成片可能采用 HEVC 编码。预览失败时可下载原文件。' : '';
+    hint.textContent = codecHint ? '高清成片会按需生成浏览器兼容预览。可另行下载原片。' : '';
   }
 
   async function refreshQuote() {
@@ -436,7 +527,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     const selection = readVideoOptions();
     const key = quoteKey(selection);
     try {
-      const quote = await api('/api/account/points-quote?' + new URLSearchParams(selection));
+      const quote = await api('/api/account/points-quote?' + new URLSearchParams({ ...selection, audio: !byId('chkSilent').checked }));
       if (attempt !== quoteRequest || quoteKey() !== key) return;
       priceQuote = { ...quote, key };
       quoteBanner.hidden = false;
@@ -540,15 +631,18 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   }
 
   async function runAction(id, action, taskId) {
+    if (action === 'repeat-edit') {
+      const { spec } = await api('/api/jobs/' + id + '/repeat-spec');
+      await editOriginal(spec);
+      return;
+    }
     if (action === 'repeat-preview') {
       const { spec } = await api('/api/jobs/' + id + '/repeat-spec');
       if (!config?.generation_ready || config.paused || !config.models.includes(spec.model)) {
         throw new Error('当前生成渠道或原模型不可用，请在复刻面板重新确认。');
       }
       if (!config.managed) return { spec, note: '会提交一条新的供应商任务。' };
-      const options = { model: spec.model, duration: spec.duration,
-        resolution: spec.resolution || '720p', ratio: spec.ratio || '9:16' };
-      const quote = await api('/api/account/points-quote?' + new URLSearchParams(options));
+      const quote = await quoteFor(spec);
       if (!quote.allowed) throw new Error(quote.blocked_reason);
       const note = quote.account_type === 'external' ? '交付后预计扣除 ' + quote.points + ' 积分。'
         : quote.enabled ? '内部用量预计记账 ' + quote.points + ' 积分。' : '内部账号当前未启用积分规则。';
@@ -713,7 +807,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     const relay = config.generation_provider === 'toapis';
     if (!video) throw new Error(relay ? '请上传参考视频或使用 HTTPS 视频文件直链。'
       : '请上传参考视频，或填写 HTTPS 直链、方舟素材 ID。');
-    if ((video.file || video.white_job_id) && !config.local_video_ready) {
+    if ((video.file || video.white_job_id || video.upload_id) && !config.local_video_ready) {
       throw new Error(relay ? 'ToAPIs 素材上传暂未可用，请联系管理员。' : '本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
     }
     if (relay && video.asset_id) throw new Error('请用文件或 HTTPS 直链作为 ToAPIs 参考视频。');
@@ -724,10 +818,9 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       throw new Error('ToAPIs 本地参考视频不得超过 50 MB。');
     }
     const key = quoteKey(spec);
-    if (config.managed && (priceQuote?.key !== key || !priceQuote.allowed)) await refreshQuote();
+    if (config.managed && priceQuote?.key !== key) await refreshQuote();
     if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
-    if (config.managed && !priceQuote.allowed) throw new Error(priceQuote.blocked_reason);
-    const pointsRate = config.managed ? confirmedQuote(priceQuote) : {};
+    if (config.managed && !priceQuote.allowed && !priceQuote.needs_reference) throw new Error(priceQuote.blocked_reason);
     if (video.share_url && !config.share_links_ready) {
       throw new Error('分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。');
     }
@@ -743,21 +836,37 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     if (!relay) for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
     if (startFile) references.pose = await uploadReference(startFile, 'image', '起始姿势');
     if (endFile) references.pose_end = await uploadReference(endFile, 'image', '结束姿势');
-    return { ...spec, ...pointsRate, references, request_id: crypto.randomUUID() };
+    uploadController.signal.throwIfAborted();
+    const payload = { ...spec, references, request_id: crypto.randomUUID() };
+    if (!config.managed) return payload;
+    const estimate = priceQuote;
+    const quote = estimate.advanced_pricing ? await quoteFor(payload, uploadController.signal) : estimate;
+    uploadController.signal.throwIfAborted();
+    if (!quote.allowed) throw new Error(quote.blocked_reason);
+    if (estimate.advanced_pricing) {
+      const { output, audio, reference } = quote.breakdown;
+      const label = `生成 ${output} + 音频 ${audio} + 参考 ${reference}，共 ${quote.points} 积分。`;
+      quoteBanner.textContent = label;
+      if (!window.confirm(label + ' 确认后提交任务？')) throw new DOMException('已取消提交。', 'AbortError');
+    }
+    return { ...payload, ...confirmedQuote(quote) };
   }
 
-  const uploadedFiles = new WeakMap();
+  function quoteFor(payload, signal) {
+    return api('/api/jobs/quote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ ...payload, request_id: payload.request_id || crypto.randomUUID() }) });
+  }
+
   async function uploadReference(file, kind, label) {
-    const previous = uploadedFiles.get(file);
-    if (previous) return previous;
+    uploadController.signal.throwIfAborted();
     report('正在上传' + label + '…');
     try {
-      const reference = await upload(file, kind);
-      uploadedFiles.set(file, reference);
-      return reference;
+      return await upload(file, kind, { signal: uploadController.signal, progress: (loaded, total) => {
+        report(`正在上传${label} · ${Math.floor(loaded * 100 / total)}% · ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MiB`);
+      } });
     } catch (error) {
-      error.message = label + '：' + error.message;
-      throw error;
+      if (error.name === 'AbortError') throw error;
+      throw new ApiError(label + '：' + error.message, error.status, error.requestId);
     }
   }
 
@@ -777,7 +886,11 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       let job;
       if (!pending) {
         report('正在核验并上传参考素材…');
+        uploadController = new AbortController();
+        cancelUpload.hidden = false;
         savePending(await makeRequest());
+        uploadController = null;
+        cancelUpload.hidden = true;
       } else {
         report('正在用原单号查询上次提交…');
         job = await recoverSubmission(pending);
@@ -798,13 +911,16 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     } catch (error) {
       if (error.requestId && [400, 402, 403, 409, 413, 422, 429].includes(error.status)) savePending(null);
       if (error.status === 402 || error.status === 409) void refreshQuote();
-      report(error.message + (pending ? ' 可点「重查上次提交」核对原单。' : ''), true);
+      report(uploadController?.signal.aborted ? '已取消素材上传。'
+        : error.message + (pending ? ' 可点「重查上次提交」核对原单。' : ''), error.name !== 'AbortError');
       if (error.requestId && config.managed) {
         feedbackLink.href = '/account?request_id=' + encodeURIComponent(error.requestId) + '#account-feedback';
         feedbackLink.hidden = false;
       }
       if (!error.status && /视频|分享链接/.test(error.message)) highlightVideo(error.message);
     } finally {
+      uploadController = null;
+      cancelUpload.hidden = true;
       busy = false;
       updateButton();
     }
@@ -870,6 +986,25 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     if (formReady) void refreshQuote();
   }
   window.addEventListener('generation-controls', selectionChanged);
+  byId('chkSilent').addEventListener('change', selectionChanged);
+  byId('checkVideoReference').onclick = async (event) => {
+    const button = event.currentTarget;
+    const status = byId('videoPreflight');
+    button.disabled = true;
+    status.textContent = '正在核验参考视频…';
+    try {
+      const { video, spec } = readForm();
+      if (!video || video.file) throw new Error('请选择视频直链或已归档白模。上传视频会在提交前核验。');
+      const result = await api('/api/references/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video, model: spec.model }) });
+      const m = result.metadata;
+      status.textContent = result.verified ? `已核验 · ${m.width} × ${m.height} · ${m.duration.toFixed(2)} 秒 · ${m.codec}` : result.note;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
   byId('modelSelect').addEventListener('input', () => applyVideoOptions(config));
   for (const id of Object.values(videoFields)) byId(id).addEventListener('change', selectionChanged);
   historyMore.addEventListener('click', () => refreshHistory(true));

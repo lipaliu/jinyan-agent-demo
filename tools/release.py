@@ -154,6 +154,15 @@ def rollback_check(data, backup):
             "storage": storage_inventory(data)}
 
 
+def acceptance(bundle_path, install, data, backup, web, public, expected=None, *, white_model=False):
+    package = verify_bundle(bundle_path, expected)
+    revision = package["revision"]
+    return {"bundle": package, "host": check_host(install, data, backup, revision),
+            "web": smoke(web, expected=revision, white_model=white_model),
+            "public": smoke(public, expected=revision, white_model=white_model),
+            "rollback": rollback_check(data, backup)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -176,6 +185,20 @@ def main():
     rollback = modes.add_parser("rollback-check")
     rollback.add_argument("data", type=Path)
     rollback.add_argument("backup", type=Path)
+    accept = modes.add_parser("acceptance")
+    for argument in ("bundle", "install", "data", "backup"):
+        accept.add_argument(argument, type=Path)
+    accept.add_argument("--web", required=True)
+    accept.add_argument("--public", required=True)
+    accept.add_argument("--revision")
+    accept.add_argument("--white-model", action="store_true")
+    maintenance = modes.add_parser("maintenance-plan")
+    maintenance.add_argument("data", type=Path)
+    maintenance.add_argument("backups", type=Path)
+    quarantine = modes.add_parser("quarantine-previews")
+    quarantine.add_argument("data", type=Path)
+    quarantine.add_argument("plan", type=Path)
+    quarantine.add_argument("destination", type=Path)
     args = parser.parse_args()
     commands = {
         "build": lambda: bundle(args.revision, args.target),
@@ -184,7 +207,15 @@ def main():
         "smoke": lambda: smoke(args.url, expected=args.revision, white_model=args.white_model),
         "check-host": lambda: check_host(args.install, args.data, args.backup, args.revision),
         "rollback-check": lambda: rollback_check(args.data, args.backup),
+        "acceptance": lambda: acceptance(args.bundle, args.install, args.data, args.backup,
+                                          args.web, args.public, args.revision, white_model=args.white_model),
     }
+    sys.path.insert(0, str(ROOT))
+    from jinyan_backend.operations import maintenance_plan, quarantine_previews
+    commands.update({
+        "maintenance-plan": lambda: maintenance_plan(args.data, args.backups),
+        "quarantine-previews": lambda: quarantine_previews(args.data, json.loads(args.plan.read_text(encoding="utf-8-sig")), args.destination),
+    })
     try:
         print(encoded(commands[args.mode]()).decode(), end="")
     except (ValueError, OSError, KeyError, BadZipFile, subprocess.CalledProcessError) as error:

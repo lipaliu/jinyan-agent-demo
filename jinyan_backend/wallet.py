@@ -1,10 +1,13 @@
 """Versioned video tariffs, task reservations and manually verified orders."""
 import json
+import hashlib
+import math
 import time
 from uuid import uuid4
 
 from .control import SettingsConflict, record_operation
 from .seedance import MODELS
+from .video_options import DEFAULT_RESOLUTION
 
 
 SCHEMA = """
@@ -76,22 +79,39 @@ def account_points(db, owner):
 
 def current_rate(db, model):
     row = db.execute("SELECT * FROM model_point_rates WHERE model=?", (model,)).fetchone()
-    return dict(row) if row else {"model": model, "points_per_second": 0, "enabled": 0, "revision": 0}
+    rate = dict(row) if row else {"model": model, "points_per_second": 0, "enabled": 0, "revision": 0}
+    rate["pricing"] = json.loads(rate.get("pricing", "{}"))
+    return rate
 
 
-def save_rate(store, model, points, enabled, revision, actor):
+def validate_pricing(pricing):
+    if not isinstance(pricing, dict) or pricing.keys() - {"resolutions", "audio_per_second", "reference_per_second"}:
+        raise ValueError("高级计费参数无效。")
+    resolutions = pricing.get("resolutions", {})
+    if not isinstance(resolutions, dict) or resolutions.keys() - {"480p", "720p", "1080p", "4k"}:
+        raise ValueError("分辨率计费参数无效。")
+    audio, reference = (pricing.get(key, 0) for key in ("audio_per_second", "reference_per_second"))
+    if any(type(value) is not int or not 0 <= value <= 100_000 for value in (*resolutions.values(), audio, reference)):
+        raise ValueError("积分费率必须为 0 至 100000 的整数。")
+    return {"resolutions": resolutions, "audio_per_second": audio, "reference_per_second": reference}
+
+
+def save_rate(store, model, points, enabled, revision, actor, *, pricing=None):
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         current = current_rate(db, model)
         if revision != current["revision"]:
             raise SettingsConflict("模型积分规则已更新，请刷新后再保存。")
+        pricing = current["pricing"] if pricing is None else validate_pricing(pricing)
         db.execute(
-            """INSERT INTO model_point_rates VALUES (?,?,?,?,?)
+            """INSERT INTO model_point_rates(model,points_per_second,enabled,revision,updated_at,pricing)
+               VALUES (?,?,?,?,?,?)
                ON CONFLICT(model) DO UPDATE SET points_per_second=excluded.points_per_second,
-               enabled=excluded.enabled,revision=excluded.revision,updated_at=excluded.updated_at""",
-            (model, points, enabled, revision + 1, time.time()),
+               enabled=excluded.enabled,revision=excluded.revision,updated_at=excluded.updated_at,pricing=excluded.pricing""",
+            (model, points, enabled, revision + 1, time.time(), json.dumps(pricing, sort_keys=True)),
         )
-        audit_event(db, actor, "model_point_rate", model, {"enabled": enabled, "points_per_second": points, "revision": revision + 1})
+        audit_event(db, actor, "model_point_rate", model, {"enabled": enabled, "points_per_second": points,
+                    "revision": revision + 1, "pricing": pricing})
         return current_rate(db, model)
 
 
@@ -100,27 +120,55 @@ def rates(store):
         return [current_rate(db, model) for model in MODELS]
 
 
-def quote(db, owner, model, duration):
+def reference_seconds(db, owner, video):
+    row = None
+    if ident := video.get("upload_id"):
+        row = db.execute("SELECT metadata FROM assets WHERE id=? AND owner_id=? AND kind='video'", (ident, owner)).fetchone()
+    elif ident := video.get("white_job_id"):
+        row = db.execute("SELECT result_metadata FROM jobs WHERE id=? AND owner_id=? AND state='succeeded'",
+                         (ident, owner)).fetchone()
+    elif url := video.get("url"):
+        digest = hashlib.sha256(url.encode()).hexdigest()
+        row = db.execute("SELECT metadata FROM reference_checks WHERE owner_id=? AND url_hash=? AND expires_at>?",
+                         (owner, digest, time.time())).fetchone()
+    value = json.loads(row[0]).get("duration") if row and row[0] else None
+    return math.ceil(value) if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 30 else None
+
+
+def quote(db, owner, model, duration, *, resolution=None, audio=False, input_seconds=None):
     rate = current_rate(db, model)
     user = db.execute("SELECT account_type FROM users WHERE id=?", (owner,)).fetchone()
     if not user:
         raise ValueError("账号不存在。")
     account_type = user["account_type"]
-    points = duration * rate["points_per_second"] if rate["enabled"] else 0
+    pricing = rate["pricing"]
+    per_second = pricing.get("resolutions", {}).get(resolution, rate["points_per_second"])
+    reference_rate = pricing.get("reference_per_second", 0)
+    breakdown = {"output": duration * per_second, "audio": duration * pricing.get("audio_per_second", 0) if audio else 0,
+                 "reference": (input_seconds or 0) * reference_rate} if rate["enabled"] else dict(output=0, audio=0, reference=0)
+    points = sum(breakdown.values())
+    needs_reference = bool(rate["enabled"] and reference_rate and input_seconds is None)
     balance = account_points(db, owner)
     blocked_reason = ""
-    if account_type == "external":
+    if needs_reference:
+        blocked_reason = "请先上传参考视频或预检受支持的直链，以核实参考时长。"
+    elif account_type == "external":
         if not rate["enabled"] or not points:
             blocked_reason = "管理员尚未为此模型启用外部用户计费。"
         elif balance["available"] < points:
             blocked_reason = "可用积分不足，请查看账户余额或联系管理员。"
     return {**balance, "enabled": bool(rate["enabled"]), "rate_revision": rate["revision"],
-            "points_per_second": rate["points_per_second"], "points": points, "account_type": account_type,
+            "points_per_second": per_second, "points": points, "account_type": account_type,
+            "breakdown": breakdown, "reference_seconds": input_seconds, "needs_reference": needs_reference,
+            "advanced_pricing": bool(pricing.get("resolutions") or pricing.get("audio_per_second") or reference_rate),
             "allowed": not blocked_reason, "blocked_reason": blocked_reason}
 
 
 def admit(db, job_id, owner, spec, expected=None, *, expected_points=None):
-    charge = quote(db, owner, spec["model"], spec["duration"])
+    resolution = spec.get("resolution", DEFAULT_RESOLUTION)
+    audio = spec.get("audio", False)
+    seconds = reference_seconds(db, owner, spec.get("references", {}).get("video", {}))
+    charge = quote(db, owner, spec["model"], spec["duration"], resolution=resolution, audio=audio, input_seconds=seconds)
     if expected is not None and expected != charge["rate_revision"]:
         raise SettingsConflict("模型积分规则已变化，请重新查看积分预估。")
     if expected_points is not None and expected_points != charge["points"]:
@@ -129,11 +177,16 @@ def admit(db, job_id, owner, spec, expected=None, *, expected_points=None):
         raise InsufficientPoints(charge["blocked_reason"])
     if charge["account_type"] == "external" and charge["points"] and expected is None:
         raise SettingsConflict("请先确认当前模型的积分报价。")
+    if charge["account_type"] == "external" and charge["advanced_pricing"] and charge["points"] and expected_points is None:
+        raise SettingsConflict("请先确认包含规格与参考时长的积分报价。")
     if charge["enabled"]:
         now = time.time()
-        db.execute("INSERT INTO job_point_records VALUES (?,?,?,?,?,?,?,'pending',?,?)",
+        snapshot = {key: charge[key] for key in ("points", "rate_revision", "breakdown", "reference_seconds")}
+        snapshot.update(resolution=resolution, audio=audio)
+        db.execute("""INSERT INTO job_point_records(job_id,owner_id,account_type,points,rate_revision,points_per_second,
+                      duration,state,created_at,updated_at,quote_snapshot) VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""",
                    (job_id, owner, charge["account_type"], charge["points"], charge["rate_revision"],
-                    charge["points_per_second"], spec["duration"], now, now))
+                    charge["points_per_second"], spec["duration"], now, now, json.dumps(snapshot)))
 
 
 def finish(db, job_id, job_state):

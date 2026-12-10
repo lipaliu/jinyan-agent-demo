@@ -50,6 +50,21 @@ class ImageJobs:
                              (owner, ident, ident, operation, operation)).fetchone()
         return self.view(row) if row else None
 
+    def history(self, owner, operation, state, offset, before=None):
+        stamp, ident = before or (None, None)
+        with self.store.connection() as db:
+            rows = db.execute("""SELECT j.*, a.name AS source_name FROM image_jobs j LEFT JOIN assets a
+                                  ON a.id=json_extract(j.spec,'$.assets[0]') AND a.owner_id IS j.owner_id
+                                  WHERE j.owner_id IS ? AND (?='' OR j.operation=?) AND (?='' OR j.state=?)
+                                  AND (? IS NULL OR (j.created_at,j.id)<(?,?))
+                                  ORDER BY j.created_at DESC,j.id DESC LIMIT 25 OFFSET ?""",
+                              (owner, operation, operation, state, state, stamp, stamp, ident, offset)).fetchall()
+        page = rows[:24]
+        last = page[-1] if len(rows) == 25 else None
+        return {"items": [dict(self.view(row), source_name=row["source_name"]) for row in page],
+                "next_offset": offset + 24 if last else None,
+                "next_cursor": f"{last['created_at']}_{last['id']}" if last else None}
+
     def path(self, ident):
         return self.results / (ident + ".jpg")
 

@@ -52,6 +52,17 @@
           <button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button>
         </div>
         <p id="draftIssues" class="field-hint warn" role="status" hidden></p>
+        <details id="historyText" class="workspace-note" hidden>
+          <summary>原任务描述</summary>
+          <div class="workspace-toolbar">
+            <label>穿搭 <input class="input" name="garment" maxlength="65"></label>
+            <label>人物 <input class="input" name="character" maxlength="65"></label>
+            <label>场景 <input class="input" name="scene" maxlength="65"></label>
+            <label>姿势 <input class="input" name="pose" maxlength="90"></label>
+            <label>动作细节 <textarea class="input" name="pose_guidance" maxlength="320"></textarea></label>
+          </div>
+          <button class="link-btn" id="clearHistoryText" type="button">使用当前面板的描述</button>
+        </details>
         <div id="appliedTemplate" class="workspace-note" hidden>
           <span id="appliedTemplateName"></span>
           <button type="button" class="link-btn" id="clearTemplate">清除模板</button>
@@ -88,6 +99,8 @@
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
             </div>
             <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
+            <button class="link-btn" id="checkVideoReference" type="button">预检视频直链</button>
+            <p class="field-hint" id="videoPreflight" role="status"></p>
             <p class="field-hint warn" id="videoValidation" hidden></p>
             <a class="link-btn" id="videoConnectionLink" href="/admin/settings#overview" hidden>查看视频渠道配置</a>
             <div class="white-model-controls">
@@ -396,6 +409,7 @@
             <p class="field-hint" id="outputHint" aria-live="polite" hidden></p>
           </div>
           <button type="button" class="btn-submit" id="submitBtn" aria-describedby="generationMessage videoValidation" disabled>开始生成</button>
+          <button type="button" class="btn-secondary" id="cancelReferenceUpload" hidden>取消素材上传</button>
           <p class="field-hint" id="pointsQuote" role="status" hidden></p>
           <p class="field-hint" id="generationMessage" role="status" tabindex="-1"></p>
           <a class="link-btn recent-job-link" id="recentJobLink" href="/history" data-route hidden>查看任务进度</a>
@@ -496,6 +510,17 @@
           <p class="field-hint" id="historyMessage" role="status"></p>
           <section class="runs-strip" id="runsStrip" aria-label="生成记录"></section>
           <button type="button" class="btn-secondary history-more" id="historyMore" hidden>更多任务</button>
+          <details class="run-item" id="imageHistory">
+            <summary>图片任务历史</summary>
+            <div class="workspace-toolbar">
+              <label>处理方式<select class="select" id="imageHistoryOperation"><option value="">全部方式</option><option value="flat-lay">衣服平铺</option><option value="scene-cleanup">场景去人</option><option value="try-on">体型试衣</option></select></label>
+              <label>状态<select class="select" id="imageHistoryState"><option value="">全部状态</option><option value="queued">等待</option><option value="running">处理中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="uncertain">待核对</option></select></label>
+              <button class="btn-secondary" id="imageHistoryRefresh" type="button">刷新图片任务</button>
+            </div>
+            <p class="field-hint" id="imageHistoryMessage" role="status"></p>
+            <div class="runs-strip" id="imageHistoryItems"></div>
+            <button type="button" class="btn-secondary" id="imageHistoryMore" hidden>更多图片任务</button>
+          </details>
         </section>
 
         <section id="sceneView" data-view="/scenes" tabindex="-1" hidden>

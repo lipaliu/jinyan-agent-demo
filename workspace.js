@@ -4,6 +4,9 @@ import { mountAtlas } from './atlas.js';
 import { mountSceneLibrary } from './scene-library.js';
 import { api, el, videoOptionsLabel } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
+import { mountImageHistory } from './media-history.js';
+
+mountImageHistory();
 
 const byId = (id) => document.getElementById(id);
 const panels = new Map([...document.querySelectorAll('[data-view]')].map((panel) => [panel.dataset.view, panel]));

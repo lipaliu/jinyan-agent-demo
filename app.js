@@ -8,13 +8,12 @@ import {
   ACCESSORIES,
   INITIAL_SCENES
 } from './data.js';
-import {
-  ParametricMannequinRenderer,
-  renderMiniPoseSvg
-} from './mannequin3d.js';
+import { renderMiniPoseSvg } from './pose-sketch.js';
+import { LazyMannequin, loadMannequin } from './lazy-mannequin.js';
 import { api, applyVideoOptions, mountGeneration, readVideoOptions } from './generation.js';
 import { bindWhiteModel } from './white-model.js';
 import { mountDraft } from './draft.js';
+import { historyTextFields, originalImage, snapshotDraft } from './creation-state.js';
 
 const SHARE_HOST = /(^|\.)(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.(com|cn)|kuaishou\.com|gifshow\.com)$/i;
 const UNSUPPORTED_SHARE_HOST = /(^|\.)(tiktok\.com|bilibili\.com)$/i;
@@ -44,6 +43,7 @@ const state = {
   body: { ...BODY_PRESETS[0] },
   charId: CHARACTERS[0].id,
   atlasPortrait: null,
+  historyText: null,
   sceneEnabled: false,
   scenes: [...INITIAL_SCENES],
   sceneId: INITIAL_SCENES[0].id,
@@ -59,12 +59,12 @@ const state = {
 };
 
 // Light Mira-themed mannequin canvases (body preview + PoseAtlas preview)
-const bodyMannequin = new ParametricMannequinRenderer(
+const bodyMannequin = new LazyMannequin(
   document.getElementById('miniMannequinCanvas')
 );
 bodyMannequin.setMode('clay');
 
-const poseMannequin = new ParametricMannequinRenderer(
+const poseMannequin = new LazyMannequin(
   document.getElementById('posePreviewCanvas'),
   (t) => {
     const sl = document.getElementById('timelineSlider');
@@ -524,7 +524,7 @@ function generationForm() {
   const characterDescription = characterReferences.character || (characterUrl && characterGroup) ? '' : state.atlasPortrait
     ? document.getElementById('atlasCharacterDescription').value.trim()
     : character.name + '，' + character.hairLocked;
-  if (!characterDescription && !characterReferences.character && !characterUrl && !characterGroup) {
+  if (!characterDescription && !state.historyText?.character && !characterReferences.character && !characterUrl && !characterGroup) {
     throw new Error(relay ? '请补充人物描述或填写已授权的 ToAPIs 人像。' : '请补充人物描述或填写方舟人像素材 ID。');
   }
   const scene = state.sceneEnabled ? getScene() : null;
@@ -562,6 +562,7 @@ function generationForm() {
       ...(poseGuidance && { pose_guidance: poseGuidance.slice(0, 320) }),
       body: bodyProfile(),
       accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
+      ...state.historyText,
     },
     video,
     garment: state.garmentFile,
@@ -633,7 +634,8 @@ function applyVideoAddress(value) {
   return true;
 }
 
-function createWhiteModel(body, start, end = start) {
+async function createWhiteModel(body, start, end = start) {
+  const { ParametricMannequinRenderer } = await loadMannequin();
   const canvas = document.createElement('canvas');
   canvas.width = 720;
   canvas.height = 1280;
@@ -769,7 +771,7 @@ function bindImagePreparation() {
       }
       if (selected.action === 'try-on') {
         const neutral = { torsoTilt: 0, hipShift: 0, leftArm: [-0.2, 0], rightArm: [0.2, 0], leftLeg: [-0.08, 0], rightLeg: [0.08, 0], yawOffset: 0 };
-        form.append('body', await captureWhiteModel(createWhiteModel(selected.body, neutral), 0), '体型白模.png');
+        form.append('body', await captureWhiteModel(await createWhiteModel(selected.body, neutral), 0), '体型白模.png');
         form.append('profile', JSON.stringify(selected.body));
       }
       form.append('request_id', selected.requestId ||= crypto.randomUUID());
@@ -1029,28 +1031,59 @@ const draftControls = ['videoUrlInput', 'jobTitle', 'creativeBrief', 'modelSelec
   'resolutionSelect', 'ratioSelect', 'chkSilent', 'chkGrain', 'chkLockHair', 'atlasCharacterDescription', 'relayCharacterUrl', 'relayCharacterGroup', ...Object.values(portraitFields)];
 const draftFields = ['benchmark', 'videoReference', 'template', 'garmentFile', 'fittingProfile', 'atlasGarment',
   'garmentIdx', 'customGarmentName', 'bodyPresetId', 'body', 'charId', 'atlasPortrait', 'sceneEnabled',
-  'poseMode', 'poseId', 'startPoseId', 'endPoseId', 'activeSlot'];
+  'poseMode', 'poseId', 'startPoseId', 'endPoseId', 'activeSlot', 'historyText'];
 
 function collectDraft() {
-  return {
-    values: Object.fromEntries(draftControls.map(id => {
-      const field = document.getElementById(id);
-      return [id, field.type === 'checkbox' ? field.checked : field.value];
-    })),
-    selection: Object.fromEntries(draftFields.map(key => [key, state[key]])),
-    poses: Object.fromEntries(Object.entries(state.poseImages).map(([key, value]) => {
-      if (!value) return [key, null];
-      const { previewUrl, ...source } = value;
-      return [key, source];
-    })),
-    scene: getScene(),
-    accessories: [...state.accIds],
-    preview: state.videoReference?.white_job_id ? state.previewUrl : null,
-  };
+  return snapshotDraft(draftControls, draftFields, state, getScene());
 }
 
-function restoreDraft(record) {
-  if (touched || !record?.values || !record.selection) return false;
+function showHistoryText() {
+  const details = document.getElementById('historyText');
+  details.hidden = !state.historyText;
+  for (const field of Object.keys(historyTextFields)) details.querySelector('[name="' + field + '"]').value = state.historyText?.[field] || '';
+}
+
+async function editOriginal(spec) {
+  if (touched && !confirm('将原任务参数载入当前草稿？')) return;
+  const ref = spec.references;
+  const [garment, sceneFile, start, end] = await Promise.all([
+    originalImage(ref.garment, '原穿搭参考'), originalImage(ref.scene, '原场景参考'),
+    originalImage(ref.pose, '原起始姿势'), originalImage(ref.pose_end, '原结束姿势'),
+  ]);
+  const scene = sceneFile ? { id: crypto.randomUUID(), name: sceneFile.name, lighting: '', file: sceneFile } : null;
+  const video = ref.video;
+  const record = {
+    values: {
+      videoUrlInput: video.share_url || video.url || video.asset_id || '', jobTitle: spec.title,
+      creativeBrief: spec.brief || '', modelSelect: spec.model, durationSelect: String(spec.duration),
+      resolutionSelect: spec.resolution || '720p', ratioSelect: spec.ratio || '9:16',
+      chkSilent: !spec.audio, chkGrain: spec.grain, chkLockHair: spec.lock_hair,
+      relayCharacterUrl: ref.character?.real_avatar_group_id ? ref.character.url : '',
+      relayCharacterGroup: ref.character?.real_avatar_group_id || '',
+      ...Object.fromEntries(Object.entries(portraitFields).map(([role, id]) => [id, ref[role]?.asset_id || ''])),
+    },
+    selection: {
+      benchmark: { ...BENCHMARKS[0], title: spec.title, platform: '原任务参考' },
+      videoReference: video, template: null, garmentFile: garment, fittingProfile: spec.garment_fitting ? spec.body : null,
+      atlasGarment: null, customGarmentName: garment?.name || '', charId: CHARACTERS[0].id, atlasPortrait: null,
+      body: { ...BODY_PRESETS[0], ...spec.body }, bodyPresetId: spec.body?.preset_id || null,
+      sceneEnabled: Boolean(sceneFile), poseMode: end ? 'dynamic' : start ? 'static' : 'none',
+      historyText: Object.fromEntries(Object.keys(historyTextFields).map(key => [key, spec[key] || ''])),
+    },
+    scene,
+    poses: { start: start ? { file: start, title: start.name } : null, end: end ? { file: end, title: end.name } : null },
+    accessories: ACCESSORIES.filter(item => (spec.accessories || []).includes(item.name)).map(item => item.id),
+    preview: video.upload_id ? '/api/assets/' + encodeURIComponent(video.upload_id) + '/content'
+      : video.white_job_id ? '/api/jobs/' + encodeURIComponent(video.white_job_id) + '/video' : video.url || null,
+  };
+  restoreDraft(record, true);
+  draftChanged();
+  void checkRestoredDraft();
+  window.dispatchEvent(new CustomEvent('workspace-navigate', { detail: '/' }));
+}
+
+function restoreDraft(record, replace = false) {
+  if ((!replace && touched) || !record?.values || !record.selection) return false;
   const { values, selection, scene, poses, preview, accessories } = record;
   restoredInvalidModel = Boolean(values.modelSelect && values.modelSelect !== generationConfig?.default_model
     && !generationConfig?.models.includes(values.modelSelect));
@@ -1087,6 +1120,7 @@ function restoreDraft(record) {
   renderScenes();
   renderPoseAtlas();
   renderAccessories();
+  showHistoryText();
   return true;
 }
 
@@ -1117,6 +1151,21 @@ async function checkRestoredDraft() {
       if (noLongerAvailable(error) && state.videoReference === video) issues.push('原白模已不可用，请重新选择。');
     }));
   }
+  const refs = {};
+  if (video && !video.file) refs.video = video;
+  for (const [role, id] of Object.entries(portraitFields)) {
+    const asset = document.getElementById(id).value.trim();
+    if (asset && generationConfig.generation_provider === 'ark') refs[role] = { asset_id: asset };
+  }
+  const realUrl = document.getElementById('relayCharacterUrl').value.trim();
+  const group = document.getElementById('relayCharacterGroup').value.trim();
+  if (realUrl && group && generationConfig.generation_provider === 'toapis') refs.character = { url: realUrl, real_avatar_group_id: group };
+  if (Object.keys(refs).length) {
+    checks.push(api('/api/references/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: readVideoOptions().model, references: refs }) }).catch(error => {
+      if ([400, 403, 404, 409].includes(error.status)) issues.push(error.message);
+    }));
+  }
   await Promise.all(checks);
   const note = document.getElementById('draftIssues');
   note.hidden = !issues.length;
@@ -1135,6 +1184,17 @@ bindEvents();
 document.getElementById('workView').addEventListener('input', event => {
   if (draftControls.includes(event.target.id) || event.target.hasAttribute('data-body-field')) draftChanged();
 });
+document.getElementById('historyText').addEventListener('input', event => {
+  if (event.target.name in historyTextFields && state.historyText) {
+    state.historyText[event.target.name] = event.target.value.trim();
+    draftChanged();
+  }
+});
+document.getElementById('clearHistoryText').onclick = () => {
+  state.historyText = null;
+  showHistoryText();
+  draftChanged();
+};
 const submitArea = document.querySelector('.generation-bar');
 new ResizeObserver(() => {
   document.documentElement.style.setProperty('--generation-height', submitArea.offsetHeight + 'px');
@@ -1142,6 +1202,7 @@ new ResizeObserver(() => {
 mountGeneration(generationForm, {
   hasVideo: () => Boolean(state.videoReference || document.getElementById('videoUrlInput').value.trim()),
   onConfig: config => { generationConfig = config; },
+  editOriginal,
   onReady: async session => {
     draft = await mountDraft(session.user?.id || 'local-demo', {
       snapshot: collectDraft, restore: restoreDraft, status: document.getElementById('draftStatus'),

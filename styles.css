@@ -1884,3 +1884,4 @@ img.lib-swatch {
   display: block;
   object-fit: contain;
 }
+.history-image { display: block; max-width: min(100%, 18rem); max-height: 16rem; object-fit: contain; margin-block: .5rem; }

@@ -229,6 +229,34 @@ class TosStorage:
         except tos.exceptions.TosError:
             raise MediaError("无法连接 TOS，请核对桶的地域并稍后重试。") from None
 
+    def lifecycle_report(self, signed_seconds):
+        import tos
+
+        target = "jinyan/references/"
+        minimum_days = math.ceil(signed_seconds / 86400) + 1
+        try:
+            rules = self.client.get_bucket_lifecycle(self.bucket).rules
+        except tos.exceptions.TosServerError as error:
+            return {"status": "missing" if error.status_code == 404 else "unverified",
+                    "http_status": error.status_code, "minimum_days": minimum_days, "rules": []}
+        except tos.exceptions.TosError:
+            return {"status": "unverified", "minimum_days": minimum_days, "rules": []}
+        report, covers, unsafe = [], False, False
+        for rule in rules:
+            prefix = rule.prefix or ""
+            if getattr(rule.status, "value", rule.status) != "Enabled" or not (target.startswith(prefix) or prefix.startswith(target)):
+                continue
+            if not rule.expiration:
+                continue
+            days = rule.expiration.days
+            conditional = bool(rule.tags or rule.filter)
+            safe = type(days) is int and days >= minimum_days and not rule.expiration.date
+            covers |= safe and not conditional and target.startswith(prefix)
+            unsafe |= not safe
+            report.append({"prefix": prefix, "days": days, "conditional": conditional, "safe": safe})
+        return {"status": "conflict" if unsafe else "verified" if covers else "missing",
+                "minimum_days": minimum_days, "rules": report}
+
     def stage(self, path, mime, *, expires=86400):
         import tos
 

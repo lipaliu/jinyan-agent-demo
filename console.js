@@ -1,4 +1,4 @@
-import { addPreviewError, api, el, fillDurations, ratioLabel, resolutionLabel, videoOptionsLabel } from './generation.js';
+import { api, el, fillDurations, ratioLabel, resolutionLabel, videoOptionsLabel, wireVideoPreview } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
 import { mountAccountPicker, mountUserDirectory } from './admin-directory.js';
 import { button, count, drawer, empty, filteredTable, labelled, metrics, node, pill, rowCells, section,
@@ -165,15 +165,7 @@ function jobLine(host, job) {
     const video = element('video');
     video.preload = 'none'; video.controls = true; video.playsInline = true;
     details.append(element('summary', '预览'), video);
-    addPreviewError(video, details);
-    details.addEventListener('toggle', () => {
-      if (details.open) video.src = job.video_url;
-      else {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      }
-    });
+    wireVideoPreview(details, video, job);
     actions.append(details, url(job.download_url, '下载'));
   }
   if (job.can_cancel) {
@@ -294,6 +286,14 @@ async function overview(host) {
       input(connection, 'Access Key ID', 'access', { type: 'password', required: true, autocomplete: 'new-password' });
       input(connection, 'Secret Access Key', 'secret', { type: 'password', required: true, autocomplete: 'new-password' });
       input(connection, '临时会话 Token（选填）', 'token', { type: 'password', autocomplete: 'new-password' });
+      const policy = element('p', '');
+      policy.setAttribute('role', 'status');
+      box.append(action('查看参考素材生命周期', async () => {
+        const result = await api('/api/admin/connections/tos/lifecycle');
+        const states = { verified: '已核验', missing: '没有覆盖该目录的到期规则',
+          conflict: '存在可能提前过期的规则', unverified: '当前凭据无法核验规则' };
+        message(policy, states[result.status] + ' · 当前签名要求至少保留 ' + result.minimum_days + ' 天');
+      }), policy);
     } else {
       input(connection, 'API Key', 'key', { type: 'password', required: true, autocomplete: 'new-password' });
     }
@@ -782,7 +782,10 @@ async function billing(host) {
   costs.insertBefore(importPanel, options);
   const management = node('div');
   host.append(management);
-  const tabs = [['供应商核账', costs, loadCosts], ['账号积分', points, loadCredits], ['费率与套餐', management, () => pointManagement(management)]];
+  const holds = card('超时积分预留', host);
+  const tabs = [['供应商核账', costs, loadCosts], ['账号积分', points, loadCredits],
+    ['超时积分预留', holds, () => holdReview(holds)],
+    ['费率与套餐', management, () => pointManagement(management)]];
   const visited = new Set();
   const controls = tabs.map(([label]) => button(label));
   function select(index) {
@@ -806,18 +809,42 @@ async function billing(host) {
   await select(billingSection ?? (account.value ? 1 : 0));
 }
 
+async function holdReview(host, offset = 0) {
+  const result = await api('/api/admin/billing/holds?' + new URLSearchParams({ offset }));
+  host.replaceChildren(element('h2', '超时积分预留'));
+  if (superAdmin) host.append(url('/api/admin/billing/holds.csv', '下载待复核 CSV'));
+  if (!result.items.length) host.append(element('p', '当前无超过 6 小时的待核对积分预留。'));
+  for (const job of result.items) {
+    const item = row(host, job.username + ' · ' + job.points + ' 积分',
+      [job.state, new Date(job.held_since * 1000).toLocaleString('zh-CN'), job.reviewer_name || '未分派'].join(' · '));
+    item.append(url('/admin?job=' + encodeURIComponent(job.job_id), '核对任务 ' + job.job_id));
+    if (!superAdmin) continue;
+    const editor = form(item, async () => {
+      await request('/api/admin/billing/holds/' + job.job_id,
+        { reviewer: editor.elements.reviewer.value, updated_at: job.updated_at }, 'PUT');
+      await holdReview(host, offset);
+    }, '保存复核人员');
+    input(editor, '复核人员', 'reviewer', { options: [['', '未分派'], ...result.reviewers.map(item => [item.id, item.username])],
+      value: job.reviewer || '' });
+  }
+  if (offset) host.append(action('上一页', () => holdReview(host, Math.max(0, offset - 50))));
+  if (result.next_offset != null) host.append(action('下一页', () => holdReview(host, result.next_offset)));
+}
+
 async function pointManagement(host) {
   const [rates, packages, orders] = await Promise.all([
     api('/api/admin/billing/rules'), api('/api/admin/point-packages'), api('/api/admin/point-orders'),
   ]);
   const rateCard = card('模型积分定价', host);
-  rateCard.append(element('p', '启用后，新任务按模型每秒积分与生成时长计算。内部账号记账，外部账号预留积分并在成片归档后结算。'));
+  rateCard.append(element('p', '分辨率费率留空时使用默认每秒积分。音频按生成时长计算，参考视频时长经核验后向上取整到秒。'));
   for (const rate of rates.items) {
     const item = row(rateCard, rate.model, '规则版本 ' + rate.revision);
     let revision = rate.revision;
     const edit = form(item, async () => {
+      const { points_per_second, enabled, audio_per_second, reference_per_second, ...overrides } = values(edit);
+      const resolutions = Object.fromEntries(Object.entries(overrides).filter(([, value]) => Number.isInteger(value)));
       const result = await request('/api/admin/billing/rules/' + encodeURIComponent(rate.model),
-        { ...values(edit), revision }, 'PUT');
+        { points_per_second, enabled, revision, pricing: { resolutions, audio_per_second, reference_per_second } }, 'PUT');
       revision = result.revision;
       item.querySelector('p').textContent = '规则版本 ' + revision;
     });
@@ -825,6 +852,14 @@ async function pointManagement(host) {
     input(edit, '每秒积分', 'points_per_second', { type: 'number', min: 0, max: 100000, required: true,
       value: rate.points_per_second });
     input(edit, '启用积分规则', 'enabled', { type: 'checkbox', value: rate.enabled });
+    for (const resolution of ['480p', '720p', '1080p', '4k']) {
+      input(edit, resolutionLabel(resolution) + ' 每秒积分', resolution, { type: 'number', min: 0, max: 100000,
+        value: rate.pricing.resolutions?.[resolution] ?? '' });
+    }
+    input(edit, '音频附加积分 / 秒', 'audio_per_second', { type: 'number', min: 0, max: 100000, required: true,
+      value: rate.pricing.audio_per_second ?? 0 });
+    input(edit, '参考视频积分 / 秒', 'reference_per_second', { type: 'number', min: 0, max: 100000, required: true,
+      value: rate.pricing.reference_per_second ?? 0 });
   }
   const packageCard = card('积分套餐', host);
   let current = null;

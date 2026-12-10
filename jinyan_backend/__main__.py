@@ -1,5 +1,5 @@
 import argparse
-from contextlib import closing
+from contextlib import ExitStack
 import getpass
 import json
 import logging
@@ -16,9 +16,9 @@ from waitress import create_server
 from werkzeug.serving import make_server
 
 from .api import create_app
-from .console import restore_connections
 from .database import DB_FILENAME, backup_database, check_database, restore_database, verify_backup
 from .media import TosStorage
+from .runtime import ConnectionRefresh, WorkerStatus
 from .seedance import Ark, ArkError
 from .store import Store
 from .toapis import ToApis
@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=os.getenv("JINYAN_DATA_DIR"))
     parser.add_argument("--port", type=int, default=18800)
     parser.add_argument("--production", action="store_true", help="使用 Waitress 运行服务")
+    parser.add_argument("--role", choices=("all", "web", "worker"), default="all",
+                        help="在同一数据目录合并运行，或分别运行 Web 与 Worker")
     parser.add_argument("--require-current-db", action="store_true", help="启动时要求数据库已由独立迁移命令升级")
     parser.add_argument("--prompt-key", action="store_true", help="在终端隐藏输入专用 Key，仅本次运行有效")
     parser.add_argument("--check-key", action="store_true", help="查询方舟任务接口验证鉴权，不创建生成任务")
@@ -126,54 +128,69 @@ def main():
             if not db.execute("SELECT 1 FROM users WHERE is_super_admin=1 AND enabled=1").fetchone():
                 parser.error("先用 --init-admin 创建管理员，然后启动金颜。")
     worker = Worker(store, ark, TosStorage.from_env(), relay=relay, video_provider=provider)
-    # Only one scheduler may reopen the journal and recover active jobs.
-    with closing(sqlite3.connect(store.root / "worker-lock.sqlite3", timeout=0)) as lock:
-        try:
-            lock.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError:
-            parser.error("该数据目录已有金颜后端在使用。")
+    with ExitStack() as stack:
+        runs_workers = args.role != "web"
+        if runs_workers:
+            lock = sqlite3.connect(store.root / "worker-lock.sqlite3", timeout=0)
+            stack.callback(lock.close)
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError:
+                parser.error("该数据目录已有金颜 Worker 在使用。")
         stop = Event()
-        threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": channel, "stage": stage},
-                          name=f"jinyan-{channel}-{stage}", daemon=True) for channel, stage in WORKER_LANES]
-        if not args.local_demo:
-            restore_connections(worker)
-        app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads), accounts=not args.local_demo,
-                         secure_cookie=args.secure_session)
-        threads.append(Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,),
-                              name="jinyan-image-jobs", daemon=True))
+        refresh = ConnectionRefresh(worker) if not args.local_demo else lambda: None
+        refresh()
+        revision = ""
         manifest = Path(__file__).resolve().parent.parent / "release-manifest.json"
         if manifest.is_file():
             revision = json.loads(manifest.read_text(encoding="utf-8")).get("revision", "")
             if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
                 parser.error("发布版本清单无效。")
-            app.config["RELEASE_REVISION"] = revision
-        if args.production:
+        status = WorkerStatus(worker, revision)
+        app = create_app(worker, accounts=not args.local_demo, secure_cookie=args.secure_session,
+                         worker_status=status.current, refresh_connections=refresh)
+        app.config["RELEASE_REVISION"] = revision
+        threads = []
+        if runs_workers:
+            threads.extend(Thread(target=worker.run, args=(stop,), kwargs={"channel": channel, "stage": stage},
+                                  name=f"jinyan-{channel}-{stage}", daemon=True) for channel, stage in WORKER_LANES)
+            previews = app.extensions["jinyan_video_previews"]
+            worker.recover()
+            app.extensions["jinyan_image_jobs"].recover()
+            previews.recover()
+            threads.extend((Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,),
+                                   name="jinyan-image-jobs", daemon=True),
+                            Thread(target=previews.run, args=(stop,), name="jinyan-video-previews", daemon=True)))
+            pulse = Thread(target=status.run, args=(stop, tuple(threads), refresh), name="jinyan-heartbeat", daemon=True)
+            threads.append(pulse)
+        if args.role == "worker":
+            serve = stop.wait
+        elif args.production:
             server = create_server(
                 app, host="127.0.0.1", port=args.port, threads=6,
                 max_request_body_size=app.config["MAX_CONTENT_LENGTH"], channel_timeout=90,
             )
-            serve, close = server.run, server.close
+            serve = server.run
+            stack.callback(server.close)
         else:
             server = make_server("127.0.0.1", args.port, app, threaded=True)
-            serve, close = server.serve_forever, server.server_close
+            serve = server.serve_forever
+            stack.callback(server.server_close)
 
         def shutdown(signum, frame):
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, shutdown)
-        worker.recover()
-        app.extensions["jinyan_image_jobs"].recover()
         for thread in threads:
             thread.start()
-        print(f"金颜 Agent 已运行在 http://127.0.0.1:{args.port}/", flush=True)
+        print("金颜 Worker 已启动" if args.role == "worker" else f"金颜 Web 已运行在 http://127.0.0.1:{args.port}/", flush=True)
         try:
             serve()
         except KeyboardInterrupt:
             pass
         finally:
             stop.set()
-            close()
-            deadline = monotonic() + 38
+            deadline = monotonic() + 110
             for thread in threads:
                 thread.join(timeout=max(0, deadline - monotonic()))
     return 0

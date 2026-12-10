@@ -2,8 +2,6 @@
 from collections import OrderedDict
 from hashlib import sha256
 import json
-import math
-import re
 import logging
 import os
 import shutil
@@ -13,6 +11,7 @@ import time
 from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
 from .operations import dispatch_metrics
+from .provider_result import ProviderResult
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import IMAGE_REFERENCE_FIELDS, PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
@@ -88,11 +87,7 @@ def view_job(job):
 
 
 def completion_urls(response):
-    content = response.get("content")
-    if not isinstance(content, dict):
-        return []
-    return list(dict.fromkeys(url for url in (content.get("video_url"), content.get("fallback_url"))
-                              if isinstance(url, str) and 0 < len(url) <= 4096))
+    return list(ProviderResult.from_response(response).urls)
 
 
 def view_job_for(job, user):
@@ -311,7 +306,11 @@ class Worker:
             self.store.delay_provider_submission(provider, limits["submit_interval_seconds"])
 
     def update_job(self, job, state, **fields):
-        return self.store.update(job["id"], state, expected=(job["state"], job["state_revision"]), **fields)
+        updated = self.store.update(job["id"], state, expected=(job["state"], job["state_revision"]), **fields)
+        if updated and state != job["state"]:
+            LOG.info("%s", json.dumps({"event": "job_transition", "job_id": job["id"], "request_id": job["request_id"],
+                                      "provider": job["provider"], "from": job["state"], "to": state}))
+        return updated
 
     def poll(self, job):
         provider = self.job_provider(job)
@@ -325,37 +324,32 @@ class Worker:
                             background_until=time.time() + BACKGROUND_POLL_WINDOW, delay=BACKGROUND_POLL_INTERVAL)
             return
         name = PROVIDER_NAMES[job["provider"]]
-        raw = provider.query(job["task_id"])
-        self.store.record_usage(job["id"], raw.get("usage"))
-        state = raw.get("status")
+        observation = ProviderResult.from_response(provider.query(job["task_id"]))
+        self.store.record_usage(job["id"], observation.usage)
+        state = observation.status
         checked_at = time.time()
         if state in ("queued", "running"):
             if background:
                 self.update_job(job, "query_failed", delay=BACKGROUND_POLL_INTERVAL, checked_at=checked_at,
                                 error=job["error"])
                 return
-            progress = raw.get("progress")
-            if type(progress) not in (int, float) or not math.isfinite(progress) or not 0 < progress < 100:
-                progress = None
             self.update_job(job, "provider_queued" if state == "queued" else "running",
                               delay=config.get("poll_seconds", self.poll_seconds), checked_at=checked_at,
-                              progress=min(99, max(1, round(progress))) if progress is not None else None)
+                              progress=observation.progress)
         elif state == "succeeded":
-            completed_at = raw.get("completed_at") or raw.get("finished_at")
-            if type(completed_at) not in (int, float) or not job["created_at"] - 60 <= completed_at <= checked_at + 60:
+            completed_at = observation.completed_at
+            if completed_at is None or not job["created_at"] - 60 <= completed_at <= checked_at + 60:
                 completed_at = checked_at
             self.update_job(job, "downloading", checked_at=checked_at, completed_at=completed_at,
-                            archive_urls=completion_urls(raw))
+                            archive_urls=observation.urls)
         elif state == "failed":
-            details = raw.get("error")
-            code = details.get("code") if isinstance(details, dict) else None
-            code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code) else None
+            code = observation.error_code
             message = f"{name} 返回任务失败，请在控制台按任务单号查看详情。"
             if is_portrait_error(code):
                 message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
             self.update_job(job, "failed", error=message, checked_at=checked_at, failure_code=code)
-        elif state in ("cancelled", "canceled", "expired"):
-            self.update_job(job, "cancelled" if state in ("cancelled", "canceled") else "expired", checked_at=checked_at)
+        elif state in ("cancelled", "expired"):
+            self.update_job(job, state, checked_at=checked_at)
         else:
             raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True)
 
@@ -387,9 +381,9 @@ class Worker:
                 cached_failure = error
         else:
             cached_failure = None
-        response = provider.query(job["task_id"])
-        self.store.record_usage(job["id"], response.get("usage"))
-        refreshed = [url for url in completion_urls(response) if url not in urls]
+        observation = ProviderResult.from_response(provider.query(job["task_id"]))
+        self.store.record_usage(job["id"], observation.usage)
+        refreshed = [url for url in observation.urls if url not in urls]
         if not refreshed:
             raise cached_failure or ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
         self.download_result(job, provider, result, refreshed, expected)

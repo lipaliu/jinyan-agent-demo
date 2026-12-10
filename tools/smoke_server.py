@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from jinyan_backend.api import create_app
 from jinyan_backend.store import Store
-from jinyan_backend.worker import Worker
+from jinyan_backend.video_options import FIXED_RATIOS, SIZES
+from jinyan_backend.worker import STAGES, Worker
 
 
 def create_clip(path, duration, width, height, audio=False):
@@ -56,7 +57,10 @@ class FixtureRelay:
 
     def download(self, url, path):
         task = self.tasks[url.rsplit("/", 1)[1]]
-        width, height = (854, 480) if task["aspect_ratio"] == "16:9" else (480, 854)
+        ratio = "9:16" if task["aspect_ratio"] == "adaptive" else task["aspect_ratio"]
+        width, height = SIZES[task["resolution"]][FIXED_RATIOS.index(ratio)]
+        if task["model"] == "seedance-2" and task["resolution"] == "480p":
+            width, height = {"16:9": (864, 496), "9:16": (496, 864)}.get(ratio, (width, height))
         create_clip(path, task["duration"], width, height, task["generate_audio"])
 
 
@@ -92,22 +96,29 @@ def main():
     worker = Worker(store, FixtureImageSource(), None, relay=FixtureRelay(), video_provider="toapis", runninghub=OfflineService())
     worker.share_resolver = OfflineService()
     stop = Event()
-    thread = Thread(target=worker.run, args=(stop,), kwargs={"channel": "seedance"}, daemon=True)
+    threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": "seedance", "stage": stage}, daemon=True)
+               for stage in STAGES]
     os.environ["JINYAN_SEEDREAM_MODEL"] = "offline-image-model"
-    app = create_app(worker, worker_alive=thread.is_alive, image_editor=lambda *_: BytesIO(sample_image.read_bytes()))
+    app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads),
+                     image_editor=lambda *_: BytesIO(sample_image.read_bytes()))
     app.get("/_fixture/reference.mp4", endpoint="fixture_video")(
         lambda: send_file(args.data_dir.resolve() / "reference.mp4", mimetype="video/mp4")
     )
     app.get("/_fixture/garment.jpg", endpoint="fixture_garment")(lambda: send_file(sample_image, mimetype="image/jpeg"))
     image_worker = Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,), daemon=True)
-    thread.start()
+    preview_worker = Thread(target=app.extensions["jinyan_video_previews"].run, args=(stop,), daemon=True)
+    for thread in threads:
+        thread.start()
     image_worker.start()
+    preview_worker.start()
     try:
         serve(app, host="127.0.0.1", port=args.port)
     finally:
         stop.set()
-        thread.join(timeout=5)
+        for thread in threads:
+            thread.join(timeout=5)
         image_worker.join(timeout=5)
+        preview_worker.join(timeout=5)
 
 
 if __name__ == "__main__":

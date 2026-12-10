@@ -5,6 +5,38 @@ const portraitOrigin = 'https://ai-portrait-gallery.pages.dev/';
 const atlasRequests = new Map();
 const indexCacheKey = 'jinyan.atlas.index.v1.';
 const indexCacheAge = 7 * 86400000;
+const thumbnailCache = 'jinyan.atlas.thumbnails.v1';
+const thumbnailLimit = 64;
+let writes = Promise.resolve();
+
+async function cachedThumbnail(url) {
+  if (!globalThis.caches || !url.startsWith(atlasOrigin)) return null;
+  try {
+    const cache = await caches.open(thumbnailCache);
+    const response = await cache.match(url);
+    if (response && Date.now() - Number(response.headers.get('x-jinyan-cached-at')) < indexCacheAge) {
+      return URL.createObjectURL(await response.blob());
+    }
+  } catch { /* A restricted browser can still use upstream images. */ }
+  return null;
+}
+
+function keepThumbnail(url) {
+  if (!globalThis.caches || !url.startsWith(atlasOrigin)) return;
+  writes = writes.catch(() => {}).then(async () => {
+    const cache = await caches.open(thumbnailCache);
+    const item = await cache.match(url);
+    if (item && Date.now() - Number(item.headers.get('x-jinyan-cached-at')) < indexCacheAge) return;
+    if (item) await cache.delete(url);
+    const response = await fetch(url, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(5000) });
+    const type = response.headers.get('content-type')?.split(';')[0];
+    if (!response.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(type)) return;
+    const blob = await response.blob();
+    if (blob.size > 512 * 1024) return;
+    for (const key of (await cache.keys()).slice(0, -(thumbnailLimit - 1))) await cache.delete(key);
+    await cache.put(url, new Response(blob, { headers: { 'content-type': type, 'x-jinyan-cached-at': Date.now() } }));
+  }).catch(() => {});
+}
 const kinds = {
   pose: { index: 'poses', page: '' },
   costume: { index: 'costumes', page: 'costume.html', action: '用作穿搭参考' },
@@ -149,15 +181,28 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
   function thumbnailStatus(container, image) {
     const hint = el('span', 'atlas-thumb-status', '缩略图加载中');
     hint.setAttribute('aria-hidden', 'true');
-    image.addEventListener('load', () => { hint.hidden = true; });
-    image.addEventListener('error', () => {
+    let currentUrl;
+    image.addEventListener('load', () => {
+      hint.hidden = true;
+      if (image.src.startsWith('blob:')) URL.revokeObjectURL(image.src);
+      else if (currentUrl) keepThumbnail(currentUrl);
+    });
+    image.addEventListener('error', async () => {
       hint.hidden = false;
-      hint.textContent = '缩略图加载失败，可打开预览';
+      const failed = currentUrl;
+      const offline = image.src.startsWith('blob:') ? null : await cachedThumbnail(failed || '');
+      if (failed !== currentUrl) {
+        if (offline) URL.revokeObjectURL(offline);
+        return;
+      }
+      if (offline) image.src = offline;
+      else hint.textContent = '缩略图加载失败，可打开预览或上传本机图片';
     });
     container.classList.add('atlas-thumb-frame');
     container.append(image, hint);
     return url => {
-      if (image.getAttribute('src') === url) return;
+      if (currentUrl === url) return;
+      currentUrl = url;
       hint.hidden = false;
       hint.textContent = '缩略图加载中';
       image.src = url;

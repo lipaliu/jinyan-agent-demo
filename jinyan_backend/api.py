@@ -1,11 +1,17 @@
 """JinYan workbench HTTP API."""
 from io import BytesIO
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import sqlite3
+import hashlib
+import time
+from tempfile import TemporaryDirectory
+from datetime import datetime, timezone
+from urllib.parse import parse_qs
 from threading import Lock
 from uuid import UUID, uuid4
 
@@ -14,8 +20,9 @@ from PIL import Image, ImageOps
 from werkzeug.exceptions import HTTPException
 
 from .body_profile import describe_body, read_body_profile
-from . import scenes as scene_library
+from . import scenes as scene_library, wallet
 from .image_jobs import ImageJobs
+from .preview import VideoPreviews
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
     DEFAULT_TOS_REGION, MIB, REFERENCE_DURATIONS, VIDEO_LIMIT, MediaError, TosStorage,
@@ -35,7 +42,8 @@ from .worker import view_job, view_job_for
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
     "console.css", "console.js", "admin-ui.js", "admin-directory.js", "management-nav.js", "management-nav.css",
-    "white-model.js", "scene-library.js", "draft.js", "submission-recovery.js",
+    "white-model.js", "scene-library.js", "draft.js", "submission-recovery.js", "media-history.js",
+    "pose-sketch.js", "lazy-mannequin.js", "creation-state.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 ADMIN_VIEWS = {"admin", "admin/settings", "admin/billing", "admin/logs", "admin/users", "admin/announcements", "admin/feedback"}
@@ -59,6 +67,48 @@ def read_text(value, limit, name, *, required=False):
     if len(value) > limit or (required and not value):
         raise ValueError(f"{name}不可为空或超过 {limit} 字。")
     return value
+
+
+def validate_available_refs(store, model, refs, owner, channel):
+    with store.connection() as db:
+        for role, supplied in refs.items():
+            ref = checked_ref(store, supplied, role, model, owner=owner)
+            if ref.get("upload_id"):
+                asset = store.asset(ref["upload_id"])
+                if not (store.uploads / asset["filename"]).is_file():
+                    raise ValueError(f"参考素材 {role} 的原文件已不可用。")
+            if ref.get("white_job_id") and not store.output(ref["white_job_id"]).is_file():
+                raise ValueError("原白模视频文件已经不可用。")
+            grant = ref.get("asset_id") or ref.get("real_avatar_group_id")
+            if owner and grant and not db.execute(
+                "SELECT 1 FROM provider_asset_grants WHERE owner_id=? AND provider=? AND reference=?",
+                (owner, channel, grant),
+            ).fetchone():
+                abort(403, "原供应商素材已无当前账号的授权。")
+            if url := ref.get("url"):
+                params = {name.lower(): values[0] for name, values in parse_qs(public_https(url).query).items()}
+                for vendor in ("tos", "amz", "oss"):
+                    stamp, seconds = (params.get(f"x-{vendor}-{key}", "") for key in ("date", "expires"))
+                    if stamp and seconds.isdecimal() and len(seconds) <= 10:
+                        try:
+                            expiry = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp() + int(seconds)
+                        except ValueError:
+                            continue
+                        if expiry <= time.time():
+                            raise ValueError(f"参考素材 {role} 的签名链接已过期，请重新选择。")
+
+
+def check_white_reference(store, ident, model):
+    path = store.output(ident)
+    if not path.is_file():
+        raise ValueError("白模视频文件已经不可用。")
+    job = store.get(ident)
+    metadata = json.loads(job["result_metadata"]) if job.get("result_metadata") else probe_video(path)
+    model_video_constraints(metadata, model)
+    if not job.get("result_metadata"):
+        with store.connection() as db:
+            db.execute("UPDATE jobs SET result_metadata=? WHERE id=? AND result_metadata IS NULL", (json.dumps(metadata), ident))
+    return metadata
 
 
 def checked_ref(store, ref, role, model, *, owner=None):
@@ -174,7 +224,8 @@ def read_spec(store, body, *, owner=None):
     return req_id, spec
 
 
-def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False, image_editor=None):
+def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connections=None,
+               accounts=True, secure_cookie=False, image_editor=None):
     static_dir = Path(__file__).resolve().parent.parent
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -192,9 +243,13 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
                 raise ValueError("已启用账号的数据目录不能用于单人演示。")
         app.get("/api/account/session")(lambda: jsonify(enabled=False, user=None))
     image_edit_lock = Lock()
+    reference_check_lock = Lock()
     image_model = os.getenv("JINYAN_SEEDREAM_MODEL", "").strip()
     image_jobs = ImageJobs(store)
     app.extensions["jinyan_image_jobs"] = image_jobs
+    previews = VideoPreviews(store)
+    app.extensions["jinyan_video_previews"] = previews
+    app.extensions["jinyan_worker_status"] = worker_status
 
     def edit_image(model, prompt, images):
         if image_editor is not None:
@@ -223,11 +278,14 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
         if not request.path.startswith("/api/"):
             return
         g.request_id = uuid4().hex
+        g.request_started = time.monotonic()
         if request.remote_addr not in ("127.0.0.1", "::1"):
             abort(403, "金颜预览仅供本机使用。")
         origin = request.headers.get("Origin")
         if request.headers.get("Sec-Fetch-Site") == "cross-site" or (origin and origin != request.host_url.rstrip("/")):
             abort(403, "仅接受本站的 API 请求。")
+        if refresh_connections and request.path not in ("/api/health", "/api/ready"):
+            refresh_connections()
         if not accounts:
             return
         g.user = store.control.session(request.cookies.get(COOKIE))
@@ -249,9 +307,14 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
                 response.headers["Cache-Control"] = "no-store"
             if ident := g.get("request_id"):
                 response.headers["X-Request-Id"] = ident
+                milliseconds = round((time.monotonic() - g.request_started) * 1000, 1)
+                route = request.url_rule.rule if request.url_rule else "unknown"
+                if response.status_code >= 400 or milliseconds >= 1000 or request.method == "POST" and route == "/api/jobs":
+                    app.logger.log(logging.WARNING if response.status_code >= 500 else logging.INFO,
+                                   "%s", json.dumps({"event": "http_request", "request_id": ident, "method": request.method,
+                                                     "route": route, "status": response.status_code, "elapsed_ms": milliseconds}))
                 if accounts and g.user and response.status_code >= 400:
                     try:
-                        route = request.url_rule.rule if request.url_rule else "unknown"
                         store.control.log(g.user["id"], "request", ident, f"{request.method} {route} {response.status_code}")
                     except sqlite3.Error:
                         app.logger.warning("Could not save the request record %s", ident)
@@ -317,6 +380,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
         try:
             with store.connection() as db:
                 db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
+            heartbeat = worker_status() if worker_status else None
+            if worker_status and heartbeat is None:
+                abort(503, "当前版本的任务进程尚未就绪。")
         except sqlite3.Error:
             abort(503, "任务数据库暂不可读。")
         try:
@@ -328,6 +394,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
             white_model_ready=worker.runninghub.ready,
             business_ready=bool(worker.generation.ready and worker.local_video_ready),
         )
+        if heartbeat:
+            report.update(heartbeat, business_ready=bool(heartbeat["generation_ready"] and heartbeat["local_video_ready"]))
         if revision := app.config.get("RELEASE_REVISION"):
             report["revision"] = revision
         return jsonify(report)
@@ -426,6 +494,29 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
         if operation not in (*IMAGE_EDIT_PROMPTS, "try-on"):
             abort(400, "不支持的图片处理方式。")
         return jsonify(job=image_jobs.for_owner(g.user["id"] if g.user else None, operation=operation))
+
+    @app.get("/api/images/history")
+    def image_job_history():
+        operation = request.args.get("operation", "")
+        state = request.args.get("state", "")
+        offset = request.args.get("offset", 0, type=int)
+        if operation and operation not in (*IMAGE_EDIT_PROMPTS, "try-on"):
+            abort(400, "不支持的图片处理方式。")
+        if state and state not in ("queued", "running", "succeeded", "failed", "uncertain"):
+            abort(400, "不支持的图片任务状态。")
+        if not 0 <= offset <= 100_000:
+            abort(400, "图片任务列表偏移量无效。")
+        before = None
+        if cursor := request.args.get("before"):
+            stamp, _, ident = cursor.partition("_")
+            try:
+                timestamp = float(stamp)
+            except ValueError:
+                abort(400, "图片任务列表游标无效。")
+            if offset or not math.isfinite(timestamp) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+                abort(400, "图片任务列表游标无效。")
+            before = (timestamp, ident)
+        return jsonify(image_jobs.history(g.user["id"] if g.user else None, operation, state, offset, before))
 
     @app.get("/api/images/jobs/<ident>")
     def image_job(ident):
@@ -702,6 +793,29 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
         item = save_upload(store, kind, upload, owner=g.user["id"] if g.user else None)
         return jsonify({key: item[key] for key in ("id", "name", "kind", "size", "metadata")}), 201
 
+    @app.get("/api/assets/<ident>/content")
+    def own_asset_content(ident):
+        owner = g.user["id"] if g.user else None
+        asset = store.asset(ident) if re.fullmatch(r"[a-f0-9]{32}", ident) else None
+        if not asset or asset["owner_id"] != owner and not asset["shared"]:
+            abort(404, "找不到可读取的参考素材。")
+        path = store.uploads / asset["filename"]
+        if not path.is_file():
+            abort(404, "参考素材原文件已不可用。")
+        return send_file(path, mimetype=asset["mime"], conditional=True, download_name=asset["name"])
+
+    @app.post("/api/references/validate")
+    def validate_draft_refs():
+        request.max_content_length = 32 * 1024
+        body = request.get_json()
+        if not isinstance(body, dict) or body.get("model") not in MODELS:
+            abort(400, "草稿模型无效。")
+        refs = body.get("references")
+        if not isinstance(refs, dict) or not refs.keys() <= REFERENCE_FIELDS:
+            abort(400, "草稿参考格式无效。")
+        validate_available_refs(store, body["model"], refs, g.user["id"] if g.user else None, worker.generation_provider)
+        return jsonify(valid=True)
+
     @app.post("/api/jobs")
     def create():
         request.max_content_length = 32 * 1024
@@ -739,22 +853,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
                         abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
                     if "share_url" in video and (not worker.share_resolver.ready or config and not config["links_enabled"]):
                         abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 文件直链。")
-                    if owner is not None:
-                        with store.connection() as db:
-                            for role, ref in refs.items():
-                                if ref.keys() & {"upload_id", "white_job_id"}:
-                                    checked_ref(store, ref, role, spec["model"], owner=owner)
-                                grant = ref.get("asset_id") or ref.get("real_avatar_group_id")
-                                if grant and not db.execute(
-                                    "SELECT 1 FROM provider_asset_grants WHERE owner_id=? AND provider=? AND reference=?",
-                                    (owner, channel, grant),
-                                ).fetchone():
-                                    abort(403, "该供应商素材尚未授权给当前账号。")
+                    validate_available_refs(store, spec["model"], refs, owner, channel)
                     if white_job_id := video.get("white_job_id"):
-                        path = store.output(white_job_id)
-                        if not path.is_file():
-                            abort(400, "白模视频文件已经不可用。")
-                        model_video_constraints(probe_video(path), spec["model"])
+                        check_white_reference(store, white_job_id, spec["model"])
                     if channel == "toapis":
                         check_references(store, spec)
                     job = store.create(req_id, spec, owner=owner, config=worker.bind_settings(config, channel), expected_rate=expected_rate,
@@ -762,6 +863,71 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")
         return jsonify(view_job(job)), 202
+
+    @app.post("/api/jobs/quote")
+    def quote_job():
+        if not accounts:
+            abort(404)
+        request.max_content_length = 32 * 1024
+        body = request.get_json()
+        _, spec = read_spec(store, body, owner=g.user["id"])
+        output = read_output_options(spec)
+        if output["model"] not in store.control.settings()["models"]:
+            abort(400, "该模型当前未开放。")
+        validate_available_refs(store, spec["model"], spec["references"], g.user["id"], worker.generation_provider)
+        if ident := spec["references"]["video"].get("white_job_id"):
+            check_white_reference(store, ident, spec["model"])
+        if worker.generation_provider == "toapis":
+            check_references(store, spec)
+        with store.connection() as db:
+            seconds = wallet.reference_seconds(db, g.user["id"], spec["references"]["video"])
+            return jsonify(**wallet.quote(db, g.user["id"], output["model"], output["duration"],
+                                          resolution=output["resolution"], audio=spec["audio"], input_seconds=seconds), **output)
+
+    @app.post("/api/references/check")
+    def check_reference_video():
+        request.max_content_length = 16 * 1024
+        body = request.get_json()
+        if not isinstance(body, dict) or body.get("model") not in MODELS:
+            abort(400, "请选择参考视频对应的模型。")
+        owner = g.user["id"] if g.user else None
+        model = body["model"]
+        video = checked_ref(store, body.get("video"), "video", model, owner=owner)
+        if ident := video.get("upload_id"):
+            asset = store.asset(ident)
+            if not (store.uploads / asset["filename"]).is_file():
+                abort(404, "上传的原始素材已不可用。")
+            return jsonify(verified=True, metadata=asset["metadata"])
+        if ident := video.get("white_job_id"):
+            return jsonify(verified=True, metadata=check_white_reference(store, ident, model))
+        url = video.get("url")
+        if not url or not under(public_https(url).hostname.rstrip(".").lower(), MEDIA_HOSTS):
+            return jsonify(verified=False, note="此来源可按原有渠道规则提交，视频编码与时长需上传原文件核验。")
+        if not reference_check_lock.acquire(blocking=False):
+            abort(429, "已有视频正在预检，请稍后重试。")
+        try:
+            reserve_space(store.root, VIDEO_LIMIT)
+            with TemporaryDirectory(prefix="reference-check-", dir=store.root) as directory:
+                path = Path(directory) / "reference"
+                worker.runninghub.fetch_source(url, path)
+                if worker.generation_provider == "toapis" and path.stat().st_size > VIDEO_UPLOAD_LIMIT:
+                    abort(400, "ToAPIs 参考文件超过 50 MB。")
+                metadata = probe_video(path)
+                model_video_constraints(metadata, model)
+                if worker.generation_provider == "toapis" and metadata["duration"] > REFERENCE_SECONDS_LIMIT:
+                    abort(400, f"ToAPIs 参考视频不得超过 {REFERENCE_SECONDS_LIMIT} 秒。")
+            if owner:
+                now = time.time()
+                with store.connection() as db:
+                    db.execute("DELETE FROM reference_checks WHERE expires_at<=?", (now,))
+                    db.execute("""INSERT INTO reference_checks VALUES (?,?,?,?)
+                                  ON CONFLICT(owner_id,url_hash) DO UPDATE SET metadata=excluded.metadata,expires_at=excluded.expires_at""",
+                               (owner, hashlib.sha256(url.encode()).hexdigest(), json.dumps(metadata), now + 300))
+            return jsonify(verified=True, metadata=metadata)
+        except ArkError as error:
+            abort(422, str(error))
+        finally:
+            reference_check_lock.release()
 
     @app.get("/api/jobs")
     def history():
@@ -836,6 +1002,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
             abort(409, "请先核对或恢复原任务。")
         if job["provider"] != worker.generation_provider:
             abort(409, "当前生成渠道已改变，请在复刻面板重新确认参考素材。")
+        if g.user and spec["model"] not in store.control.settings()["models"]:
+            abort(409, "原模型已停用。")
+        validate_available_refs(store, spec["model"], spec["references"], job["owner_id"], job["provider"])
         return jsonify(spec=spec)
 
     @app.post("/api/jobs/<job_id>/cancel")
@@ -925,5 +1094,21 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False,
             path, mimetype="video/mp4", conditional=True, as_attachment=request.args.get("download") == "1",
             download_name=f"jinyan-{job_id}.mp4"
         )
+
+    @app.route("/api/jobs/<job_id>/preview", methods=["GET", "POST"])
+    def video_preview(job_id):
+        job = job_or_404(job_id, private=True)
+        if job["state"] != "succeeded" or not store.output(job_id).is_file():
+            abort(404, "原视频还不可用。")
+        preview = previews.request(job, enqueue=request.method == "POST", force=request.args.get("compat") == "1")
+        return jsonify(preview), 202 if preview["state"] in ("queued", "running") else 200
+
+    @app.get("/api/jobs/<job_id>/preview/video")
+    def compatible_video(job_id):
+        job = job_or_404(job_id, private=True)
+        path = previews.path(job_id)
+        if job["state"] != "succeeded" or not path.is_file():
+            abort(404, "兼容预览还不可用。")
+        return send_file(path, mimetype="video/mp4", conditional=True)
 
     return app

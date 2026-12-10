@@ -1,6 +1,7 @@
 """Mira's RunningHub video-to-white-model workflow."""
 import os
 import re
+import time
 from secrets import token_hex
 
 import requests
@@ -146,7 +147,10 @@ class RunningHub(ProviderTransport):
                     raise ArkError(f"视频读取返回 HTTP {response.status_code}。", retryable=True)
                 with target.open("wb") as file:
                     size = 0
+                    deadline = time.monotonic() + (45 if source else 180)
                     for chunk in response.iter_content(MIB):
+                        if time.monotonic() > deadline:
+                            raise ArkError("视频读取超过等待上限。", retryable=True)
                         size += len(chunk)
                         if size > limit:
                             raise ArkError("视频超过本地大小限制。")
