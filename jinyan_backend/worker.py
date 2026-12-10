@@ -1,8 +1,10 @@
 """Run persisted tasks independently of browser requests."""
 import json
 import logging
+import os
 import threading
 
+from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
 from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
@@ -47,6 +49,7 @@ class Worker:
         self.ark = ark
         self.storage = storage
         self.poll_seconds = poll_seconds
+        self.share_resolver = ShareResolver(os.getenv("JINYAN_TIKHUB_API_KEY", "").strip())
 
     def recover(self):
         self.store.recover()
@@ -58,6 +61,8 @@ class Worker:
                 references[role] = "asset://" + reference["asset_id"]
             elif "url" in reference:
                 references[role] = reference["url"]
+            elif "share_url" in reference:
+                references[role] = self.share_resolver(reference["share_url"])
             else:
                 item = self.store.asset(reference["upload_id"])
                 if not item:
@@ -162,7 +167,7 @@ class Worker:
                 self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts)
             else:
                 self.report_failure(job, str(error))
-        except MediaError as error:
+        except (MediaError, LinkError) as error:
             self.report_failure(job, str(error))
         except Exception as error:
             # Do not emit upstream URLs, provider bodies, or authentication values to logs.

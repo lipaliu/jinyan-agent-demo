@@ -307,10 +307,13 @@ export function mountGeneration(readForm) {
   }
 
   async function makeRequest() {
-    const { spec, video, garment, scene, sceneId, characterId, poseImage, endPoseImage } = readForm();
+    const { spec, video, garment, scene, sceneId, characterReferences, poseImage, endPoseImage } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
     if (video.file && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
+    }
+    if (video.share_url && !config.share_links_ready) {
+      throw new Error('分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。');
     }
     const [startFile, endFile] = await Promise.all([
       preparePoseImage(poseImage, '起始姿势图'),
@@ -322,7 +325,7 @@ export function mountGeneration(readForm) {
     if (garment) references.garment = await upload(garment, 'image');
     if (scene) references.scene = await upload(scene, 'image');
     else if (sceneId) references.scene = { upload_id: sceneId };
-    if (characterId) references.character = { asset_id: characterId };
+    for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
     if (startFile) references.pose = await upload(startFile, 'image');
     if (endFile) references.pose_end = await upload(endFile, 'image');
     return { ...spec, references, request_id: crypto.randomUUID() };

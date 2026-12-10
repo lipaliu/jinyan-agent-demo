@@ -1,6 +1,7 @@
 """Local single-user HTTP API for the JinYan workbench."""
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -10,8 +11,12 @@ from uuid import UUID
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from .media import DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
-from .seedance import MODELS, TASK_ID, ArkError, public_https
+from .links import LinkError, share_address, source
+from .media import (
+    DEFAULT_TOS_REGION, MIB, POSE_FRAMES_LIMIT, VIDEO_LIMIT, TosStorage,
+    encode_pose_video, model_video_constraints, save_upload, uploaded_image_reference,
+)
+from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
 from .store import JOB_GROUPS, RequestConflict
 from .worker import view_job
 
@@ -22,10 +27,14 @@ STATIC = {
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
-SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
+SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "douyin.com", "kuaishou.com", "gifshow.com", "tiktok.com", "bilibili.com")
 POSE_IMAGE_FIELDS = {"pose", "pose_end"}
-REFERENCE_FIELDS = {"video", "garment", "character", "scene"} | POSE_IMAGE_FIELDS
+REFERENCE_FIELDS = {"video", "garment", "scene"} | POSE_IMAGE_FIELDS | set(CHARACTER_IMAGE_FIELDS)
 PORTRAIT_REFERENCE_ERROR = "图鉴人像请使用人物描述。指定人像请填写方舟可信或已授权的人像素材 ID。"
+IMAGE_EDIT_PROMPTS = {
+    "flat-lay": "根据输入服装图制作一张真实的商品平铺图。仅把图中实际存在的上衣、裤裙、外套和配件分开，完整平铺在干净浅灰背景上，无重叠，无人物、人体、衣架和文字。保留原来的剪裁、颜色、材质和花纹；不要补造看不到的单品。",
+    "scene-cleanup": "编辑这张场景照。只移除画面中的人物、倒影及其投影，合理补齐遮挡区域。遵循原图宽高比，保持相机机位、透视、光线、建筑、家具和画面其他物品，输出同一场景的无人空镜。",
+}
 
 
 def read_text(value, limit, name, *, required=False):
@@ -42,21 +51,25 @@ def checked_ref(store, ref, role, model):
         raise ValueError("每项参考素材须提供一种来源。")
     if role in POSE_IMAGE_FIELDS and "upload_id" not in ref:
         raise ValueError("姿势参考请上传图片。")
+    if role in CHARACTER_IMAGE_FIELDS and "asset_id" not in ref:
+        raise ValueError("人物图片请填写经授权的方舟素材 ID。")
+    if role == "video" and "share_url" in ref:
+        url = read_text(ref["share_url"], 1800, "分享链接", required=True)
+        source(url)
+        return {"share_url": url}
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
         if not ASSET_ID.fullmatch(asset_id):
             raise ValueError("方舟素材 ID 格式不正确。")
         return {"asset_id": asset_id}
     if "url" in ref:
-        if role == "character":
-            raise ValueError("人物图片请填写经授权的方舟素材 ID。")
         url = read_text(ref["url"], 4096, "素材地址", required=True)
         parts = public_https(url)
         host = parts.hostname.rstrip(".")
         if any(host == site or host.endswith("." + site) for site in SOCIAL_SITES):
             raise ValueError("平台分享页无法直接提交，请提供视频文件直链、上传文件或填写方舟素材 ID。")
         return {"url": url}
-    if "upload_id" not in ref or role == "character":
+    if "upload_id" not in ref:
         raise ValueError("参考素材来源不支持。")
     upload_id = read_text(ref["upload_id"], 32, "上传素材 ID", required=True)
     uploaded = store.asset(upload_id)
@@ -98,6 +111,11 @@ def read_spec(store, body):
             raise ValueError("开关设置格式不正确。")
         spec[name] = value
     spec["references"] = {name: checked_ref(store, ref, name, model) for name, ref in refs.items()}
+    people = [spec["references"][role]["asset_id"] for role in CHARACTER_IMAGE_FIELDS if role in refs]
+    if people and "character" not in refs:
+        raise ValueError("添加其他视角前，请先填写主要人像素材 ID。")
+    if len(people) != len(set(people)):
+        raise ValueError("各视角须使用同一人的不同素材 ID。")
     for name, limit, label in (("garment", 65, "穿搭"), ("character", 65, "人物"), ("scene", 65, "场景"), ("pose", 90, "姿势")):
         spec[name] = read_text(body.get(name, ""), limit, label)
     if brief := read_text(body.get("brief", ""), 120, "复刻要求"):
@@ -130,6 +148,9 @@ def create_app(worker, *, worker_alive=None):
     )
     store = worker.store
     credential_lock = Lock()
+    pose_export_lock = Lock()
+    image_edit_lock = Lock()
+    image_model = os.getenv("JINYAN_SEEDREAM_MODEL", "").strip()
 
     @app.before_request
     def local_only():
@@ -191,8 +212,60 @@ def create_app(worker, *, worker_alive=None):
     def config():
         return jsonify(
             provider="火山方舟", models=list(MODELS), generation_ready=worker.ark.ready,
-            local_video_ready=worker.storage is not None,
+            local_video_ready=worker.storage is not None, share_links_ready=worker.share_resolver.ready,
+            image_edit_ready=bool(image_model and worker.ark.ready),
         )
+
+    @app.post("/api/images/prepare/<operation>")
+    def prepare_image(operation):
+        request.max_content_length = 17 * MIB
+        if operation not in IMAGE_EDIT_PROMPTS and operation != "try-on":
+            abort(404)
+        if not image_model or not worker.ark.ready:
+            abort(503, "管理员尚未启用 Seedream 素材处理。可直接使用原图继续复刻。")
+        if not image_edit_lock.acquire(blocking=False):
+            abort(429, "有参考图正在处理，请稍后重试。")
+        try:
+            upload = request.files.get("file")
+            if upload is None:
+                abort(400, "请先选一张参考图。")
+            images = [uploaded_image_reference(upload)]
+            if operation == "try-on":
+                mannequin = request.files.get("body")
+                height = request.form.get("height", type=int)
+                weight = request.form.get("weight", type=int)
+                if mannequin is None or height not in range(150, 183) or weight not in range(38, 69):
+                    abort(400, "请先生成有效的体型白模参考。")
+                images.append(uploaded_image_reference(mannequin))
+                prompt = (f"将图1里的服装穿在图2的无脸白模上，体型参考身高 {height} cm、体重 {weight} kg。"
+                          "以图2的肩、腰、臀、腿部比例和姿势为准，呈现图1服装的款式、材质、花纹以及贴合和垂坠。"
+                          "生成全身试衣参考图，保留无脸模特、素色背景、无文字。")
+            else:
+                prompt = IMAGE_EDIT_PROMPTS[operation]
+            editor = Ark(worker.ark.key)
+            with editor.http:
+                result = editor.edit_reference_image(image_model, prompt, images)
+            return send_file(result, mimetype="image/jpeg", download_name="prepared-reference.jpg")
+        except ArkError as error:
+            message = str(error)
+            if error.uncertain:
+                message += " 此次请求可能已处理，请确认费用或等待后再试。"
+            abort(502, message)
+        finally:
+            image_edit_lock.release()
+
+    @app.post("/api/links/resolve")
+    def resolve_share_link():
+        request.max_content_length = 16 * 1024
+        body = request.get_json()
+        message = read_text(body.get("url", "") if isinstance(body, dict) else "", 3000, "分享链接", required=True)
+        share_url = share_address(message)
+        if not worker.share_resolver.ready:
+            abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。")
+        try:
+            return jsonify(share_url=share_url, url=worker.share_resolver(share_url))
+        except LinkError as error:
+            abort(502, str(error))
 
     @app.post("/api/config/ark")
     def register_ark_key():
@@ -209,6 +282,19 @@ def create_app(worker, *, worker_alive=None):
             except ArkError as error:
                 return jsonify(error=str(error)), error.status or 502
         return config()
+
+    @app.post("/api/poses/video")
+    def export_pose_video():
+        request.max_content_length = POSE_FRAMES_LIMIT
+        if request.mimetype != "application/octet-stream":
+            abort(415, "请从白模动作预览导出视频。")
+        if not pose_export_lock.acquire(blocking=False):
+            abort(429, "有白模视频正在导出，请稍后重试。")
+        try:
+            result = encode_pose_video(store.root, request.get_data(cache=False))
+        finally:
+            pose_export_lock.release()
+        return send_file(result, mimetype="video/mp4", as_attachment=True, download_name="pose-motion.mp4")
 
     @app.post("/api/config/tos")
     def register_tos():
@@ -278,6 +364,8 @@ def create_app(worker, *, worker_alive=None):
                     abort(503, "尚未配置金颜的火山方舟 API Key。")
                 if "upload_id" in spec["references"]["video"] and worker.storage is None:
                     abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
+                if "share_url" in spec["references"]["video"] and not worker.share_resolver.ready:
+                    abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。")
                 job = store.create(req_id, spec)
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")

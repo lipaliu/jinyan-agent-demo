@@ -1,6 +1,7 @@
 """Validate local media and stage video in a private TOS bucket."""
 import base64
 from fractions import Fraction
+from io import BytesIO
 import json
 import math
 import os
@@ -16,6 +17,8 @@ MIB = 1024 * 1024
 IMAGE_LIMIT = 8 * MIB
 VIDEO_LIMIT = 200 * MIB
 RESULT_LIMIT = 512 * MIB
+POSE_FRAMES_LIMIT = 24 * MIB
+POSE_VIDEO_FRAMES = 84
 IMAGE_TYPES = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
 VIDEO_CODECS = {"h264", "hevc"}
 PRIVATE_TOS_ENDPOINT = "tos-cn-beijing.ivolces.com"
@@ -78,6 +81,32 @@ def video_container(path):
     return ("mov", "video/quicktime") if header[8:12] == b"qt  " else ("mp4", "video/mp4")
 
 
+def encode_pose_video(root, frames):
+    if not frames.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise MediaError("没有收到可用的白模帧。")
+    reserve_space(root, POSE_FRAMES_LIMIT)
+    target = root / f"pose-{uuid4().hex}.mp4"
+    try:
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1", "-max_pixels", "1200000",
+            "-f", "image2pipe", "-c:v", "png", "-framerate", "24", "-i", "pipe:0",
+            "-map", "0:v:0", "-frames:v", str(POSE_VIDEO_FRAMES), "-an", "-vf", "scale=720:1280",
+            "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", "-fs", str(8 * MIB), str(target),
+        ], input=frames, capture_output=True, timeout=35, check=True)
+        metadata = probe_video(target)
+        if abs(metadata["duration"] - POSE_VIDEO_FRAMES / 24) > 0.05:
+            raise MediaError("白模帧不完整，请重新导出。")
+        model_video_constraints(metadata, "seedance-2.0")
+        return BytesIO(target.read_bytes())
+    except FileNotFoundError:
+        raise MediaError("服务器缺少 FFmpeg，无法导出动作视频。") from None
+    except subprocess.SubprocessError:
+        raise MediaError("白模动作编码失败，请重新导出。") from None
+    finally:
+        target.unlink(missing_ok=True)
+
+
 def inspect_image(path):
     try:
         with Image.open(path) as image:
@@ -133,6 +162,14 @@ def save_upload(store, kind, upload, *, scene=False):
 def image_reference(path, mime):
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{data}"
+
+
+def uploaded_image_reference(upload):
+    encoded = upload.stream.read(IMAGE_LIMIT + 1)
+    if len(encoded) > IMAGE_LIMIT:
+        raise MediaError("参考图超过 8 MiB。")
+    _, mime, _ = inspect_image(BytesIO(encoded))
+    return f"data:{mime};base64,{base64.b64encode(encoded).decode('ascii')}"
 
 
 class TosStorage:

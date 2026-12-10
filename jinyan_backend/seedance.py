@@ -1,11 +1,14 @@
 """Client for the official Beijing Ark video task API."""
 import ipaddress
+from base64 import b64decode
+from io import BytesIO
 import re
 from urllib.parse import quote, urlsplit
 
 import requests
+from PIL import Image, ImageOps
 
-from .media import MIB, MediaError, RESULT_LIMIT, video_container
+from .media import IMAGE_LIMIT, MIB, MediaError, RESULT_LIMIT, inspect_image, video_container
 
 
 ARK_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -15,6 +18,7 @@ MODELS = {
     "seedance-2.5": "doubao-seedance-2-5-260628",
 }
 TASK_ID = re.compile(r"cgt-[A-Za-z0-9_-]{3,120}")
+CHARACTER_IMAGE_FIELDS = ("character", "character_side", "character_three_quarter")
 PORTRAIT_ASSET_HINT = "请检查参考图片和视频是否含有人脸，指定人像时请使用方舟可信或已授权的素材 ID。"
 
 
@@ -89,16 +93,23 @@ def create_payload(spec, references):
     ]
     image_uses = (
         ("garment", "仅参考穿搭"),
-        ("character", "参考已授权人物"),
+        *((role, None) for role in CHARACTER_IMAGE_FIELDS),
         ("scene", "仅参考场景背景"),
         ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
         ("pose_end", "仅用于结束时的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
     )
     image_label = "图片" if has_start or has_end else "参考图"
+    portrait_images = []
     for field, use in image_uses:
         if field in references:
-            text += f" {image_label}{len(content) - 1}{use}。"
+            image_number = len(content) - 1
+            if use:
+                text += f" {image_label}{image_number}{use}。"
+            else:
+                portrait_images.append(f"图片{image_number}")
             content.append({"type": "image_url", "image_url": {"url": references[field]}, "role": "reference_image"})
+    if portrait_images:
+        text += f" {'、'.join(portrait_images)}均为同一位目标人物。所有镜头使用此人，保持五官、脸型和肤色一致。"
     content[0]["text"] = text
     payload = {
         "model": MODELS[spec["model"]], "content": content, "duration": spec["duration"],
@@ -164,6 +175,27 @@ class Ark:
         if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
             raise ArkError("方舟未返回可以查询的任务单号。", uncertain=True)
         return task_id
+
+    def edit_reference_image(self, model, prompt, images):
+        response = self.request("POST", "/images/generations", {
+            "model": model, "prompt": prompt, "image": images if len(images) > 1 else images[0],
+            "size": "2K", "response_format": "b64_json", "sequential_image_generation": "disabled",
+        })
+        try:
+            encoded = response["data"][0]["b64_json"]
+            if not isinstance(encoded, str) or len(encoded) > 32 * MIB:
+                raise ValueError()
+            original = b64decode(encoded, validate=True)
+            inspect_image(BytesIO(original))
+            result = BytesIO()
+            with Image.open(BytesIO(original)) as image:
+                ImageOps.exif_transpose(image).convert("RGB").save(result, "JPEG", quality=93, optimize=True)
+            if result.tell() > IMAGE_LIMIT:
+                raise ValueError()
+        except (IndexError, KeyError, OSError, TypeError, ValueError):
+            raise ArkError("方舟未返回可用的参考图，请检查服务记录。") from None
+        result.seek(0)
+        return result
 
     def query(self, task_id):
         if not TASK_ID.fullmatch(task_id):

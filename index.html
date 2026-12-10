@@ -76,9 +76,10 @@
 
             <video class="reference-preview" id="referencePreview" controls playsinline preload="metadata" hidden></video>
             <div class="inline-url-box">
-              <input type="text" class="input" id="videoUrlInput" aria-label="参考视频地址或素材 ID" placeholder="HTTPS 视频直链或 asset:// 素材 ID" />
+              <input type="text" class="input" id="videoUrlInput" aria-label="分享文案、视频直链或素材 ID" placeholder="抖音、小红书、快手分享文案 / 视频直链 / 素材 ID" maxlength="3000" />
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
             </div>
+            <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
 
             <div class="asset-footer">
               <span>参考类型示例</span>
@@ -117,6 +118,10 @@
             <div class="asset-footer">
               <a class="link-btn" href="/atlas?kind=costume" data-route>从衣装图鉴选图</a>
               <button type="button" class="link-btn" id="cycleGarmentBtn">切换示例穿搭</button>
+            </div>
+            <div class="asset-footer" id="garmentEditButtons" hidden>
+              <button type="button" class="btn-secondary" data-image-edit="flat-lay">生成穿搭平铺图</button>
+              <button type="button" class="btn-secondary" data-image-edit="try-on">按体型试衣</button>
             </div>
 
             <!-- Compact Collapsible Body Drawer (Optional) -->
@@ -165,7 +170,15 @@
 
             <select class="select" id="charSelect" aria-label="选择人物风格"></select>
             <input class="input character-asset" id="atlasCharacterDescription" aria-label="图鉴人物描述" placeholder="填写发型和人物外观" maxlength="65" hidden />
-            <input class="input character-asset" id="characterAssetInput" aria-label="方舟人像素材 ID" placeholder="可选 · 方舟可信或已授权的人像素材 ID" />
+            <details class="mira-details character-asset" id="characterAssets">
+              <summary><span>指定同一人物</span><span class="summary-state" id="characterAssetCount">可选</span></summary>
+              <div class="details-body portrait-fields">
+                <label>主要视角<input class="input" id="characterAssetInput" maxlength="130" placeholder="方舟可信或已授权的人像素材 ID" /></label>
+                <label>侧面 <span class="field-hint">可选</span><input class="input" id="characterSideInput" maxlength="130" placeholder="同一人的侧面素材 ID" /></label>
+                <label>斜侧 <span class="field-hint">可选</span><input class="input" id="characterThreeQuarterInput" maxlength="130" placeholder="同一人的斜侧素材 ID" /></label>
+                <p class="field-hint">优先填正面。方舟会用这些素材参考同一人的外观。</p>
+              </div>
+            </details>
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -203,6 +216,7 @@
 
               <div id="sceneLibraryWrap" style="display:none;">
                 <div class="library-grid" id="sceneLibraryGrid"></div>
+                <button type="button" class="btn-secondary" data-image-edit="scene-cleanup" id="cleanSceneButton" hidden>生成无人空镜</button>
               </div>
             </div>
           </details>
@@ -261,7 +275,14 @@
                 <div class="dynamic-bar" id="dynamicBar" hidden>
                   <button type="button" class="btn-secondary" id="playPauseBtn">⏸ 暂停</button>
                   <input type="range" id="timelineSlider" aria-label="内置动作预览进度" min="0" max="100" value="0" />
+                  <button type="button" class="btn-secondary" id="exportPoseVideo">导出白模 MP4</button>
                 </div>
+                <div class="pose-export-result" id="poseExportResult" hidden>
+                  <video id="poseExportPreview" class="reference-preview" controls playsinline preload="metadata"></video>
+                  <a class="link-btn" id="poseExportDownload" download="白模动作.mp4">下载 MP4</a>
+                  <button type="button" class="btn-secondary" id="usePoseVideo">替换当前参考视频</button>
+                </div>
+                <p class="field-hint" id="poseExportStatus" role="status" hidden></p>
                 <div class="pose-layout">
                   <canvas id="posePreviewCanvas" width="180" height="230"></canvas>
                   <div>
@@ -285,6 +306,22 @@
           </details>
         </section>
 
+        <dialog id="imagePreparationDialog" class="atlas-dialog">
+          <div class="image-preparation-body">
+            <header class="asset-footer">
+              <strong id="imagePreparationTitle"></strong>
+              <form method="dialog"><button type="submit" class="btn-secondary">关闭</button></form>
+            </header>
+            <p class="field-hint" id="imagePreparationNote"></p>
+            <p class="field-hint" id="imagePreparationStatus" role="status"></p>
+            <img id="imagePreparationPreview" alt="处理后的参考图" hidden />
+            <div class="asset-footer">
+              <button type="button" class="btn-secondary" id="runImagePreparation">确认生成</button>
+              <button type="button" class="btn-secondary" id="usePreparedImage" hidden>用于复刻</button>
+              <a class="link-btn" id="downloadPreparedImage" download hidden>下载图片</a>
+            </div>
+          </div>
+        </dialog>
         <div class="creative-fields">
           <label>任务名称 <input class="input" id="jobTitle" maxlength="160" placeholder="默认使用模板名或参考视频名" /></label>
           <label>复刻要求 <textarea class="input" id="creativeBrief" rows="2" maxlength="120" placeholder="可选，例如镜头缓慢推进，保留原片的转场节奏"></textarea></label>
