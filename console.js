@@ -333,6 +333,9 @@ function mountQueueHistory(host) {
   status.setAttribute('role', 'status');
   const columns = ['区间起点', '新入队', '启动次数', '完成', '失败', '超时', '等待峰值', '平均等待（秒）', '平均执行（秒）'];
   const history = table(columns);
+  const stages = table(['处理阶段', '样本', 'P95（秒）']);
+  const stageNames = { wait: '排队等待', fetch: '直链下载', probe: '源视频探测', fingerprint: '原片指纹校验',
+    encode: '编码', verify: '产物验证', publish: '发布预览' };
   let report;
   let requestId = 0;
   let visible = 24;
@@ -347,6 +350,12 @@ function mountQueueHistory(host) {
     }
     if (!buckets.length) empty(history.body, columns.length, '此范围尚无队列记录。');
     more.hidden = buckets.length <= visible;
+    stages.body.replaceChildren();
+    const measured = Object.entries(report?.queues[queue.value].stage_p95 || {});
+    for (const [stage, sample] of measured) {
+      rowCells(stages.body, [stageNames[stage] || stage, sample.samples, sample.p95_seconds]);
+    }
+    if (!measured.length) empty(stages.body, 3, '此范围尚无分阶段样本。');
   }
 
   async function load() {
@@ -365,7 +374,7 @@ function mountQueueHistory(host) {
     }
   }
 
-  details.append(element('summary', '队列历史趋势'), controls, action('刷新趋势', load), status, history.wrap, more);
+  details.append(element('summary', '队列历史趋势'), controls, action('刷新趋势', load), status, stages.wrap, history.wrap, more);
   details.addEventListener('toggle', () => { if (details.open && !report) void load(); });
   period.onchange = () => { void load(); };
   queue.onchange = () => { visible = 24; render(); };
@@ -417,6 +426,7 @@ async function settings(host) {
     ['单账号等待队列上限', 'max_queued_per_user', 1, 200], ['参考视频签名时效（秒）', 'tos_expires', 3600, 604800],
     ['兼容预览存储配额（MiB）', 'preview_cache_mib', 40, 32768],
     ['预览每账号软配额（MiB）', 'preview_owner_soft_mib', 1, 32768],
+    ['预热开始小时（UTC）', 'preview_warm_hour_utc', 0, 23], ['预热窗口（小时）', 'preview_warm_window_hours', 1, 6],
     ['预检等待数量告警', 'preflight_queue_count', 1, 32], ['预检最长等待告警（秒）', 'preflight_queue_seconds', 5, 3600],
     ['预检最长执行告警（秒）', 'preflight_running_seconds', 5, 3600],
     ['转码等待数量告警', 'preview_queue_count', 1, 24], ['转码最长等待告警（秒）', 'preview_queue_seconds', 5, 3600],
@@ -426,6 +436,7 @@ async function settings(host) {
   }
   input(config, '暂停接收和提交新任务', 'paused', { type: 'checkbox', value: state.paused });
   input(config, '开放作品分享链接解析', 'links_enabled', { type: 'checkbox', value: state.links_enabled });
+  input(config, '启用常用成片错峰预热', 'preview_warm_enabled', { type: 'checkbox', value: state.preview_warm_enabled });
   const preview = element('pre');
   preview.hidden = true;
   const previewButton = action('预览生成提示词', async () => {
@@ -448,7 +459,7 @@ async function settings(host) {
     ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
     ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds', 'max_queued_per_user', 'paused']],
     ['查询重试、素材与预览', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled',
-      'preview_cache_mib', 'preview_owner_soft_mib']],
+      'preview_cache_mib', 'preview_owner_soft_mib', 'preview_warm_enabled', 'preview_warm_hour_utc', 'preview_warm_window_hours']],
     ['预检与转码告警', ['preflight_queue_count', 'preflight_queue_seconds', 'preflight_running_seconds',
       'preview_queue_count', 'preview_queue_seconds', 'preview_running_seconds']],
   ]) {
@@ -541,6 +552,27 @@ async function providerCapacity(host, updateRevision) {
         for (const [label, field, min, maximum] of fields) {
           const max = field === 'max_active' && provider === 'runninghub' ? 12 : maximum;
           input(editor, label, field, { type: 'number', min, max, required: true, value: metrics.settings[field] });
+        }
+        if (provider !== 'runninghub') {
+          const specs = element('details');
+          specs.append(element('summary', '分规格并发上限'), element('p', '留空时使用渠道并发限制。'));
+          const prefix = provider + '/';
+          const specEditor = form(specs, async () => {
+            const settings = Object.fromEntries(Object.entries(report.spec_slot_limits).filter(([key]) => !key.startsWith(prefix)));
+            for (const [key, value] of Object.entries(values(specEditor))) {
+              if (Number.isInteger(value)) settings[key] = value;
+            }
+            const saved = await request('/api/admin/settings', { revision: report.revision, spec_slot_limits: settings }, 'PUT');
+            updateRevision(saved.revision);
+            await load();
+            status.textContent = '已保存 ' + names[provider] + ' 的分规格并发。';
+          }, '保存分规格并发');
+          for (const model of models) for (const resolution of ['480p', '720p', '1080p', '4k']) {
+            const key = prefix + model + '/' + resolution;
+            input(specEditor, model + ' ' + resolutionLabel(resolution), key,
+              { type: 'number', min: 1, max: 40, value: report.spec_slot_limits[key] ?? '' });
+          }
+          pane.append(specs);
         }
       }
       list.append(pane);

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 
-from .background import elapsed_ms, write_history
+from .background import elapsed_ms, measure_stage, record_stages, write_history
 from .links import MEDIA_HOSTS, under
 from .media import MediaError, VIDEO_LIMIT, model_video_constraints, probe_video, reserve_space
 from .seedance import ArkError, public_https
@@ -125,9 +125,11 @@ class ReferencePreflights:
             started = time.time()
             db.execute("UPDATE reference_preflights SET state='running',updated_at=? WHERE id=?", (started, ident))
             write_history(db, "preflight", started, started=1, wait_ms=elapsed_ms(row["created_at"], started))
+            record_stages(db, "preflight", started, {"wait": elapsed_ms(row["created_at"], started)})
         path = self.root / (ident + ".part")
         metadata, error = None, "无法完成直链检查，请重新尝试或上传视频。"
         timed_out = False
+        timings = {}
         try:
             url = json.loads(self.store.control.vault().decrypt(row["input_ciphertext"]))
             if not supported(url):
@@ -137,10 +139,12 @@ class ReferencePreflights:
             self.root.mkdir(exist_ok=True)
             if self.root.resolve() != self.root or path.is_symlink():
                 raise OSError("Unexpected preflight directory")
-            self.fetch_source(url, path, limit=limit)
-            checked = probe_video(path)
-            checked["size"] = path.stat().st_size
-            verify_metadata(checked, row["model"], row["provider"])
+            with measure_stage(timings, "fetch"):
+                self.fetch_source(url, path, limit=limit)
+            with measure_stage(timings, "probe"):
+                checked = probe_video(path)
+                checked["size"] = path.stat().st_size
+                verify_metadata(checked, row["model"], row["provider"])
             metadata, error = checked, None
         except (MediaError, ArkError) as issue:
             error = str(issue)
@@ -163,6 +167,7 @@ class ReferencePreflights:
             updated = db.execute("""UPDATE reference_preflights SET state=?,input_ciphertext=NULL,updated_at=?,
                                     expires_at=?,metadata=?,error=? WHERE id=? AND state='running'""",
                                  ("succeeded" if encoded else "failed", now, now + TTL, encoded, error, ident)).rowcount
+            record_stages(db, "preflight", now, timings)
             if updated:
                 write_history(db, "preflight", now, succeeded=int(encoded is not None),
                               failed=int(encoded is None and not timed_out), timed_out=int(timed_out),

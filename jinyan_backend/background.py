@@ -1,4 +1,6 @@
 """Read backlog and elapsed times for the two media processing queues."""
+from contextlib import contextmanager
+import time
 
 QUEUES = {
     "preflight": ("reference_preflights", "created_at", "直链预检"),
@@ -55,11 +57,49 @@ def elapsed_ms(start, end):
     return max(0, round(1000 * (end - start)))
 
 
+@contextmanager
+def measure_stage(timings, name):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = elapsed_ms(start, time.monotonic())
+
+
+def record_stages(db, queue, now, timings):
+    bucket = int(now) // HISTORY_BUCKET_SECONDS * HISTORY_BUCKET_SECONDS
+    for stage, ms in timings.items():
+        step = 10 if ms <= 1000 else 100 if ms <= 10000 else 1000 if ms <= 120000 else 10000
+        upper = ((ms + step - 1) // step) * step
+        db.execute("""INSERT INTO queue_stage_histogram VALUES (?,?,?,?,1)
+                      ON CONFLICT(bucket,queue,stage,upper_ms) DO UPDATE SET samples=samples+1""",
+                   (bucket, queue, stage, upper))
+
+
+def stage_percentiles(db, start, end):
+    result = {name: {} for name in QUEUES}
+    for row in db.execute("""
+        WITH bins AS (
+            SELECT queue,stage,upper_ms,sum(samples) AS n FROM queue_stage_histogram
+            WHERE bucket BETWEEN ? AND ? GROUP BY queue,stage,upper_ms
+        ), accumulated AS (
+            SELECT queue,stage,upper_ms,sum(n) OVER (PARTITION BY queue,stage ORDER BY upper_ms) AS seen,
+                   sum(n) OVER (PARTITION BY queue,stage) AS total FROM bins
+        )
+        SELECT queue,stage,min(upper_ms),total FROM accumulated WHERE seen*100>=95*total GROUP BY queue,stage
+    """, (start, end)):
+        queue, stage, upper, samples = row
+        result[queue][stage] = {"samples": samples, "p95_seconds": upper / 1000}
+    return result
+
+
 def queue_snapshot(db, queues, now):
     for name, queue in queues.items():
         write_history(db, name, now, depth=(queue["queued"], queue["running"]))
     cutoff = (int(now) - HISTORY_DAYS * 86400) // HISTORY_BUCKET_SECONDS * HISTORY_BUCKET_SECONDS
     db.execute("DELETE FROM background_queue_history WHERE bucket<?", (cutoff,))
+    db.execute("DELETE FROM queue_stage_histogram WHERE bucket<?", (cutoff,))
+    db.execute("DELETE FROM preview_warm_runs WHERE started_at<?", (cutoff,))
 
 
 def queue_history(db, period, now):
@@ -83,4 +123,6 @@ def queue_history(db, period, now):
         item["average_wait_seconds"] = round(wait / item["started"] / 1000, 2) if item["started"] else None
         item["average_run_seconds"] = round(run / samples / 1000, 2) if samples else None
         result[name]["buckets"].append(item)
+    for name, stages in stage_percentiles(db, start, int(now)).items():
+        result[name]["stage_p95"] = stages
     return {"period": period, "start": start, "end": end, "bucket_seconds": step, "queues": result}

@@ -71,7 +71,8 @@ def measure(root):
     app = create_app(worker)
     settings = store.control.settings()
     settings = store.control.save_settings({"revision": settings["revision"], "max_active": 8, "max_white_active": 2,
-                                           "provider_limits": {"ark": {"max_active": 2}, "toapis": {"max_active": 3}}})
+                                           "provider_limits": {"ark": {"max_active": 2}, "toapis": {"max_active": 3}},
+                                           "spec_slot_limits": {f"{p}/seedance-2.5/720p": 1 for p in ("ark", "toapis")}})
     tasks = []
     trial_specs = {}
     for provider in PROVIDERS:
@@ -83,7 +84,7 @@ def measure(root):
         snapshot = worker.bind_settings({**settings, "poll_seconds": 1}, provider)
         trial_specs[provider] = (owner, spec)
         for index in range(10):
-            options = {**spec, "resolution": "480p"} if provider != "runninghub" and index < 5 else spec
+            options = {**spec, "resolution": "480p"} if provider != "runninghub" and index >= 5 else spec
             tasks.append(store.create(str(uuid4()), options, owner=owner, config=snapshot, provider=provider)["id"])
     stop = Event()
     threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": provider, "stage": stage}, daemon=True)
@@ -122,13 +123,23 @@ def measure(root):
         expected = {"source": 10} if provider == "runninghub" else {"480p": 5, "720p": 5}
         if {cohort["resolution"]: cohort["samples"] for cohort in cohorts} != expected:
             raise ValueError(f"{provider} 的清晰度样本混在一起。")
+        bypassed = None
+        if provider != "runninghub":
+            heavy = next(cohort for cohort in cohorts if cohort["resolution"] == "720p")
+            with store.connection() as db:
+                bypassed = bool(db.execute("""SELECT min(CASE WHEN capacity_resolution='480p' THEN first_preparing_at END)
+                                      < max(CASE WHEN capacity_resolution='720p' THEN first_preparing_at END)
+                                      FROM jobs WHERE provider=?""", (provider,)).fetchone()[0])
+            if heavy["observed_peak_active"] != 1 or not bypassed:
+                raise ValueError(f"{provider} 未执行分规格并发限制或轻任务仍被阻塞。")
         response = client.put(base + "/" + provider,
                               json={"revision": summary["revision"], "mode": "measured", "samples": report["samples"],
                                     "expected": proposed, "health": {k: v for k, v in report["health"].items() if k != "since"}})
         if response.status_code != 200:
             raise ValueError(f"{provider} 的实测策略应用失败。")
         measured[provider] = {"samples": report["samples"], "observed_peak": report["observed_peak_active"],
-                              "p95_seconds": report["p95"], "cohorts": cohorts, "applied": proposed}
+                              "p95_seconds": report["p95"], "cohorts": cohorts, "applied": proposed,
+                              "lighter_jobs_bypassed_saturated_spec": bypassed}
     baseline = client.get(base).json
 
     def timeout(_ident):

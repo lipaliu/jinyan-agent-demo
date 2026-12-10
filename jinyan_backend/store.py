@@ -12,7 +12,8 @@ from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
 from .database import (
     DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_image_jobs, upgrade_integrated_release, upgrade_routing,
-    upgrade_capacity, upgrade_followup, upgrade_observability, upgrade_order_review, upgrade_queue_fairness, upgrade_scenes, upgrade_wallet,
+    upgrade_capacity, upgrade_followup, upgrade_media_scheduling, upgrade_observability, upgrade_order_review,
+    upgrade_queue_fairness, upgrade_scenes, upgrade_wallet,
 )
 from .seedance import MODELS
 
@@ -119,6 +120,8 @@ class Store:
                 upgrade_queue_fairness(db)
             if version < 16:
                 upgrade_observability(db)
+            if version < 17:
+                upgrade_media_scheduling(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
@@ -249,11 +252,20 @@ class Store:
                       AND (j.state!='query_failed' OR j.background_poll_until>?)
                       AND j.provider IN ({provider_marks})
                       AND (j.state!='queued' OR j.provider IN ({submit_marks}))
+                      AND (j.state!='queued' OR NOT EXISTS (
+                        SELECT 1 FROM json_each(?) limits
+                        WHERE limits.key=j.provider||'/'||j.capacity_model||'/'||j.capacity_resolution
+                          AND limits.value <= (SELECT count(*) FROM jobs live
+                            WHERE live.state IN (?,?,?,?) AND live.provider=j.provider
+                              AND live.capacity_model=j.capacity_model AND live.capacity_resolution=j.capacity_resolution)
+                      ))
                     ORDER BY
                       CASE WHEN j.state='queued' AND ? > 0 AND COALESCE(a.slots,0) >= ? THEN 1 ELSE 0 END,
                       CASE WHEN j.state='queued' AND ? > 0 THEN COALESCE(a.slots,0) ELSE 0 END,
                       j.next_at, j.created_at, j.id LIMIT 1""",
-                (*EXECUTING, *states, now, now, *providers, *submitters, preferred, preferred, preferred),
+                (*EXECUTING, *states, now, now, *providers, *submitters,
+                 json.dumps(config.get("spec_slot_limits", {}) if config else {}), *EXECUTING,
+                 preferred, preferred, preferred),
             ).fetchone()
             return dict(row) if row else None
 
@@ -273,8 +285,17 @@ class Store:
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if config and not self.has_slot(config, job["provider"], self.active_counts(db)):
-                return False
+            if config:
+                current = db.execute("SELECT provider,capacity_model,capacity_resolution FROM jobs WHERE id=? AND state='queued'",
+                                     (job["id"],)).fetchone()
+                if not current or not self.has_slot(config, current["provider"], self.active_counts(db)):
+                    return False
+                key = "/".join(current)
+                cap = config.get("spec_slot_limits", {}).get(key)
+                if cap and db.execute("""SELECT count(*) FROM jobs WHERE state IN (?,?,?,?)
+                                         AND provider=? AND capacity_model=? AND capacity_resolution=?""",
+                                      (*EXECUTING, *current)).fetchone()[0] >= cap:
+                    return False
             return bool(db.execute(
                 """UPDATE jobs SET state='preparing', updated_at=?, stage_started_at=?,
                    first_preparing_at=COALESCE(first_preparing_at,?), error=NULL, failure_code=NULL,

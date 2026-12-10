@@ -301,8 +301,8 @@ class CapacityTests(unittest.TestCase):
             for ident, age in [(first, 20), (second, 10), (oldest, 120)]:
                 previews.path(ident).write_bytes(b"p" * 12)
                 self.store.output(ident).write_bytes(b"original")
-                db.execute("INSERT INTO video_previews(job_id,state,updated_at,accessed_at) VALUES (?,'ready',?,?)",
-                           (ident, now, now - age))
+                db.execute("INSERT INTO video_previews(job_id,state,updated_at,accessed_at,encoding_version) VALUES (?,'ready',?,?,?)",
+                           (ident, now, now - age, ENCODING_VERSION))
         self.assertEqual(previews.trim(36, soft=16), 36)
         self.assertEqual(previews.trim(24, soft=16), 24)
         self.assertFalse(previews.path(first).exists())

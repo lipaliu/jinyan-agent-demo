@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .database import apply_schema
-from .capacity import validate_limits
+from .capacity import validate_limits, validate_spec_limits
 from .background import DEFAULT_QUEUE_ALERTS
 from .seedance import MODELS
 from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, read_output_options
@@ -28,7 +28,8 @@ DEFAULTS = {
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
     "max_white_active": 1, "submit_interval_seconds": 1,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
-    "preview_cache_mib": 1024, "preview_owner_soft_mib": 256, "provider_limits": {},
+    "preview_cache_mib": 1024, "preview_owner_soft_mib": 256, "provider_limits": {}, "spec_slot_limits": {},
+    "preview_warm_enabled": False, "preview_warm_hour_utc": 18, "preview_warm_window_hours": 3,
     **DEFAULT_QUEUE_ALERTS,
 }
 SCHEMA = """
@@ -344,7 +345,7 @@ class Control:
         if (not isinstance(models, list) or not models or any(not isinstance(m, str) or m not in MODELS for m in models)
                 or len(models) != len(set(models)) or values["default_model"] not in models):
             raise ValueError("模型目录或默认模型无效。")
-        for key in ("default_audio", "paused", "links_enabled"):
+        for key in ("default_audio", "paused", "links_enabled", "preview_warm_enabled"):
             if type(values[key]) is not bool:
                 raise ValueError("开关配置无效。")
         for key, low, high in (
@@ -353,6 +354,7 @@ class Control:
             ("submit_interval_seconds", 1, 60), ("max_queued_per_user", 1, 200),
             ("tos_expires", 3600, 604800), ("preview_cache_mib", 40, 32768),
             ("preview_owner_soft_mib", 1, 32768),
+            ("preview_warm_hour_utc", 0, 23), ("preview_warm_window_hours", 1, 6),
             ("preflight_queue_count", 1, 32), ("preview_queue_count", 1, 24),
             ("preflight_queue_seconds", 5, 3600), ("preview_queue_seconds", 5, 3600),
             ("preflight_running_seconds", 5, 3600), ("preview_running_seconds", 5, 3600),
@@ -363,6 +365,7 @@ class Control:
         if values["max_active_per_user"] > values["max_active"]:
             raise ValueError("单账号并发不能超过全站并发。")
         validate_limits(values["provider_limits"])
+        validate_spec_limits(values["spec_slot_limits"])
         read_output_options({name: values["default_" + name] for name in ("model", "duration", "resolution", "ratio")})
         if not isinstance(values["prompt"], str) or len(values["prompt"]) > 3000:
             raise ValueError("默认提示词最多 3000 字。")

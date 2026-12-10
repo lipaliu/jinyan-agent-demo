@@ -1,4 +1,5 @@
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from jinyan_backend.api import create_app
-from jinyan_backend.background import queue_history, queue_snapshot, write_history
+from jinyan_backend.background import queue_history, queue_snapshot, record_stages, write_history
 from jinyan_backend.capacity import capacity_cohorts, record_incident
 from jinyan_backend.preflight import ReferencePreflights
 from jinyan_backend.preview import ENCODING_VERSION
@@ -195,3 +196,75 @@ class ObservabilityTests(unittest.TestCase):
         with self.store.connection() as db:
             rows = queue_history(db, "24h", time.time())["queues"]["preview"]["buckets"]
         self.assertEqual(sum(row["succeeded"] for row in rows), 5)
+        with self.store.connection() as db:
+            stages = queue_history(db, "24h", time.time())["queues"]["preview"]["stage_p95"]
+        self.assertEqual(stages["fingerprint"]["samples"], 5)
+        self.assertEqual(stages["encode"]["samples"], 4)
+        self.assertEqual(stages["publish"]["samples"], 4)
+
+    def test_spec_cap_is_atomic_and_other_specs_can_bypass_older_waiters(self):
+        settings = self.store.control.settings()
+        rules = {"toapis/seedance-2.5/4k": 1}
+        settings = self.store.control.save_settings({"revision": settings["revision"], "spec_slot_limits": rules})
+        heavy = [self.store.get(self.job(resolution="4k")) for _ in range(8)]
+        light = self.job(resolution="480p")
+        other_model = self.job(model="seedance-2.0", resolution="4k")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(sum(pool.map(lambda job: self.store.claim(job, settings), heavy)), 1)
+        self.assertEqual(self.store.next_job(settings, providers=("toapis",))["id"], light)
+        self.assertTrue(self.store.claim(self.store.get(light), settings))
+        self.assertEqual(self.store.next_job(settings, providers=("toapis",))["id"], other_model)
+        with self.assertRaises(ValueError):
+            self.store.control.save_settings({"revision": settings["revision"], "spec_slot_limits": {"wrong/spec/key": 2}})
+
+    def test_stage_percentile_merges_histograms_and_retains_reached_failure_stages(self):
+        now = time.time()
+        with self.store.connection() as db:
+            for _ in range(19):
+                record_stages(db, "preflight", now - 900, {"fetch": 15})
+            record_stages(db, "preflight", now, {"fetch": 6383, "probe": 345})
+            record_stages(db, "preview", now, {"encode": 6789})
+            record_stages(db, "preview", now - 32 * 86400, {"encode": 1})
+            queue_snapshot(db, {}, now)
+            stages = queue_history(db, "7d", now)["queues"]
+            self.assertEqual(db.execute("SELECT sum(samples) FROM queue_stage_histogram WHERE upper_ms=10").fetchone()[0], None)
+        self.assertEqual(stages["preflight"]["stage_p95"]["fetch"], {"samples": 20, "p95_seconds": 0.02})
+        self.assertEqual(stages["preflight"]["stage_p95"]["probe"], {"samples": 1, "p95_seconds": 0.35})
+        self.assertEqual(stages["preview"]["stage_p95"]["encode"], {"samples": 1, "p95_seconds": 6.8})
+
+    def test_old_versions_evict_first_and_hot_previews_warm_only_off_peak(self):
+        now = time.time()
+        app = create_app(self.worker)
+        previews = app.extensions["jinyan_video_previews"]
+        previews.root.mkdir()
+        hot, another, modern = [self.job() for _ in range(3)]
+        clip = self.root / "warm-clip.mp4"
+        create_clip(clip, 2, 480, 854)
+        for ident in (hot, another, modern):
+            copyfile(clip, self.store.output(ident))
+            previews.path(ident).write_bytes(b"d" * 12)
+            self.store.update(ident, "succeeded")
+        with self.store.connection() as db:
+            db.executemany("""INSERT INTO video_previews(job_id,state,updated_at,accessed_at,encoding_version,play_count,last_played_at)
+                           VALUES (?,'ready',?,?,?,?,?)""",
+                           [(hot, now, now - 25, "old-profile", 7, now - 25),
+                            (another, now, now - 20, "old-profile", 3, now - 20),
+                            (modern, now, now - 600, ENCODING_VERSION, 2, now - 600)])
+        self.assertEqual(previews.trim(24), 24)
+        self.assertFalse(previews.path(hot).exists())
+        self.assertTrue(previews.path(modern).exists())
+        self.assertFalse(previews.schedule_warm(now=now))
+        setup = self.store.control.settings()
+        self.store.control.save_settings({"revision": setup["revision"], "preview_warm_enabled": True,
+                                         "preview_warm_hour_utc": time.gmtime(now).tm_hour, "preview_warm_window_hours": 3})
+        self.assertFalse(previews.schedule_warm(now=now - 4 * 3600))
+        blocker = self.job()
+        self.assertFalse(previews.schedule_warm(now=now))
+        self.store.update(blocker, "cancelled")
+        self.assertTrue(previews.schedule_warm(now=now))
+        self.assertTrue(previews.tick())
+        self.assertEqual(previews.ready_record(hot)["encoding_version"], ENCODING_VERSION)
+        self.assertFalse(previews.schedule_warm(now=now + 10))
+        self.assertTrue(previews.schedule_warm(now=now + 601))
+        self.assertTrue(previews.tick())
+        self.assertEqual(previews.ready_record(another)["encoding_version"], ENCODING_VERSION)

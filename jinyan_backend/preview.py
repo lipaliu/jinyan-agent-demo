@@ -12,7 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .background import elapsed_ms, write_history
+from .background import elapsed_ms, measure_stage, record_stages, write_history
 from .media import MIB, MediaError, probe_video, reserve_space
 
 
@@ -26,6 +26,9 @@ ENCODING_OPTIONS = (
     "-threads", "2", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4",
 )
 ENCODING_VERSION = "v1-" + sha256("\0".join(ENCODING_OPTIONS).encode()).hexdigest()[:16]
+WARM_GAP = 600
+WARM_DAILY_LIMIT = 2
+WARM_RECENCY = 7 * 86400
 
 
 @dataclass(frozen=True)
@@ -95,7 +98,7 @@ class VideoPreviews:
         if not files:
             return {}
         return {row["job_id"]: row for row in db.execute("""
-            SELECT p.job_id,p.accessed_at,j.owner_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
+            SELECT p.job_id,p.accessed_at,p.encoding_version,j.owner_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
             WHERE p.state IN ('ready','running')
             """)}
 
@@ -128,8 +131,11 @@ class VideoPreviews:
     def touch(self, ident):
         now = time.time()
         with self.store.connection() as db:
-            db.execute("""UPDATE video_previews SET accessed_at=? WHERE job_id=? AND state='ready'
-                          AND COALESCE(accessed_at,0)<?""", (now, ident, now - 15))
+            db.execute("""UPDATE video_previews SET accessed_at=?,
+                          play_count=play_count+(COALESCE(last_played_at,0)<=?),
+                          last_played_at=CASE WHEN COALESCE(last_played_at,0)<=? THEN ? ELSE last_played_at END
+                          WHERE job_id=? AND state='ready' AND COALESCE(accessed_at,0)<?""",
+                       (now, now - 60, now - 60, now, ident, now - 15))
 
     def trim(self, quota, *, reserve=0, keep=None, owner=None, soft=None):
         files = self.cache_files()
@@ -162,9 +168,11 @@ class VideoPreviews:
 
             ordered = sorted((item for item in files if item.path != keep), key=age)
             stale = (item for item in ordered if item.extension == "part" or item.ident not in entries)
+            obsolete = (item for item in ordered if item.ident in entries
+                        and entries[item.ident]["encoding_version"] != ENCODING_VERSION)
             over_soft = (item for item in ordered if soft is not None and item.ident in entries
                          and usage[entries[item.ident]["owner_id"]] > soft)
-            for candidates in (stale, over_soft, ordered):
+            for candidates in (stale, obsolete, over_soft, ordered):
                 for item in candidates:
                     if used + reserve <= quota:
                         return used
@@ -187,6 +195,8 @@ class VideoPreviews:
             if enqueue:
                 db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM video_previews WHERE job_id=?", (ident,)).fetchone()
+            if enqueue and row and row["state"] == "queued" and row["warm"]:
+                db.execute("UPDATE video_previews SET warm=0 WHERE job_id=?", (ident,))
             if row and row["state"] == "ready" and self.current(ident, row):
                 return dict(state="ready", url=f"/api/jobs/{ident}/preview/video")
             if row and row["state"] == "ready":
@@ -197,67 +207,129 @@ class VideoPreviews:
                 now = time.time()
                 db.execute("""INSERT INTO video_previews(job_id,state,updated_at,queued_at,error) VALUES (?,'queued',?,?,NULL)
                               ON CONFLICT(job_id) DO UPDATE SET state='queued',updated_at=excluded.updated_at,
-                              queued_at=excluded.queued_at,error=NULL,accessed_at=NULL""", (ident, now, now))
+                              queued_at=excluded.queued_at,error=NULL,accessed_at=NULL,warm=0""", (ident, now, now))
                 write_history(db, "preview", now, queued=1)
                 return dict(state="queued")
             if row and row["state"] != "evicted":
                 return {key: row[key] for key in ("state", "error")}
             return dict(state="needed")
 
+    @staticmethod
+    def warm_window(settings, now):
+        hour = time.gmtime(now).tm_hour
+        return (settings["preview_warm_enabled"] and not settings["paused"]
+                and (hour - settings["preview_warm_hour_utc"]) % 24 < settings["preview_warm_window_hours"])
+
+    @staticmethod
+    def generation_busy(db):
+        return db.execute("""SELECT 1 FROM jobs WHERE state IN
+                              ('queued','preparing','submitting','provider_queued','running','downloading') LIMIT 1""").fetchone()
+
+    def schedule_warm(self, *, now=None):
+        now = time.time() if now is None else now
+        settings = self.store.control.settings()
+        if not self.warm_window(settings, now):
+            return False
+        quota, _ = self.cache_limits(settings)
+        if sum(item.size for item in self.cache_files()) + LIMIT > quota:
+            return False
+        day_start = int(now) // 86400 * 86400
+        with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.generation_busy(db) or db.execute(
+                "SELECT 1 FROM video_previews WHERE state IN ('queued','running') LIMIT 1",
+            ).fetchone() or db.execute(
+                "SELECT 1 FROM reference_preflights WHERE state IN ('queued','running') LIMIT 1",
+            ).fetchone():
+                return False
+            total = db.execute("SELECT count(*) FROM preview_warm_runs WHERE started_at>=?", (day_start,)).fetchone()[0]
+            last = db.execute("SELECT max(started_at) FROM preview_warm_runs").fetchone()[0]
+            if total >= WARM_DAILY_LIMIT or (last or 0) > now - WARM_GAP:
+                return False
+            targets = db.execute("""SELECT p.job_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
+                                    WHERE j.state='succeeded' AND p.play_count>=2 AND p.last_played_at>=?
+                                    AND (p.state='evicted' OR (p.state='ready' AND COALESCE(p.encoding_version,'')!=?))
+                                    AND NOT EXISTS(SELECT 1 FROM preview_warm_runs w WHERE w.job_id=p.job_id AND w.started_at>=?)
+                                    ORDER BY p.play_count DESC,p.last_played_at DESC,p.job_id LIMIT 12""",
+                                 (now - WARM_RECENCY, ENCODING_VERSION, day_start)).fetchall()
+            for row in targets:
+                ident = row["job_id"]
+                if self.file_stamp(self.store.output(ident)) is None:
+                    continue
+                db.execute("INSERT INTO preview_warm_runs VALUES (?,?)", (now, ident))
+                db.execute("""UPDATE video_previews SET state='queued',warm=1,queued_at=?,updated_at=?,error=NULL
+                              WHERE job_id=?""", (now, now, ident))
+                write_history(db, "preview", now, queued=1)
+                return True
+        return False
+
     def tick(self):
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("""SELECT p.*,j.owner_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
-                                WHERE p.state='queued' ORDER BY p.queued_at,p.job_id LIMIT 1""").fetchone()
+                                WHERE p.state='queued' ORDER BY p.warm,p.queued_at,p.job_id LIMIT 1""").fetchone()
             if not row:
                 return False
             ident = row["job_id"]
             owner = row["owner_id"]
             started = time.time()
+            if row["warm"] and (not self.warm_window(self.store.control.settings(), started) or self.generation_busy(db)
+                                or db.execute("SELECT 1 FROM reference_preflights WHERE state IN ('queued','running') LIMIT 1").fetchone()):
+                db.execute("UPDATE video_previews SET state='evicted',warm=0,updated_at=? WHERE job_id=?", (started, ident))
+                return True
             db.execute("UPDATE video_previews SET state='running',updated_at=? WHERE job_id=?", (started, ident))
             write_history(db, "preview", started, started=1, wait_ms=elapsed_ms(row["queued_at"] or row["updated_at"], started))
+            record_stages(db, "preview", started, {"wait": elapsed_ms(row["queued_at"] or row["updated_at"], started)})
         output = self.path(ident)
         temporary = output.with_suffix(".part")
         original = self.store.output(ident)
         state, error = "failed", "兼容预览暂时无法生成。可下载原视频。"
         timed_out = False
+        timings = {}
         binding = (None, None, None, None)
         try:
             source_stamp = self.file_stamp(original)
             if source_stamp is None:
                 raise MediaError("归档原片暂时不可用。")
-            with original.open("rb") as stream:
-                fingerprint = file_digest(stream, "sha256").hexdigest()
+            with measure_stage(timings, "fingerprint"):
+                with original.open("rb") as stream:
+                    fingerprint = file_digest(stream, "sha256").hexdigest()
             if source_stamp != self.file_stamp(original):
                 raise MediaError("归档原片正在更新，请重新生成兼容预览。")
             if fingerprint == row["source_sha256"] and self.matching_artifact(ident, row):
                 binding = (fingerprint, source_stamp, ENCODING_VERSION, row["artifact_stamp"])
                 state, error = "ready", None
                 return True
-            expected = probe_video(original)
+            with measure_stage(timings, "probe"):
+                expected = probe_video(original)
             # Allow the video rate limit, audio and muxing overhead for this duration.
             budget = min(LIMIT, math.ceil(min(60, expected["duration"]) * 687_500) + 3 * MIB)
             reserve_space(self.store.root, budget)
             quota, soft = self.cache_limits(self.store.control.settings())
-            if self.trim(quota, reserve=budget, owner=owner, soft=soft) + budget > quota:
+            used = (sum(item.size for item in self.cache_files()) if row["warm"]
+                    else self.trim(quota, reserve=budget, owner=owner, soft=soft))
+            if used + budget > quota:
                 raise MediaError("预览缓存空间暂时不足，请稍后重试或下载原片。")
             self.root.mkdir(exist_ok=True)
             if temporary.is_symlink() or output.is_symlink():
                 raise MediaError("兼容预览缓存目录不可用。")
-            subprocess.run([
-                "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(original), *ENCODING_OPTIONS,
-                "-fs", str(budget - MIB), str(temporary),
-            ], timeout=90, check=True, capture_output=True)
-            actual = probe_video(temporary)
-            if (temporary.stat().st_size > budget or actual["codec"] != "h264"
-                    or abs(actual["video_duration"] - expected["video_duration"]) > 0.5):
-                raise MediaError(error)
+            with measure_stage(timings, "encode"):
+                subprocess.run([
+                    "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(original), *ENCODING_OPTIONS,
+                    "-fs", str(budget - MIB), str(temporary),
+                ], timeout=90, check=True, capture_output=True)
+            with measure_stage(timings, "verify"):
+                actual = probe_video(temporary)
+                if (temporary.stat().st_size > budget or actual["codec"] != "h264"
+                        or abs(actual["video_duration"] - expected["video_duration"]) > 0.5):
+                    raise MediaError(error)
             current_quota, current_soft = self.cache_limits(self.store.control.settings())
-            if current_quota < quota and self.trim(current_quota, keep=temporary, soft=current_soft) > current_quota:
+            if current_quota < quota and (row["warm"] or self.trim(current_quota, keep=temporary, soft=current_soft) > current_quota):
                 raise MediaError("预览缓存空间暂时不足，请稍后重试或下载原片。")
             if source_stamp != self.file_stamp(original):
                 raise MediaError("归档原片正在更新，请重新生成兼容预览。")
-            temporary.replace(output)
+            with measure_stage(timings, "publish"):
+                temporary.replace(output)
             binding = (fingerprint, source_stamp, ENCODING_VERSION, self.file_stamp(output))
             state, error = "ready", None
         except (OSError, MediaError, subprocess.SubprocessError) as issue:
@@ -273,17 +345,19 @@ class VideoPreviews:
                     LOG.warning("Could not remove temporary video preview job=%s", ident)
             with self.store.connection() as db:
                 now = time.time()
-                db.execute("""UPDATE video_previews SET state=?,updated_at=?,error=?,accessed_at=?,
+                db.execute("""UPDATE video_previews SET state=?,updated_at=?,error=?,accessed_at=?,warm=0,
                               source_sha256=COALESCE(?,source_sha256),source_stamp=COALESCE(?,source_stamp),
                               encoding_version=COALESCE(?,encoding_version),artifact_stamp=COALESCE(?,artifact_stamp)
                               WHERE job_id=?""", (state, now, error, now if state == "ready" else None, *binding, ident))
                 write_history(db, "preview", now, succeeded=int(state == "ready"),
                               failed=int(state == "failed" and not timed_out), timed_out=int(timed_out),
                               run_ms=elapsed_ms(started, now), run_samples=1)
+                record_stages(db, "preview", now, timings)
         return True
 
     def run(self, stop):
         next_trim = 0
+        next_warm = 0
         while not stop.is_set():
             try:
                 if time.monotonic() >= next_trim:
@@ -292,6 +366,9 @@ class VideoPreviews:
                     self.trim(quota, soft=soft)
                 if self.tick():
                     continue
+                if time.monotonic() >= next_warm:
+                    next_warm = time.monotonic() + 60
+                    self.schedule_warm()
             except (sqlite3.Error, OSError, MediaError):
                 LOG.warning("Video preview queue temporarily unavailable")
             stop.wait(2)

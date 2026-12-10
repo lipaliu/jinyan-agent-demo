@@ -11,7 +11,7 @@ import time
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -114,6 +114,26 @@ def upgrade_observability(db):
             PRIMARY KEY(queue,bucket)
         );
         CREATE INDEX background_queue_history_age ON background_queue_history(bucket);
+    """)
+
+
+def upgrade_media_scheduling(db):
+    db.execute("ALTER TABLE video_previews ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE video_previews ADD COLUMN last_played_at REAL")
+    db.execute("ALTER TABLE video_previews ADD COLUMN warm INTEGER NOT NULL DEFAULT 0")
+    apply_schema(db, """
+        CREATE TABLE queue_stage_histogram (
+            bucket INTEGER NOT NULL, queue TEXT NOT NULL, stage TEXT NOT NULL,
+            upper_ms INTEGER NOT NULL, samples INTEGER NOT NULL,
+            PRIMARY KEY(bucket,queue,stage,upper_ms)
+        );
+        CREATE TABLE preview_warm_runs (
+            started_at REAL PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id)
+        );
+        CREATE INDEX preview_warm_by_job ON preview_warm_runs(job_id,started_at);
+        CREATE INDEX video_previews_played ON video_previews(last_played_at DESC) WHERE play_count>0;
+        CREATE INDEX jobs_active_spec ON jobs(provider,capacity_model,capacity_resolution)
+            WHERE state IN ('preparing','submitting','provider_queued','running');
     """)
 
 
@@ -262,6 +282,7 @@ def check_database(path):
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
             "provider_submit_gates", "image_jobs", "video_previews", "worker_status", "hold_assignments", "reference_checks",
             "reference_preflights", "provider_rate_limits", "provider_incidents", "capacity_tracking", "background_queue_history",
+            "queue_stage_histogram", "preview_warm_runs",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -288,6 +309,7 @@ def check_database(path):
             raise ValueError("当前版本的数据库缺少积分订单冲正字段。")
         if version == SCHEMA_VERSION and not {
             "queued_at", "accessed_at", "source_sha256", "source_stamp", "encoding_version", "artifact_stamp",
+            "play_count", "last_played_at", "warm",
         } <= {
             column[1] for column in db.execute("PRAGMA table_info(video_previews)")
         }:

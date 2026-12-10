@@ -194,7 +194,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             now = time.time()
             report = capacity_report(db, settings, now)
             cohorts = capacity_cohorts(db, now)
-        return jsonify(revision=settings["revision"], providers=report, cohorts=cohorts)
+        return jsonify(revision=settings["revision"], providers=report, cohorts=cohorts, spec_slot_limits=settings["spec_slot_limits"])
 
     @console.get("/api/admin/background-queues/history")
     def background_queue_history():

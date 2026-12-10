@@ -1,6 +1,7 @@
 """Per-provider limits and recommendations based on completed task timings."""
 import math
 import time
+from .video_options import DURATION_LIMITS, RESOLUTIONS
 
 
 PROVIDERS = ("ark", "toapis", "runninghub")
@@ -13,6 +14,14 @@ ALERT_FIELDS = {
     "generation": (30, 86400, 1800),
     "archive": (15, 7200, 300),
 }
+SPEC_KEYS = {f"{provider}/{model}/{resolution}" for provider in ("ark", "toapis")
+             for model in DURATION_LIMITS for resolution in RESOLUTIONS}
+
+
+def validate_spec_limits(limits):
+    if (not isinstance(limits, dict) or not limits.keys() <= SPEC_KEYS
+            or any(type(value) is not int or not 1 <= value <= 40 for value in limits.values())):
+        raise ValueError("分规格并发须为受支持的渠道、模型、清晰度和 1–40 的整数。")
 
 
 def group_limit(settings, provider):
