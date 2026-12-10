@@ -155,12 +155,15 @@ def main():
             threads.extend(Thread(target=worker.run, args=(stop,), kwargs={"channel": channel, "stage": stage},
                                   name=f"jinyan-{channel}-{stage}", daemon=True) for channel, stage in WORKER_LANES)
             previews = app.extensions["jinyan_video_previews"]
+            preflights = app.extensions["jinyan_reference_preflights"]
             worker.recover()
             app.extensions["jinyan_image_jobs"].recover()
             previews.recover()
+            preflights.recover()
             threads.extend((Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,),
                                    name="jinyan-image-jobs", daemon=True),
-                            Thread(target=previews.run, args=(stop,), name="jinyan-video-previews", daemon=True)))
+                            Thread(target=previews.run, args=(stop,), name="jinyan-video-previews", daemon=True),
+                            Thread(target=preflights.run, args=(stop,), name="jinyan-reference-preflights", daemon=True)))
             pulse = Thread(target=status.run, args=(stop, tuple(threads), refresh), name="jinyan-heartbeat", daemon=True)
             threads.append(pulse)
         if args.role == "worker":

@@ -7,9 +7,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import hashlib
 import time
-from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 from threading import Lock
@@ -23,12 +21,13 @@ from .body_profile import describe_body, read_body_profile
 from . import scenes as scene_library, wallet
 from .image_jobs import ImageJobs
 from .preview import VideoPreviews
+from .preflight import PreflightFull, ReferencePreflights, supported, verify_metadata
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
     DEFAULT_TOS_REGION, MIB, REFERENCE_DURATIONS, VIDEO_LIMIT, MediaError, TosStorage,
     model_video_constraints, probe_video, reserve_space, save_upload, uploaded_image_reference,
 )
-from .runninghub import RUNNINGHUB_TASK_ID, WHITE_MODEL
+from .runninghub import RUNNINGHUB_TASK_ID, WHITE_MODEL, RunningHub
 from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
 from .store import JOB_GROUPS, QueueFull, RequestConflict
 from .control import DEFAULTS, SettingsConflict
@@ -88,10 +87,7 @@ def validate_available_refs(store, model, refs, owner, channel):
             if url := ref.get("url"):
                 verified = wallet.verified_remote(db, owner, url) if role == "video" and owner else None
                 if verified:
-                    model_video_constraints(verified, model)
-                    if channel == "toapis" and (verified["duration"] > REFERENCE_SECONDS_LIMIT or
-                                                  verified.get("size", 0) > VIDEO_UPLOAD_LIMIT):
-                        raise ValueError("ToAPIs 参考视频须在 15 秒和 50 MB 以内。")
+                    verify_metadata(verified, model, channel)
                 params = {name.lower(): values[0] for name, values in parse_qs(public_https(url).query).items()}
                 for vendor in ("tos", "amz", "oss"):
                     stamp, seconds = (params.get(f"x-{vendor}-{key}", "") for key in ("date", "expires"))
@@ -231,7 +227,7 @@ def read_spec(store, body, *, owner=None):
 
 
 def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connections=None,
-               accounts=True, secure_cookie=False, image_editor=None):
+               accounts=True, secure_cookie=False, image_editor=None, reference_fetcher=None):
     static_dir = Path(__file__).resolve().parent.parent
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -249,12 +245,13 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
                 raise ValueError("已启用账号的数据目录不能用于单人演示。")
         app.get("/api/account/session")(lambda: jsonify(enabled=False, user=None))
     image_edit_lock = Lock()
-    reference_check_lock = Lock()
     image_model = os.getenv("JINYAN_SEEDREAM_MODEL", "").strip()
     image_jobs = ImageJobs(store)
     app.extensions["jinyan_image_jobs"] = image_jobs
     previews = VideoPreviews(store)
     app.extensions["jinyan_video_previews"] = previews
+    preflights = ReferencePreflights(store, reference_fetcher or RunningHub("").fetch_source)
+    app.extensions["jinyan_reference_preflights"] = preflights
     app.extensions["jinyan_worker_status"] = worker_status
 
     def edit_image(model, prompt, images):
@@ -907,34 +904,21 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
         if ident := video.get("white_job_id"):
             return jsonify(verified=True, metadata=check_white_reference(store, ident, model))
         url = video.get("url")
-        if not url or not under(public_https(url).hostname.rstrip(".").lower(), MEDIA_HOSTS):
+        if not supported(url):
             return jsonify(verified=False, note="此来源可按原有渠道规则提交，视频编码与时长需上传原文件核验。")
-        if not reference_check_lock.acquire(blocking=False):
-            abort(429, "已有视频正在预检，请稍后重试。")
+        validate_available_refs(store, model, {"video": video}, owner, worker.generation_provider)
         try:
-            reserve_space(store.root, VIDEO_LIMIT)
-            with TemporaryDirectory(prefix="reference-check-", dir=store.root) as directory:
-                path = Path(directory) / "reference"
-                worker.runninghub.fetch_source(url, path)
-                if worker.generation_provider == "toapis" and path.stat().st_size > VIDEO_UPLOAD_LIMIT:
-                    abort(400, "ToAPIs 参考文件超过 50 MB。")
-                metadata = probe_video(path)
-                metadata["size"] = path.stat().st_size
-                model_video_constraints(metadata, model)
-                if worker.generation_provider == "toapis" and metadata["duration"] > REFERENCE_SECONDS_LIMIT:
-                    abort(400, f"ToAPIs 参考视频不得超过 {REFERENCE_SECONDS_LIMIT} 秒。")
-            if owner:
-                now = time.time()
-                with store.connection() as db:
-                    db.execute("DELETE FROM reference_checks WHERE expires_at<=?", (now,))
-                    db.execute("""INSERT INTO reference_checks VALUES (?,?,?,?)
-                                  ON CONFLICT(owner_id,url_hash) DO UPDATE SET metadata=excluded.metadata,expires_at=excluded.expires_at""",
-                               (owner, hashlib.sha256(url.encode()).hexdigest(), json.dumps(metadata), now + 300))
-            return jsonify(verified=True, metadata=metadata)
-        except ArkError as error:
-            abort(422, str(error))
-        finally:
-            reference_check_lock.release()
+            result = preflights.enqueue(owner, url, model, worker.generation_provider)
+        except PreflightFull as error:
+            abort(429, str(error))
+        return jsonify(result), 200 if result["verified"] else 202
+
+    @app.get("/api/references/check/<ident>")
+    def reference_check_status(ident):
+        result = preflights.get(g.user["id"] if g.user else None, ident) if re.fullmatch(r"[a-f0-9]{32}", ident) else None
+        if not result:
+            abort(404, "找不到该参考视频预检。")
+        return jsonify(result)
 
     @app.get("/api/jobs")
     def history():
@@ -1114,8 +1098,16 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
     def compatible_video(job_id):
         job = job_or_404(job_id, private=True)
         path = previews.path(job_id)
-        if job["state"] != "succeeded" or not path.is_file():
+        if job["state"] != "succeeded" or path.is_symlink() or previews.root.resolve() != previews.root:
             abort(404, "兼容预览还不可用。")
-        return send_file(path, mimetype="video/mp4", conditional=True)
+        try:
+            response = send_file(path, mimetype="video/mp4", conditional=True)
+        except FileNotFoundError:
+            abort(404, "兼容预览已经回收，可重新生成。")
+        try:
+            previews.touch(job_id)
+        except sqlite3.Error:
+            app.logger.warning("Could not record preview access")
+        return response
 
     return app

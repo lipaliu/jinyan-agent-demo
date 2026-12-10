@@ -5,12 +5,14 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import threading
 import time
 
 from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
 from .operations import dispatch_metrics
+from .capacity import PROVIDERS, capacity_alerts, capacity_report, policy, record_rate_limit
 from .provider_result import ProviderResult
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import IMAGE_REFERENCE_FIELDS, PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
@@ -28,7 +30,7 @@ ARCHIVE_URL_REUSE_SECONDS = 600
 BACKGROUND_POLL_INTERVAL = 60
 BACKGROUND_POLL_WINDOW = 24 * 60 * 60
 STAGES = {"submit": ("queued",), "poll": ("provider_queued", "running", "query_failed"), "archive": ("downloading",)}
-WORKER_LANES = tuple((channel, stage) for channel in ("seedance", WHITE_MODEL) for stage in STAGES)
+WORKER_LANES = tuple((channel, stage) for channel in PROVIDERS for stage in STAGES)
 PROVIDER_NAMES = {"ark": "方舟", "toapis": "ToAPIs", "runninghub": "RunningHub"}
 STATUS_EXPLAINED = {
     "queued": "金颜排队",
@@ -157,12 +159,16 @@ class Worker:
         return [name for name, latest in self.heartbeats.copy().items() if now - latest > HEARTBEAT_TIMEOUT]
 
     def operations(self):
+        now = time.time()
+        settings = self.store.control.settings()
         with self.store.connection() as db:
             states = db.execute("""SELECT provider,state,count(*) AS count,min(created_at) AS oldest
                             FROM jobs WHERE state IN ('queued','preparing','submitting','provider_queued','running',
                             'downloading','submit_unknown','query_failed','archive_failed')
                             GROUP BY provider,state ORDER BY provider,state""").fetchall()
-            metrics = dispatch_metrics(db)
+            metrics = dispatch_metrics(db, now)
+            capacities = capacity_report(db, settings, now)
+            supplier_alerts = capacity_alerts(db, capacities, now)
         disk = shutil.disk_usage(self.store.root)
         by_state = [dict(row) for row in states]
         alerts = []
@@ -172,12 +178,11 @@ class Worker:
             alerts.append("任务进程心跳超过五分钟")
         if metrics["aged_hold_jobs"]:
             alerts.append(f"有 {metrics['aged_hold_jobs']} 单的积分预留已超过六小时")
-        if any(row["state"] == "queued" and time.time() - row["oldest"] > 600 for row in by_state):
-            alerts.append("有任务已排队十分钟")
+        alerts.extend(PROVIDER_NAMES[item["provider"]] + " · " + item["label"] for item in supplier_alerts)
         if any(row["state"] in ("submit_unknown", "query_failed", "archive_failed") for row in by_state):
             alerts.append("有上游单号、查询或成片归档待处理")
         return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2),
-                **metrics}
+                "providers": capacities, "provider_alerts": supplier_alerts, **metrics}
 
     def relay_reference(self, relay, owner, path, mime, identity):
         cache_key = (owner, relay, relay.key, mime, identity)
@@ -303,7 +308,7 @@ class Worker:
 
     def space_submission(self, provider, limits):
         if limits:
-            self.store.delay_provider_submission(provider, limits["submit_interval_seconds"])
+            self.store.delay_provider_submission(provider, policy(limits, provider)["submit_interval_seconds"])
 
     def update_job(self, job, state, **fields):
         updated = self.store.update(job["id"], state, expected=(job["state"], job["state_revision"]), **fields)
@@ -422,7 +427,11 @@ class Worker:
 
     def tick(self, channel=None, stage=None):
         clients = {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}
-        allowed = ("runninghub",) if channel == WHITE_MODEL else ("ark", "toapis") if channel == "seedance" else clients
+        allowed = (channel,) if channel in clients else clients
+        if channel == WHITE_MODEL:
+            allowed = ("runninghub",)
+        elif channel == "seedance":
+            allowed = ("ark", "toapis")
         providers = tuple(name for name in allowed if clients[name] and clients[name].ready)
         if not providers:
             return False
@@ -456,6 +465,11 @@ class Worker:
             else:
                 self.poll(job)
         except ArkError as error:
+            if error.status == 429:
+                try:
+                    record_rate_limit(self.store, job["provider"])
+                except sqlite3.Error:
+                    LOG.warning("Could not record provider rate limit provider=%s", job["provider"])
             authorization_error = error.status in (401, 403)
             attempts = job["attempts"] + 1
             retry_limit = config.get("retry_limit", RETRY_LIMIT)
@@ -504,7 +518,7 @@ class Worker:
         while not stop.is_set():
             self.heartbeats[(channel or "default", stage or "all")] = time.monotonic()
             try:
-                if channel in (None, "seedance") and stage in (None, "poll") and time.monotonic() >= next_report:
+                if channel in (None, "seedance", "ark") and stage in (None, "poll") and time.monotonic() >= next_report:
                     next_report = time.monotonic() + OPERATIONS_INTERVAL
                     alerts = self.operations()["alerts"]
                     if alerts != last_alerts:

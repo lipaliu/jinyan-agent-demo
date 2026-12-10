@@ -11,6 +11,7 @@ from flask import Blueprint, Response, abort, g, jsonify, request
 from . import links, wallet
 from .toapis import ToApis
 from .billing_routes import register_billing
+from .capacity import PROVIDERS, capacity_report
 from .console_fields import data, field, flag
 from .control import SettingsConflict, record_operation, safe_user
 from .database import DB_FILENAME, SCHEMA_VERSION, check_database
@@ -184,6 +185,49 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
                 report["alerts"].append("当前版本的 Worker 心跳缺失")
         return jsonify(report)
 
+    @console.get("/api/admin/provider-capacity")
+    def provider_capacity():
+        settings = control.settings()
+        with store.connection() as db:
+            report = capacity_report(db, settings)
+        return jsonify(revision=settings["revision"], providers=report)
+
+    @console.get("/api/admin/preview-cache")
+    def preview_capacity():
+        return jsonify(app.extensions["jinyan_video_previews"].usage())
+
+    @console.put("/api/admin/provider-capacity/<provider>")
+    def save_provider_capacity(provider):
+        require_super_admin()
+        if provider not in PROVIDERS:
+            abort(404, "找不到该供应商。")
+        body = data()
+        settings = control.settings()
+        revision = revision_of(body)
+        if revision != settings["revision"]:
+            raise SettingsConflict("容量配置已变化，请刷新后再保存。")
+        limits = dict(settings["provider_limits"])
+        mode = body.get("mode")
+        if mode == "measured":
+            with store.connection() as db:
+                report = capacity_report(db, settings)[provider]
+            rule = report["recommended"]
+            if rule is None:
+                raise SettingsConflict(report["reason"])
+            if body.get("expected") != rule or body.get("samples") != report["samples"]:
+                raise SettingsConflict("供应商实测结果已变化，请重新核对建议。")
+            evidence = {"samples": report["samples"], "observed_peak_active": report["observed_peak_active"],
+                        "p95": report["p95"], "rate_limits_15m": report["rate_limits_15m"]}
+        elif mode == "manual":
+            rule, evidence = body.get("settings"), {}
+        else:
+            abort(400, "请选择手动配置或应用实测建议。")
+        limits[provider] = rule
+        result = control.save_settings({"revision": revision, "provider_limits": limits},
+                                       audit=(g.user["id"], "provider_capacity", provider,
+                                              json.dumps({"settings": rule, "mode": mode, **evidence}, ensure_ascii=False)))
+        return jsonify(revision=result["revision"])
+
     @console.get("/api/admin/metrics")
     def metrics():
         report = worker.operations()
@@ -197,6 +241,15 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         for row in report["open_jobs"]:
             if row["provider"] in ("ark", "toapis", "runninghub") and re.fullmatch(r"[a-z_]+", row["state"]):
                 lines.append(f'jinyan_open_jobs{{provider="{row["provider"]}",state="{row["state"]}"}} {row["count"]}')
+        for provider, measured in report["providers"].items():
+            lines.append(f'jinyan_provider_rate_limits_15m{{provider="{provider}"}} {measured["rate_limits_15m"]}')
+            lines.append(f'jinyan_provider_active_limit{{provider="{provider}"}} {measured["effective_max_active"]}')
+            lines.append(f'jinyan_provider_samples{{provider="{provider}"}} {measured["samples"]}')
+            for stage, value in measured["p95"].items():
+                if value is not None:
+                    lines.append(f'jinyan_provider_stage_p95_seconds{{provider="{provider}",stage="{stage}"}} {value}')
+        lines.extend(f'jinyan_provider_alert{{provider="{item["provider"]}",stage="{item["stage"]}"}} 1'
+                     for item in report["provider_alerts"])
         return Response("\n".join(lines) + "\n", content_type="text/plain; version=0.0.4; charset=utf-8")
 
     @console.get("/api/admin/connections/tos/lifecycle")
@@ -509,7 +562,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         kind = request.args.get("kind", "")
         categories = {
             "": (), "requests": ("request",), "accounts": ("login", "user_create", "user_update", "password_change", "user_sessions_revoke", "provider_asset_grant"),
-            "settings": ("settings", "connection_save", "connection_test", "scene_visibility", "template_save"),
+            "settings": ("settings", "connection_save", "connection_test", "scene_visibility", "template_save", "provider_capacity"),
             "billing": ("points_adjustment", "provider_cost", "model_point_rate", "point_package", "point_order_paid"),
             "tasks": ("admin_job_access", "admin_scene_access", "link_resolved", "job_close_no_delivery"),
             "communications": ("notice_save", "feedback_reply"),

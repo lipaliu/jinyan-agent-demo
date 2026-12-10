@@ -7,11 +7,12 @@ import time
 from uuid import uuid4
 
 from .control import Control, SettingsConflict, migrate
+from .capacity import group_limit, policy
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
 from .database import (
     DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_image_jobs, upgrade_integrated_release, upgrade_routing,
-    upgrade_followup, upgrade_order_review, upgrade_scenes, upgrade_wallet,
+    upgrade_capacity, upgrade_followup, upgrade_order_review, upgrade_scenes, upgrade_wallet,
 )
 from .seedance import MODELS
 
@@ -112,6 +113,8 @@ class Store:
                 upgrade_order_review(db)
             if version < 13:
                 upgrade_followup(db)
+            if version < 14:
+                upgrade_capacity(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
@@ -206,9 +209,16 @@ class Store:
 
     @staticmethod
     def active_counts(db):
-        rows = db.execute("""SELECT provider='runninghub' AS white, count(*) AS count
-                             FROM jobs WHERE state IN (?,?,?,?) GROUP BY white""", EXECUTING)
-        return {bool(row["white"]): row["count"] for row in rows}
+        rows = db.execute("""SELECT provider,count(*) AS count
+                             FROM jobs WHERE state IN (?,?,?,?) GROUP BY provider""", EXECUTING)
+        return {row["provider"]: row["count"] for row in rows}
+
+    @staticmethod
+    def has_slot(config, provider, counts):
+        white = provider == "runninghub"
+        active = sum(count for name, count in counts.items() if (name == "runninghub") == white)
+        return (not config["paused"] and active < group_limit(config, provider)
+                and counts.get(provider, 0) < policy(config, provider)["max_active"])
 
     def next_job(self, config=None, *, providers=("ark", "toapis", "runninghub"), states=WAITING,
                  submitting_providers=None):
@@ -217,12 +227,12 @@ class Store:
         provider_marks = ",".join("?" for _ in providers)
         state_marks = ",".join("?" for _ in states)
         submitters = providers if submitting_providers is None else submitting_providers
-        submit_marks = ",".join("?" for _ in submitters) or "NULL"
         now = time.time()
         with self.connection() as db:
-            counts = self.active_counts(db) if config and "queued" in states else {}
-            video_open = not config or not config["paused"] and counts.get(False, 0) < config["max_active"]
-            white_open = not config or not config["paused"] and counts.get(True, 0) < config["max_white_active"]
+            if config and "queued" in states:
+                counts = self.active_counts(db)
+                submitters = tuple(name for name in submitters if self.has_slot(config, name, counts))
+            submit_marks = ",".join("?" for _ in submitters) or "NULL"
             preferred = config["max_active_per_user"] if config else 0
             row = db.execute(
                 f"""WITH active AS (
@@ -234,14 +244,12 @@ class Store:
                     WHERE j.state IN ({state_marks}) AND j.next_at<=?
                       AND (j.state!='query_failed' OR j.background_poll_until>?)
                       AND j.provider IN ({provider_marks})
-                      AND (j.state!='queued' OR (j.provider IN ({submit_marks})
-                           AND CASE WHEN j.provider='runninghub' THEN ? ELSE ? END))
+                      AND (j.state!='queued' OR j.provider IN ({submit_marks}))
                     ORDER BY
                       CASE WHEN j.state='queued' AND ? > 0 AND COALESCE(a.slots,0) >= ? THEN 1 ELSE 0 END,
                       CASE WHEN j.state='queued' AND ? > 0 THEN COALESCE(a.slots,0) ELSE 0 END,
                       j.next_at, j.created_at, j.id LIMIT 1""",
-                (*EXECUTING, *states, now, now, *providers, *submitters, white_open, video_open,
-                 preferred, preferred, preferred),
+                (*EXECUTING, *states, now, now, *providers, *submitters, preferred, preferred, preferred),
             ).fetchone()
             return dict(row) if row else None
 
@@ -261,11 +269,8 @@ class Store:
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if config:
-                white = job["provider"] == "runninghub"
-                limit = config["max_white_active"] if white else config["max_active"]
-                if config["paused"] or self.active_counts(db).get(white, 0) >= limit:
-                    return False
+            if config and not self.has_slot(config, job["provider"], self.active_counts(db)):
+                return False
             return bool(db.execute(
                 """UPDATE jobs SET state='preparing', updated_at=?, stage_started_at=?,
                    first_preparing_at=COALESCE(first_preparing_at,?), error=NULL, failure_code=NULL,

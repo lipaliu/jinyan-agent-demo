@@ -184,8 +184,8 @@ export function wireVideoPreview(host, video, job) {
       if (result.state === 'ready') {
         hint.textContent = '';
         video.src = result.url;
-      } else if (result.state === 'failed') {
-        hint.textContent = result.error;
+      } else if (result.state === 'failed' || result.state === 'needed') {
+        hint.textContent = result.error || '兼容预览已被回收，可重新生成。';
         retry.hidden = false;
       } else {
         hint.textContent = '正在准备兼容预览…';
@@ -989,22 +989,51 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady, editOri
   }
   window.addEventListener('generation-controls', selectionChanged);
   byId('chkSilent').addEventListener('change', selectionChanged);
-  byId('checkVideoReference').onclick = async (event) => {
-    const button = event.currentTarget;
-    const status = byId('videoPreflight');
-    button.disabled = true;
-    status.textContent = '正在核验参考视频…';
+  let preflightController;
+  const preflightButton = byId('checkVideoReference');
+  const preflightStatus = byId('videoPreflight');
+  function invalidatePreflight() {
+    preflightController?.abort();
+    preflightController = null;
+    preflightButton.disabled = false;
+    preflightStatus.textContent = '';
+  }
+  window.addEventListener('generation-input', invalidatePreflight);
+  byId('videoUrlInput').addEventListener('input', invalidatePreflight);
+  byId('modelSelect').addEventListener('change', invalidatePreflight);
+  preflightButton.onclick = async () => {
+    let controller;
     try {
       const { video, spec } = readForm();
       if (!video || video.file) throw new Error('请选择视频直链或已归档白模。上传视频会在提交前核验。');
-      const result = await api('/api/references/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ video, model: spec.model }) });
+      controller = new AbortController();
+      preflightController = controller;
+      const { signal } = controller;
+      preflightButton.disabled = true;
+      preflightStatus.textContent = '正在登记参考视频预检…';
+      let result = await api('/api/references/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal, body: JSON.stringify({ video, model: spec.model }) });
+      const end = Date.now() + 310000;
+      while (['queued', 'running'].includes(result.state)) {
+        signal.throwIfAborted();
+        preflightStatus.textContent = result.state === 'queued' ? '已排队，可继续编辑其他参数。' : '正在读取直链并核验视频…';
+        if (Date.now() >= end) throw new Error('本次等待已超时，请点击预检查询结果。');
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        signal.throwIfAborted();
+        result = await api('/api/references/check/' + encodeURIComponent(result.id), { signal });
+      }
+      signal.throwIfAborted();
       const m = result.metadata;
-      status.textContent = result.verified ? `已核验 · ${m.width} × ${m.height} · ${m.duration.toFixed(2)} 秒 · ${m.codec}` : result.note;
+      preflightStatus.textContent = result.verified ? `已核验 · ${m.width} × ${m.height} · ${m.duration.toFixed(2)} 秒 · ${m.codec}`
+        : result.error || result.note;
+      if (result.verified) void refreshQuote();
     } catch (error) {
-      status.textContent = error.message;
+      if (!controller?.signal.aborted) preflightStatus.textContent = error.message;
     } finally {
-      button.disabled = false;
+      if (preflightController === controller) {
+        preflightController = null;
+        preflightButton.disabled = false;
+      }
     }
   };
   byId('modelSelect').addEventListener('input', () => applyVideoOptions(config));

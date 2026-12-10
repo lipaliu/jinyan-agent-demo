@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .database import apply_schema
+from .capacity import validate_limits
 from .seedance import MODELS
 from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, read_output_options
 
@@ -26,6 +27,7 @@ DEFAULTS = {
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
     "max_white_active": 1, "submit_interval_seconds": 1,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
+    "preview_cache_mib": 1024, "provider_limits": {},
 }
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -330,7 +332,7 @@ class Control:
             row = db.execute("SELECT revision,value FROM runtime_settings WHERE id=1").fetchone()
         return {**DEFAULTS, **json.loads(row["value"]), "revision": row["revision"]}
 
-    def save_settings(self, body):
+    def save_settings(self, body, *, audit=None):
         current = self.settings()
         revision = body.get("revision")
         if type(revision) is not int or current["revision"] != revision:
@@ -347,13 +349,14 @@ class Control:
             ("poll_seconds", 3, 120), ("retry_limit", 1, 12), ("provider_wait_minutes", 0, 1440),
             ("max_active", 1, 40), ("max_active_per_user", 1, 40), ("max_white_active", 1, 12),
             ("submit_interval_seconds", 1, 60), ("max_queued_per_user", 1, 200),
-            ("tos_expires", 3600, 604800),
+            ("tos_expires", 3600, 604800), ("preview_cache_mib", 40, 32768),
         ):
             value = values[key]
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{key} 超出允许范围 {low}–{high}。")
         if values["max_active_per_user"] > values["max_active"]:
             raise ValueError("单账号并发不能超过全站并发。")
+        validate_limits(values["provider_limits"])
         read_output_options({name: values["default_" + name] for name in ("model", "duration", "resolution", "ratio")})
         if not isinstance(values["prompt"], str) or len(values["prompt"]) > 3000:
             raise ValueError("默认提示词最多 3000 字。")
@@ -362,6 +365,8 @@ class Control:
                 "UPDATE runtime_settings SET value=?, revision=revision+1 WHERE id=1 AND revision=?",
                 (json.dumps(values, ensure_ascii=False), revision),
             ).rowcount
+            if updated and audit:
+                record_operation(db, *audit)
         if not updated:
             raise SettingsConflict("配置已变化，请刷新后再保存。")
         return {**values, "revision": revision + 1}
@@ -373,7 +378,8 @@ class Control:
             raw = path.read_bytes()
         except FileNotFoundError:
             with self.store.connection() as db:
-                if db.execute("SELECT 1 FROM service_secrets LIMIT 1").fetchone():
+                if (db.execute("SELECT 1 FROM service_secrets LIMIT 1").fetchone()
+                        or db.execute("SELECT 1 FROM reference_preflights WHERE input_ciphertext IS NOT NULL LIMIT 1").fetchone()):
                     raise ValueError("配置加密密钥文件缺失，请恢复备份。") from None
             try:
                 with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as key:

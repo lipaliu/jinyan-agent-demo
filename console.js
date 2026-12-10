@@ -315,6 +315,11 @@ async function settings(host) {
   const { durations, resolutions, ratios } = overview.video_options;
   let state = overview.settings;
   const box = card('模型、生成默认值与任务调度', host);
+  const storageStatus = element('p', '');
+  const loadStorage = () => api('/api/admin/preview-cache').then(result => {
+    const mib = value => (value / 1048576).toFixed(1);
+    storageStatus.textContent = '预览缓存占用 ' + mib(result.used_bytes) + ' / ' + mib(result.quota_bytes) + ' MiB · ' + result.files + ' 个预览';
+  }).catch(error => { storageStatus.textContent = error.message; });
   const config = form(box, async () => {
     const payload = values(config);
     const savedFields = JSON.stringify(payload);
@@ -325,6 +330,7 @@ async function settings(host) {
     state = saved;
     initial = savedFields;
     updateDirty();
+    void loadStorage();
     return { message: '已保存配置版本 ' + saved.revision };
   });
   for (const model of models) {
@@ -344,6 +350,7 @@ async function settings(host) {
     ['视频生成在途上限', 'max_active', 1, 40], ['单账号竞争时优先额度', 'max_active_per_user', 1, 40],
     ['RunningHub 白模在途上限', 'max_white_active', 1, 12], ['同渠道两次提交最小间隔（秒）', 'submit_interval_seconds', 1, 60],
     ['单账号等待队列上限', 'max_queued_per_user', 1, 200], ['参考视频签名时效（秒）', 'tos_expires', 3600, 604800],
+    ['兼容预览存储配额（MiB）', 'preview_cache_mib', 40, 32768],
   ]) {
     input(config, label, name, { type: 'number', min, max, value: state[name], required: true });
   }
@@ -370,7 +377,7 @@ async function settings(host) {
   for (const [name, fields] of [
     ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
     ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds', 'max_queued_per_user', 'paused']],
-    ['查询重试与素材', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled']],
+    ['查询重试、素材与预览', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled', 'preview_cache_mib']],
   ]) {
     const group = node('fieldset', undefined, 'settings-group');
     group.append(node('legend', name));
@@ -391,6 +398,65 @@ async function settings(host) {
   config.addEventListener('change', updateDirty);
   updateDirty();
   if (!superAdmin) for (const control of config.elements) control.disabled = true;
+  box.append(storageStatus);
+  void loadStorage();
+  await providerCapacity(host, revision => { state.revision = revision; });
+}
+
+async function providerCapacity(host, updateRevision) {
+  const section = card('供应商实测与调度', host);
+  const list = element('div');
+  const status = element('p', '');
+  status.setAttribute('role', 'status');
+  section.append(element('p', '根据最近 7 天完整任务的并发峰值和阶段 P95 给出建议，应用后仍受全站并发上限限制。'),
+    action('刷新供应商实测', load), status, list);
+  const names = { ark: '方舟', toapis: 'ToAPIs', runninghub: 'RunningHub' };
+  const fields = [
+    ['渠道在途上限', 'max_active', 1, 40], ['最小提交间隔（秒）', 'submit_interval_seconds', 1, 60],
+    ['排队告警（秒）', 'queue_alert_seconds', 15, 3600], ['素材准备与提交告警（秒）', 'submission_alert_seconds', 15, 7200],
+    ['上游生成告警（秒）', 'generation_alert_seconds', 30, 86400], ['归档告警（秒）', 'archive_alert_seconds', 15, 7200],
+    ['15 分钟内限流告警次数', 'rate_limit_alert_count', 1, 100],
+  ];
+  async function load() {
+    const report = await api('/api/admin/provider-capacity');
+    list.replaceChildren();
+    for (const [provider, metrics] of Object.entries(report.providers)) {
+      const pane = element('details');
+      pane.append(element('summary', names[provider] + ' · 生效并发 ' + metrics.effective_max_active + ' · 样本 ' + metrics.samples + ' 单'));
+      const phases = [
+        ['排队', 'queue'], ['准备素材', 'preparation'], ['提交请求', 'submit_request'],
+        ['上游生成', 'generation'], ['归档', 'archive'],
+      ].flatMap(([name, field]) => metrics.p95[field] == null ? [] : [name + ' ' + metrics.p95[field] + ' 秒']);
+      if (phases.length) pane.append(element('p', '阶段 P95 · ' + phases.join(' · ')));
+      pane.append(element('p', '实测并发峰值 ' + metrics.observed_peak_active + ' · 最近 15 分钟限流 ' + metrics.rate_limits_15m + ' 次'));
+      if (metrics.reason) pane.append(element('p', metrics.reason));
+      const proposal = metrics.recommended;
+      if (proposal) {
+        pane.append(element('p', '建议并发 ' + proposal.max_active + ' · 排队告警 ' + proposal.queue_alert_seconds +
+          ' 秒 · 素材准备与提交告警 ' + proposal.submission_alert_seconds + ' 秒 · 生成告警 ' +
+          proposal.generation_alert_seconds + ' 秒 · 归档告警 ' + proposal.archive_alert_seconds + ' 秒'));
+      }
+      if (superAdmin) {
+        const path = '/api/admin/provider-capacity/' + provider;
+        const save = async body => {
+          const result = await request(path, { ...body, revision: report.revision }, 'PUT');
+          updateRevision(result.revision);
+          await load();
+          status.textContent = '已保存 ' + names[provider] + ' 的容量配置。';
+        };
+        if (proposal) pane.append(action('应用' + names[provider] + '实测建议',
+          () => save({ mode: 'measured', samples: metrics.samples, expected: proposal })));
+        const editor = form(pane, () => save({ mode: 'manual', settings: values(editor) }), '保存' + names[provider] + '策略');
+        editor.classList.add('two');
+        for (const [label, field, min, maximum] of fields) {
+          const max = field === 'max_active' && provider === 'runninghub' ? 12 : maximum;
+          input(editor, label, field, { type: 'number', min, max, required: true, value: metrics.settings[field] });
+        }
+      }
+      list.append(pane);
+    }
+  }
+  await load();
 }
 
 async function jobs(host) {
@@ -965,6 +1031,7 @@ async function operations(host) {
     login: '登录', user_create: '新建账号', user_update: '更新账号', password_change: '修改密码',
     user_sessions_revoke: '撤销会话', provider_asset_grant: '素材授权', request: '异常请求', settings: '保存生成配置',
     connection_save: '保存供应商连接', connection_test: '测试供应商连接', template_save: '保存模板',
+    provider_capacity: '保存供应商容量策略',
     points_adjustment: '调整积分', provider_cost: '核账', model_point_rate: '更新费率', point_package: '保存套餐',
     point_order_paid: '核款到账', point_order_reversed: '积分订单冲正',
     admin_job_access: '查看任务', job_close_no_delivery: '终止未交付任务',

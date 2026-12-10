@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -43,6 +43,26 @@ def upgrade_followup(db):
             expires_at REAL NOT NULL, PRIMARY KEY(owner_id,url_hash)
         );
         CREATE INDEX image_history_order ON image_jobs(owner_id,created_at DESC,id DESC);
+    """)
+
+
+def upgrade_capacity(db):
+    db.execute("ALTER TABLE video_previews ADD COLUMN accessed_at REAL")
+    apply_schema(db, """
+        CREATE TABLE reference_preflights (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, url_hash TEXT NOT NULL,
+            model TEXT NOT NULL, provider TEXT NOT NULL, input_ciphertext BLOB,
+            state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed')),
+            created_at REAL NOT NULL, updated_at REAL NOT NULL, expires_at REAL NOT NULL,
+            metadata TEXT, error TEXT
+        );
+        CREATE INDEX reference_preflights_queue ON reference_preflights(state,created_at);
+        CREATE INDEX reference_preflights_owner ON reference_preflights(owner,url_hash,model,provider);
+        CREATE INDEX jobs_provider_archive ON jobs(provider,updated_at DESC) WHERE state='succeeded';
+        CREATE TABLE provider_rate_limits (
+            provider TEXT NOT NULL, minute INTEGER NOT NULL, count INTEGER NOT NULL,
+            PRIMARY KEY(provider,minute)
+        );
     """)
 
 
@@ -183,11 +203,14 @@ def check_database(path):
         secret_table = db.execute("SELECT 1 FROM sqlite_schema WHERE name='service_secrets' AND type='table'").fetchone()
         encrypted = bool(secret_table and db.execute("SELECT 1 FROM service_secrets LIMIT 1").fetchone())
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "reference_preflights" in tables:
+            encrypted |= bool(db.execute("SELECT 1 FROM reference_preflights WHERE input_ciphertext IS NOT NULL LIMIT 1").fetchone())
         if version == SCHEMA_VERSION and not {
             "users", "sessions", "jobs", "assets", "service_secrets", "operations", "points_ledger",
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
             "provider_submit_gates", "image_jobs", "video_previews", "worker_status", "hold_assignments", "reference_checks",
+            "reference_preflights", "provider_rate_limits",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -313,6 +336,9 @@ def check_configuration_key(database, key_path):
         with closing(open_readonly(database)) as db:
             for ciphertext, in db.execute("SELECT ciphertext FROM service_secrets"):
                 json.loads(vault.decrypt(ciphertext))
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='reference_preflights' AND type='table'").fetchone():
+                for ciphertext, in db.execute("SELECT input_ciphertext FROM reference_preflights WHERE input_ciphertext IS NOT NULL"):
+                    json.loads(vault.decrypt(ciphertext))
     except (InvalidToken, ValueError, TypeError) as error:
         raise ValueError("配置密钥无法解密快照中的凭据。") from error
 

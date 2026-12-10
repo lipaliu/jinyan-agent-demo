@@ -4,6 +4,7 @@ import argparse
 from io import BytesIO
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 from threading import Event, Thread
@@ -99,18 +100,24 @@ def main():
     threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": "seedance", "stage": stage}, daemon=True)
                for stage in STAGES]
     os.environ["JINYAN_SEEDREAM_MODEL"] = "offline-image-model"
+    def slow_reference(_url, target, *, limit):
+        time.sleep(3)
+        copyfile(args.data_dir / "reference.mp4", target)
+
     app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads),
-                     image_editor=lambda *_: BytesIO(sample_image.read_bytes()))
+                     image_editor=lambda *_: BytesIO(sample_image.read_bytes()), reference_fetcher=slow_reference)
     app.get("/_fixture/reference.mp4", endpoint="fixture_video")(
         lambda: send_file(args.data_dir.resolve() / "reference.mp4", mimetype="video/mp4")
     )
     app.get("/_fixture/garment.jpg", endpoint="fixture_garment")(lambda: send_file(sample_image, mimetype="image/jpeg"))
     image_worker = Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,), daemon=True)
     preview_worker = Thread(target=app.extensions["jinyan_video_previews"].run, args=(stop,), daemon=True)
+    preflight_worker = Thread(target=app.extensions["jinyan_reference_preflights"].run, args=(stop,), daemon=True)
     for thread in threads:
         thread.start()
     image_worker.start()
     preview_worker.start()
+    preflight_worker.start()
     try:
         serve(app, host="127.0.0.1", port=args.port)
     finally:
@@ -119,6 +126,7 @@ def main():
             thread.join(timeout=5)
         image_worker.join(timeout=5)
         preview_worker.join(timeout=5)
+        preflight_worker.join(timeout=5)
 
 
 if __name__ == "__main__":
