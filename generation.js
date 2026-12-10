@@ -8,7 +8,7 @@ class ApiError extends Error {
   }
 }
 
-async function api(path, options) {
+export async function api(path, options) {
   let response;
   try {
     response = await fetch(path, options);
@@ -30,7 +30,7 @@ async function upload(file, kind) {
   return { upload_id: asset.id };
 }
 
-function el(tag, className, text) {
+export function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text) node.textContent = text;
@@ -43,7 +43,7 @@ function jobElement(job, onAction) {
   header.append(
     el('strong', '', job.title),
     el('span', 'field-hint', job.model.replace('seedance-', 'Seedance ') + ' · ' + job.duration + ' 秒'),
-    el('span', 'field-hint', job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
+    el('span', 'job-status status-' + job.group, job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
   );
   item.append(header);
   if (job.progress != null) {
@@ -54,7 +54,23 @@ function jobElement(job, onAction) {
     item.append(bar);
   }
   if (job.error) item.append(el('p', 'field-hint warn', job.error));
-  if (job.task_id) item.append(el('small', 'field-hint', '方舟单号 ' + job.task_id));
+  const taskInfo = el('div', 'run-actions');
+  const stamp = new Date(job.created_at * 1000).toLocaleString('zh-CN', { hour12: false });
+  taskInfo.append(el('time', 'field-hint', stamp));
+  const taskId = job.task_id || job.id;
+  taskInfo.append(el('small', 'field-hint', (job.task_id ? '方舟单号 ' : '本地单号 ') + taskId));
+  const copy = el('button', 'link-btn', '复制单号');
+  copy.type = 'button';
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(taskId);
+      copy.textContent = '已复制';
+    } catch {
+      copy.textContent = '请手动复制单号';
+    }
+  });
+  taskInfo.append(copy);
+  item.append(taskInfo);
 
   const action = {
     queued: ['cancel', '取消未提交任务'],
@@ -99,6 +115,7 @@ function jobElement(job, onAction) {
     const video = el('video');
     video.preload = 'none';
     video.controls = true;
+    video.playsInline = true;
     video.src = job.video_url;
     preview.append(video);
     const link = el('a', 'link-btn', '下载 MP4');
@@ -130,15 +147,30 @@ export function mountGeneration(readForm) {
     }
   }
   let refreshing = false;
-  let offset = null;
+  let historyVersion = 0;
+  let cursor = null;
   let historyExpanded = false;
+  let searchTimer;
   const visibleJobs = new Map();
   const button = byId('submitBtn');
   const strip = byId('runsStrip');
   const historyMore = byId('historyMore');
+  const historyFilter = byId('historyFilter');
+  const historySearch = byId('historySearch');
+  const historyMessage = byId('historyMessage');
+  const recentJobLink = byId('recentJobLink');
   const message = byId('generationMessage');
   const keyForm = byId('arkKeyForm');
   const keyInput = byId('arkKeyInput');
+  const tosForm = byId('tosForm');
+  const tosMessage = byId('tosMessage');
+
+  function showConfig() {
+    keyForm.hidden = config.generation_ready;
+    tosForm.hidden = config.local_video_ready;
+    byId('tosState').textContent = config.local_video_ready ? 'TOS 已启用' : '尚未配置 TOS';
+    updateButton();
+  }
 
   function report(text, error = false) {
     message.textContent = text;
@@ -153,7 +185,7 @@ export function mountGeneration(readForm) {
   async function loadConfig() {
     try {
       config = await api('/api/config');
-      keyForm.hidden = config.generation_ready;
+      showConfig();
       if (!config.generation_ready) {
         report('火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
       } else if (!config.local_video_ready) {
@@ -172,56 +204,89 @@ export function mountGeneration(readForm) {
       options.body = JSON.stringify({ task_id: taskId });
     }
     updateJob(await api('/api/jobs/' + id + '/' + action, options));
+    refreshHistory();
+  }
+
+  function removeJob(id) {
+    visibleJobs.get(id)?.node.remove();
+    visibleJobs.delete(id);
   }
 
   function updateJob(job) {
     const existing = visibleJobs.get(job.id);
-    if (existing && (existing.updated_at > job.updated_at ||
-        (existing.updated_at === job.updated_at && existing.state === job.state))) return existing.node;
+    if (existing?.job.updated_at > job.updated_at) return existing.node;
+    if (historyFilter.value && historyFilter.value !== job.group) {
+      removeJob(job.id);
+      return null;
+    }
+    if (existing?.job.updated_at === job.updated_at && existing.job.state === job.state) return existing.node;
     const node = jobElement(job, runAction);
     if (existing) existing.node.replaceWith(node);
-    visibleJobs.set(job.id, { node, state: job.state, updated_at: job.updated_at });
+    visibleJobs.set(job.id, { node, job });
     return node;
   }
 
   async function refreshHistory(loadMore = false) {
-    if (refreshing || (loadMore && offset === null)) return;
+    if (refreshing || byId('historyView').hidden || (loadMore && cursor === null)) return;
+    const version = historyVersion;
     refreshing = true;
     historyMore.disabled = true;
+    const params = new URLSearchParams({ status: historyFilter.value, q: historySearch.value.trim() });
+    if (loadMore) params.set('before', cursor);
     try {
-      const data = await api('/api/jobs' + (loadMore ? '?offset=' + offset : ''));
+      const data = await api('/api/jobs?' + params);
+      if (version !== historyVersion) return;
       if (loadMore) {
         historyExpanded = true;
         for (const job of data.jobs) {
           const node = updateJob(job);
-          if (!node.isConnected) strip.append(node);
+          if (node && !node.isConnected) strip.append(node);
         }
       } else {
         for (const job of [...data.jobs].reverse()) {
           const node = updateJob(job);
-          if (!node.isConnected) strip.prepend(node);
+          if (node && !node.isConnected) strip.prepend(node);
         }
         const recent = new Set(data.jobs.map((job) => job.id));
-        const olderActiveJobs = [...visibleJobs].filter(([id, job]) => !recent.has(id) && activeStates.has(job.state));
-        const refreshed = await Promise.allSettled(olderActiveJobs.map(([id]) => api('/api/jobs/' + id)));
-        for (const result of refreshed) {
-          if (result.status === 'fulfilled') updateJob(result.value);
+        const older = [...visibleJobs].filter(([id]) => !recent.has(id));
+        if (!historyExpanded) {
+          for (const [id] of older) removeJob(id);
+        } else {
+          const refreshed = await Promise.allSettled(
+            older.filter(([, item]) => activeStates.has(item.job.state) || item.job.group === 'attention')
+              .map(([id]) => api('/api/jobs/' + id))
+          );
+          if (version !== historyVersion) return;
+          for (const result of refreshed) {
+            if (result.status === 'fulfilled') updateJob(result.value);
+          }
         }
       }
-      if (loadMore || !historyExpanded) offset = data.next_offset;
-      historyMore.hidden = offset === null;
-      byId('runCount').textContent = String(visibleJobs.size);
-      byId('historyMessage').textContent = '';
+      if (loadMore || !historyExpanded) cursor = data.next_cursor;
+      historyMore.hidden = cursor === null;
+      historyMessage.textContent = visibleJobs.size ? '' : '没有符合条件的任务记录。';
     } catch (error) {
-      byId('historyMessage').textContent = error.message;
+      if (version === historyVersion) historyMessage.textContent = error.message;
     } finally {
       refreshing = false;
       historyMore.disabled = false;
+      if (version !== historyVersion) refreshHistory();
     }
   }
 
+  function resetHistory() {
+    historyVersion += 1;
+    cursor = null;
+    historyExpanded = false;
+    visibleJobs.clear();
+    strip.replaceChildren();
+    historyMore.hidden = true;
+    historyMessage.textContent = '正在加载任务…';
+    refreshHistory();
+  }
+
   async function makeRequest() {
-    const { spec, video, garment, scene, characterId } = readForm();
+    const { spec, video, garment, scene, sceneId, characterId } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
     if (video.file && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
@@ -231,6 +296,7 @@ export function mountGeneration(readForm) {
     };
     if (garment) references.garment = await upload(garment, 'image');
     if (scene) references.scene = await upload(scene, 'image');
+    else if (sceneId) references.scene = { upload_id: sceneId };
     if (characterId) references.character = { asset_id: characterId };
     return { ...spec, references, request_id: crypto.randomUUID() };
   }
@@ -253,6 +319,7 @@ export function mountGeneration(readForm) {
       });
       savePending(null);
       report('任务已建单 · ' + job.id);
+      recentJobLink.hidden = false;
       await refreshHistory();
     } catch (error) {
       if ((error.status >= 400 && error.status < 500) || error.status === 503) savePending(null);
@@ -274,7 +341,7 @@ export function mountGeneration(readForm) {
         body: JSON.stringify({ key: keyInput.value.trim() }),
       });
       keyInput.value = '';
-      keyForm.hidden = true;
+      showConfig();
       report(config.local_video_ready ? '火山方舟鉴权通过。' : '火山方舟鉴权通过。可使用 HTTPS 文件直链或方舟素材 ID。');
       updateButton();
     } catch (error) {
@@ -285,11 +352,46 @@ export function mountGeneration(readForm) {
     }
   });
 
+  tosForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const apply = tosForm.querySelector('button[type="submit"]');
+    apply.disabled = true;
+    tosMessage.textContent = '正在验证私有桶…';
+    try {
+      config = await api('/api/config/tos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bucket: byId('tosBucket').value.trim(),
+          access: byId('tosAccess').value.trim(),
+          secret: byId('tosSecret').value.trim(),
+          token: byId('tosToken').value.trim(),
+        }),
+      });
+      tosForm.reset();
+      showConfig();
+      tosMessage.textContent = '桶访问已验证。提交本地视频时会检查对象写入权限。';
+    } catch (error) {
+      tosMessage.textContent = error.message;
+      if (error.status === 409) await loadConfig();
+    } finally {
+      apply.disabled = false;
+    }
+  });
   button.addEventListener('click', submit);
   historyMore.addEventListener('click', () => refreshHistory(true));
+  byId('historyRefresh').addEventListener('click', () => refreshHistory());
+  historyFilter.addEventListener('change', resetHistory);
+  historySearch.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(resetHistory, 200);
+  });
+  window.addEventListener('workspace-view', (event) => {
+    if (event.detail === '/history') refreshHistory();
+    else for (const video of strip.querySelectorAll('video')) video.pause();
+  });
   updateButton();
   loadConfig();
-  refreshHistory();
   setInterval(() => {
     if (!document.hidden) refreshHistory();
   }, 3000);

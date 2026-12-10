@@ -92,7 +92,7 @@ def inspect_image(path):
     return extension, mime, {"width": width, "height": height}
 
 
-def save_upload(store, kind, upload):
+def save_upload(store, kind, upload, *, scene=False):
     media_id = uuid4().hex
     part = store.uploads / (media_id + ".part")
     target = None
@@ -119,7 +119,7 @@ def save_upload(store, kind, upload):
             "id": media_id, "kind": kind, "name": Path(upload.filename or "").name[:160],
             "filename": filename, "mime": mime, "size": size, "metadata": metadata,
         }
-        store.add_asset(asset)
+        store.add_asset(asset, scene=scene)
         return asset
     except Exception:
         if target is not None:
@@ -145,12 +145,33 @@ class TosStorage:
         access, secret, bucket = (os.getenv("JINYAN_TOS_" + key, "").strip() for key in ("AK", "SK", "BUCKET"))
         if not all((access, secret, bucket)):
             return None
+        return cls.configure(
+            bucket, access, secret, token=os.getenv("JINYAN_TOS_TOKEN") or None,
+            internal=os.getenv("JINYAN_TOS_INTERNAL") == "1"
+        )
+
+    @classmethod
+    def configure(cls, bucket, access, secret, *, token=None, internal=False):
         import tos
 
-        endpoint = PRIVATE_TOS_ENDPOINT if os.getenv("JINYAN_TOS_INTERNAL") == "1" else TOS_ENDPOINT
-        client = tos.TosClientV2(access, secret, TOS_ENDPOINT, "cn-beijing")
-        signer = tos.TosClientV2(access, secret, endpoint, "cn-beijing")
+        options = dict(security_token=token, max_retry_count=1, connection_time=6, socket_timeout=20)
+        client = tos.TosClientV2(access, secret, TOS_ENDPOINT, "cn-beijing", **options)
+        signer = tos.TosClientV2(access, secret, PRIVATE_TOS_ENDPOINT, "cn-beijing", **options) if internal else client
         return cls(client, signer, bucket)
+
+    def check_bucket(self):
+        import tos
+
+        try:
+            self.client.head_bucket(self.bucket)
+        except tos.exceptions.TosServerError as error:
+            messages = {
+                403: "TOS 拒绝访问。请核对 AK/SK 和私有桶的 HeadBucket 权限。",
+                404: "未找到北京区 TOS 桶，请核对桶名和地域。",
+            }
+            raise MediaError(messages.get(error.status_code, f"TOS 校验失败（HTTP {error.status_code}）。")) from None
+        except tos.exceptions.TosError:
+            raise MediaError("无法连接北京区 TOS，请稍后重试。") from None
 
     def stage(self, path, mime):
         import tos
@@ -162,6 +183,8 @@ class TosStorage:
             signed = self.signer.pre_signed_url(
                 tos.HttpMethodType.Http_Method_Get, self.bucket, key, expires=86_400
             ).signed_url
+        except tos.exceptions.TosServerError as error:
+            raise MediaError(f"参考视频上传到 TOS 失败（HTTP {error.status_code}），请核对对象写入与读取权限。") from None
         except (tos.exceptions.TosError, OSError):
-            raise MediaError("参考视频上传到 TOS 失败，请核对私有存储配置和权限。") from None
+            raise MediaError("参考视频上传到 TOS 失败，请检查网络或本地素材。") from None
         return signed

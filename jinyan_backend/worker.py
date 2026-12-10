@@ -5,7 +5,7 @@ import threading
 
 from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
 from .seedance import ArkError, create_payload
-from .store import SUBMISSION_UNKNOWN
+from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
 
 
 LOG = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ def view_job(job):
         "id": job["id"], "task_id": job["task_id"], "model": spec["model"],
         "title": spec["title"], "duration": spec["duration"], "state": job["state"],
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
+        "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
         "download_url": video + "?download=1" if video else None,
         "created_at": job["created_at"], "updated_at": job["updated_at"],
     }

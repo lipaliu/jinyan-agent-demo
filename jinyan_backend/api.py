@@ -1,5 +1,6 @@
 """Local single-user HTTP API for the JinYan workbench."""
 import json
+import math
 from pathlib import Path
 import re
 from threading import Lock
@@ -8,13 +9,17 @@ from uuid import UUID
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from .media import MIB, VIDEO_LIMIT, model_video_constraints, save_upload
+from .media import MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
 from .seedance import MODELS, TASK_ID, ArkError, public_https
-from .store import RequestConflict
+from .store import JOB_GROUPS, RequestConflict
 from .worker import view_job
 
 
-STATIC = {"index.html", "app.js", "generation.js", "data.js", "mannequin3d.js", "styles.css"}
+STATIC = {
+    "index.html", "app.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
+}
+VIEWS = {"trending", "history", "scenes", "people"}
+BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
 REFERENCE_FIELDS = ("video", "garment", "character", "scene")
@@ -86,6 +91,8 @@ def read_spec(store, body):
     spec["references"] = {name: checked_ref(store, ref, name, model) for name, ref in refs.items()}
     for name, limit, label in (("garment", 65, "穿搭"), ("character", 65, "人物"), ("scene", 65, "场景"), ("pose", 90, "姿势")):
         spec[name] = read_text(body.get(name, ""), limit, label)
+    if brief := read_text(body.get("brief", ""), 120, "复刻要求"):
+        spec["brief"] = brief
     for field, label in (("garment", "穿搭"), ("character", "人物")):
         if not spec[field] and field not in spec["references"]:
             raise ValueError(f"请填写{label}描述或提供参考素材。")
@@ -147,6 +154,8 @@ def create_app(worker):
     @app.get("/")
     @app.get("/<path:filename>")
     def frontend(filename="index.html"):
+        if filename in VIEWS:
+            filename = "index.html"
         if filename not in STATIC:
             abort(404)
         return send_from_directory(static_dir, filename, max_age=0)
@@ -173,6 +182,53 @@ def create_app(worker):
             except ArkError as error:
                 return jsonify(error=str(error)), error.status or 502
         return config()
+
+    @app.post("/api/config/tos")
+    def register_tos():
+        request.max_content_length = 16 * 1024
+        payload = request.get_json()
+        if not isinstance(payload, dict):
+            abort(400, "请填写 TOS 桶名和访问凭据。")
+        bucket = read_text(payload.get("bucket", ""), 63, "桶名", required=True)
+        access = read_text(payload.get("access", ""), 256, "Access Key ID", required=True)
+        secret = read_text(payload.get("secret", ""), 256, "Secret Access Key", required=True)
+        token = read_text(payload.get("token", ""), 8192, "会话 Token")
+        if not BUCKET_NAME.fullmatch(bucket) or not all(re.fullmatch(r"[A-Za-z0-9+/=_-]{8,256}", field) for field in (access, secret)):
+            abort(400, "TOS 桶名或访问凭据格式不正确。")
+        with credential_lock:
+            if worker.storage is not None:
+                abort(409, "此进程已配置 TOS。如需更换，请重启金颜后端。")
+            storage = TosStorage.configure(bucket, access, secret, token=token or None)
+            storage.check_bucket()
+            worker.storage = storage
+        return config()
+
+    def scene_view(item):
+        return {"id": item["id"], "name": Path(item["name"]).stem or "场景参考图",
+                "image_url": f"/api/scenes/{item['id']}/image"}
+
+    @app.get("/api/scenes")
+    def scenes():
+        return jsonify(items=[scene_view(item) for item in store.scene_assets()])
+
+    @app.post("/api/scenes")
+    def add_scene():
+        request.max_content_length = 9 * MIB
+        upload = request.files.get("file")
+        if not upload or not upload.filename:
+            abort(400, "请先选择场景图片。")
+        return jsonify(scene_view(save_upload(store, "image", upload, scene=True))), 201
+
+    @app.get("/api/scenes/<asset_id>/image")
+    def scene_image(asset_id):
+        items = store.scene_assets(asset_id)
+        if not items:
+            abort(404, "未找到该场景图片。")
+        item = items[0]
+        path = store.uploads / item["filename"]
+        if not path.is_file():
+            abort(404, "场景图片文件已丢失。")
+        return send_file(path, mimetype=item["mime"], conditional=True)
 
     @app.post("/api/assets")
     def assets():
@@ -202,10 +258,31 @@ def create_app(worker):
     @app.get("/api/jobs")
     def history():
         offset = request.args.get("offset", 0, type=int)
-        if offset < 0:
+        if not 0 <= offset < 2**63:
             abort(400, "任务列表偏移量无效。")
-        rows = store.history(51, offset)
-        return jsonify(jobs=[view_job(job) for job in rows[:50]], next_offset=offset + 50 if len(rows) > 50 else None)
+        status = request.args.get("status", "")
+        if status and status not in JOB_GROUPS:
+            abort(400, "任务状态筛选无效。")
+        search = read_text(request.args.get("q", ""), 160, "任务搜索")
+        cursor = request.args.get("before", "")
+        before = None
+        if cursor:
+            stamp, _, key = cursor.partition("_")
+            try:
+                timestamp = float(stamp)
+            except ValueError:
+                abort(400, "任务列表游标无效。")
+            if offset or not re.fullmatch(r"[a-f0-9]{32}", key) or not math.isfinite(timestamp):
+                abort(400, "任务列表游标无效。")
+            before = (timestamp, key)
+        rows = store.history(51, offset, states=JOB_GROUPS.get(status, ()), search=search, before=before)
+        page = rows[:50]
+        last = page[-1] if len(rows) > 50 else None
+        return jsonify(
+            jobs=[view_job(job) for job in page],
+            next_offset=offset + 50 if last else None,
+            next_cursor=f"{last['created_at']}_{last['id']}" if last else None,
+        )
 
     def job_or_404(job_id):
         job = store.get(job_id)

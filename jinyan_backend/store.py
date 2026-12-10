@@ -8,6 +8,12 @@ from uuid import uuid4
 
 
 WAITING = ("queued", "provider_queued", "running", "downloading")
+JOB_GROUPS = {
+    "active": ("queued", "preparing", "submitting", "provider_queued", "running", "downloading"),
+    "success": ("succeeded",),
+    "attention": ("failed", "submit_unknown", "query_failed", "archive_failed", "expired"),
+    "cancelled": ("cancelled",),
+}
 SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对方舟任务记录，避免重复提交。"
 
 
@@ -33,6 +39,10 @@ class Store:
                     mime TEXT NOT NULL,
                     size INTEGER NOT NULL,
                     metadata TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS scenes (
+                    asset_id TEXT PRIMARY KEY REFERENCES assets(id),
+                    created_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
@@ -90,10 +100,24 @@ class Store:
             row = db.execute("SELECT * FROM jobs WHERE id = ?", (key,)).fetchone()
             return dict(row) if row else None
 
-    def history(self, limit, offset):
+    def history(self, limit, offset, *, states=(), search="", before=None):
+        filters = []
+        values = []
+        if states:
+            filters.append("state IN (" + ",".join("?" for _ in states) + ")")
+            values.extend(states)
+        if search:
+            filters.append("""(instr(lower(json_extract(spec, '$.title')), lower(?)) > 0
+                OR instr(lower(id), lower(?)) > 0 OR instr(lower(COALESCE(task_id, '')), lower(?)) > 0)""")
+            values.extend((search, search, search))
+        if before:
+            filters.append("(created_at, id) < (?, ?)")
+            values.extend(before)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
         with self.connection() as db:
             return [dict(row) for row in db.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)
+                "SELECT * FROM jobs" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*values, limit, offset)
             )]
 
     def next_job(self):
@@ -138,13 +162,24 @@ class Store:
                 (SUBMISSION_UNKNOWN, now)
             )
 
-    def add_asset(self, asset):
+    def add_asset(self, asset, *, scene=False):
         values = (
             asset["id"], asset["kind"], asset["name"], asset["filename"], asset["mime"],
             asset["size"], json.dumps(asset["metadata"]),
         )
         with self.connection() as db:
             db.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+            if scene:
+                db.execute("INSERT INTO scenes (asset_id, created_at) VALUES (?, ?)", (asset["id"], time.time()))
+
+    def scene_assets(self, key=None):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT assets.id, assets.name, assets.filename, assets.mime
+                   FROM scenes JOIN assets ON scenes.asset_id = assets.id
+                   WHERE (? IS NULL OR assets.id = ?)
+                   ORDER BY scenes.created_at DESC, assets.id DESC""", (key, key)
+            )]
 
     def asset(self, key):
         with self.connection() as db:

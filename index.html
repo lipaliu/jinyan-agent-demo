@@ -4,24 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>金颜 · 爆款颜值视频复刻工作台</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="shell">
     <!-- Mira Left Sidebar -->
     <aside class="sidebar">
       <div>
-        <a class="brand" href="#">
+        <a class="brand" href="/" data-route>
           <span class="brand-icon">金</span>
           <strong>金颜</strong>
         </a>
         <p class="nav-label">工作空间</p>
         <nav class="nav">
-          <a href="#" class="active"><span>＋</span>爆款复刻</a>
-          <a href="#"><span>▤</span>爆款库</a>
-          <a href="#"><span>◷</span>任务记录</a>
-          <a href="#"><span>♙</span>我的人物</a>
-          <a href="#"><span>▦</span>场景库</a>
+          <a href="/" data-route><span aria-hidden="true">＋</span>爆款复刻</a>
+          <a href="/trending" data-route><span aria-hidden="true">▤</span>爆款库</a>
+          <a href="/history" data-route><span aria-hidden="true">◷</span>任务记录</a>
+          <a href="/people" data-route><span aria-hidden="true">♙</span>我的人物</a>
+          <a href="/scenes" data-route><span aria-hidden="true">▦</span>场景库</a>
         </nav>
       </div>
       <div class="sidebar-foot">金颜 Agent · by mira</div>
@@ -31,17 +31,20 @@
     <div class="main-col">
       <header class="header">
         <div class="header-left">
-          <p>「复刻爆款颜值视频，让人人都能拍出颜值大片」</p>
-          <span>爆款复刻</span>
+          <span id="viewTitle">爆款复刻</span>
         </div>
-        <a class="header-right" href="#runsStrip">任务记录 (<span id="runCount">0</span>)</a>
+        <a class="header-right" href="/history" data-route>任务记录</a>
       </header>
 
       <main class="content">
+        <section id="workView" data-view="/" tabindex="-1" aria-label="爆款复刻">
         <div class="intro">
-          <p class="eyebrow">JINYAN AGENT / BY MIRA</p>
-          <h1>复刻爆款颜值，人人都能拍大片。</h1>
+          <h1>爆款复刻</h1>
           <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
+        </div>
+        <div id="appliedTemplate" class="workspace-note" hidden>
+          <span id="appliedTemplateName"></span>
+          <button type="button" class="link-btn" id="clearTemplate">清除模板</button>
         </div>
 
         <!-- 3 Required Cards (Mira Native) -->
@@ -70,6 +73,7 @@
               <input type="file" id="videoFileInput" accept=".mp4,.mov,video/mp4,video/quicktime" hidden />
             </label>
 
+            <video class="reference-preview" id="referencePreview" controls playsinline preload="metadata" hidden></video>
             <div class="inline-url-box">
               <input type="text" class="input" id="videoUrlInput" aria-label="参考视频地址或素材 ID" placeholder="HTTPS 视频直链或 asset:// 素材 ID" />
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
@@ -80,6 +84,7 @@
               <div>
                 <button type="button" class="link-btn" id="demoAtmosBtn">氛围感</button>
                 <button type="button" class="link-btn" id="demoTransBtn">转场变装</button>
+                <button type="button" class="link-btn" id="clearVideo" hidden>移除视频</button>
               </div>
             </div>
             <p class="field-hint warn" id="transitionHint" style="display:none;">
@@ -243,14 +248,19 @@
           </details>
         </section>
 
-        <!-- Bottom Compact Generation Bar (Mira Native) -->
+        <div class="creative-fields">
+          <label>任务名称 <input class="input" id="jobTitle" maxlength="160" placeholder="默认使用模板名或参考视频名" /></label>
+          <label>复刻要求 <textarea class="input" id="creativeBrief" rows="2" maxlength="120" placeholder="可选，例如镜头缓慢推进，保留原片的转场节奏"></textarea></label>
+        </div>
+
+        <!-- Generation settings -->
         <section class="generation-bar">
           <div class="gen-controls">
-            <select id="modelSelect">
+            <select id="modelSelect" aria-label="生成模型">
               <option value="seedance-2.0">Seedance 2.0</option>
               <option value="seedance-2.5">Seedance 2.5</option>
             </select>
-            <select id="durationSelect">
+            <select id="durationSelect" aria-label="生成时长">
               <option value="10">10 秒</option>
               <option value="15">15 秒</option>
               <option value="5">5 秒</option>
@@ -276,14 +286,64 @@
           </div>
           <p class="field-hint">密钥只供本次后端运行使用。</p>
         </form>
+        <details class="mira-details connection-details" id="tosDetails">
+          <summary><span>本地视频上传</span><span class="summary-state" id="tosState">尚未配置 TOS</span></summary>
+          <div class="details-body">
+            <form class="tos-form" id="tosForm" autocomplete="off">
+              <label>北京区私有桶名<input class="input" id="tosBucket" maxlength="63" required /></label>
+              <label>Access Key ID<input class="input" id="tosAccess" type="password" maxlength="256" required /></label>
+              <label>Secret Access Key<input class="input" id="tosSecret" type="password" maxlength="256" required /></label>
+              <label>会话 Token（临时凭证时填写）<input class="input" id="tosToken" type="password" maxlength="8192" /></label>
+              <button type="submit" class="btn-secondary">验证 TOS 并启用上传</button>
+              <p class="field-hint">凭据只用于本次后端运行。</p>
+            </form>
+            <p class="field-hint" id="tosMessage" role="status"></p>
+          </div>
+        </details>
         <p class="field-hint" id="generationMessage" role="status"></p>
-        <p class="field-hint warn" id="historyMessage" role="status"></p>
-        <section class="runs-strip" id="runsStrip" aria-label="生成记录"></section>
-        <button type="button" class="btn-secondary history-more" id="historyMore" hidden>更多任务</button>
+        <a class="link-btn recent-job-link" id="recentJobLink" href="/history" data-route hidden>查看任务进度</a>
+        </section>
+
+        <section id="trendView" data-view="/trending" tabindex="-1" hidden>
+          <div class="intro"><h1>爆款库</h1><p>选择运镜和节奏模板，带回复刻工作台后添加自己的参考视频。</p></div>
+          <div class="workspace-toolbar">
+            <label>类型<select class="select" id="trendFilter"><option value="">全部类型</option><option value="atmosphere">氛围感</option><option value="transition">转场变装</option></select></label>
+            <label>搜索模板<input class="input" id="trendSearch" type="search" placeholder="按主题、运镜或布光搜索" /></label>
+          </div>
+          <div class="catalog-grid" id="trendGrid"></div>
+        </section>
+
+        <section id="historyView" data-view="/history" tabindex="-1" hidden>
+          <div class="intro"><h1>任务记录</h1><p>查看生成进度、核对方舟单号和下载成片。</p></div>
+          <div class="workspace-toolbar">
+            <label>状态<select class="select" id="historyFilter"><option value="">全部状态</option><option value="active">处理中</option><option value="success">已完成</option><option value="attention">待处理</option><option value="cancelled">已取消</option></select></label>
+            <label>搜索任务<input class="input" id="historySearch" type="search" maxlength="160" placeholder="任务名称或单号" /></label>
+            <button class="btn-secondary" id="historyRefresh" type="button">刷新</button>
+          </div>
+          <p class="field-hint" id="historyMessage" role="status"></p>
+          <section class="runs-strip" id="runsStrip" aria-label="生成记录"></section>
+          <button type="button" class="btn-secondary history-more" id="historyMore" hidden>更多任务</button>
+        </section>
+
+        <section id="sceneView" data-view="/scenes" tabindex="-1" hidden>
+          <div class="intro"><h1>场景库</h1><p>选择场景描述，或上传参考图供下一次复刻使用。</p></div>
+          <div class="workspace-toolbar">
+            <label>来源<select class="select" id="sceneFilter"><option value="">全部场景</option><option value="owned">我的场景</option><option value="preset">示例场景</option></select></label>
+            <label>搜索场景<input class="input" id="sceneSearch" type="search" placeholder="按场景名称或光线搜索" /></label>
+            <label class="btn-secondary scene-upload">上传场景图<input id="librarySceneFile" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" /></label>
+          </div>
+          <p class="field-hint" id="sceneMessage" role="status"></p>
+          <div class="catalog-grid" id="sceneGrid"></div>
+        </section>
+
+        <section id="peopleView" data-view="/people" tabindex="-1" hidden>
+          <div class="intro"><h1>我的人物</h1><p>选择人物风格，或在复刻表单填写经方舟授权的人物素材 ID。</p></div>
+          <div class="catalog-grid" id="peopleGrid"></div>
+        </section>
       </main>
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="/workspace.js"></script>
 </body>
 </html>

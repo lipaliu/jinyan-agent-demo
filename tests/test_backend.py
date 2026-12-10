@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import requests
@@ -82,6 +82,78 @@ class BackendTests(unittest.TestCase):
 
     def upload(self, kind, data, name):
         return self.client.post("/api/assets", data={"kind": kind, "file": (BytesIO(data), name)})
+
+    def test_workspace_routes_and_filtered_history(self):
+        for url in ("/", "/trending", "/history", "/scenes", "/people"):
+            with self.client.get(url) as response:
+                self.assertEqual(response.status_code, 200, url)
+                self.assertIn(b"workspace.js", response.data)
+        self.spec["title"] = "雪地巷口"
+        first = self.submit()
+        self.store.update(first, "succeeded", task_id="cgt-snow-test")
+        self.spec["request_id"] = str(uuid4())
+        self.spec["title"] = "室内暖灯"
+        last = self.submit()
+        self.store.update(last, "submit_unknown")
+        self.assertEqual([row["id"] for row in self.client.get("/api/jobs?status=attention").json["jobs"]], [last])
+        self.assertEqual([row["id"] for row in self.client.get("/api/jobs?q=雪地").json["jobs"]], [first])
+        self.assertEqual([row["id"] for row in self.client.get("/api/jobs?q=cgt-snow").json["jobs"]], [first])
+        self.assertEqual(self.client.get("/api/jobs?status=invalid").status_code, 400)
+
+    def test_scene_library_persists_and_binds_original_image(self):
+        response = self.client.post("/api/scenes", data={"file": (BytesIO(self.image), "雪地.png")})
+        self.assertEqual(response.status_code, 201, response.json)
+        scene = response.json
+        self.assertEqual(scene["name"], "雪地")
+        self.assertEqual(self.client.get("/api/scenes").json["items"], [scene])
+        with self.client.get(scene["image_url"]) as image:
+            self.assertEqual(image.data, self.image)
+            self.assertEqual(image.mimetype, "image/png")
+        reopened = create_app(Worker(Store(self.store.root), self.ark, None)).test_client()
+        self.assertEqual(reopened.get("/api/scenes").json["items"], [scene])
+        self.spec["references"]["scene"] = {"upload_id": scene["id"]}
+        self.submit()
+        self.worker.tick()
+        data_url = self.ark.receipts[0]["content"][-1]["image_url"]["url"]
+        self.assertTrue(data_url.startswith("data:image/png;base64,"))
+        self.assertEqual(self.upload("image", self.image, "ordinary.png").status_code, 201)
+        self.assertEqual(len(self.client.get("/api/scenes").json["items"]), 1)
+
+    def test_storage_config_checks_bucket_and_never_exposes_credentials(self):
+        endpoint = "/api/config/tos"
+        payload = {"bucket": "jinyan-test", "access": "dummy-access-123", "secret": "dummy-secret-123", "token": "dummy-token"}
+        with patch("jinyan_backend.api.TosStorage.configure") as setup:
+            storage = setup.return_value
+            storage.check_bucket.side_effect = ValueError("bucket unavailable")
+            self.assertEqual(self.client.post(endpoint, json=payload).status_code, 400)
+            self.assertFalse(self.client.get("/api/config").json["local_video_ready"])
+            storage.check_bucket.side_effect = None
+            response = self.client.post(endpoint, json=payload)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertTrue(response.json["local_video_ready"])
+            for name in ("access", "secret", "token"):
+                self.assertNotIn(payload[name], response.get_data(as_text=True))
+            setup.assert_called_with(payload["bucket"], payload["access"], payload["secret"], token=payload["token"])
+            self.assertEqual(self.client.post(endpoint, json=payload).status_code, 409)
+            self.assertEqual(setup.call_count, 2)
+
+    def test_history_cursor_avoids_duplicates_when_new_job_arrives(self):
+        for index in range(53):
+            self.store.create(str(uuid4()), {**self.spec, "title": f"测试 {index}"})
+        result = self.client.get("/api/jobs").json
+        self.assertEqual(len(result["jobs"]), 50)
+        self.store.create(str(uuid4()), {**self.spec, "title": "新任务"})
+        rest = self.client.get("/api/jobs", query_string={"before": result["next_cursor"]}).json
+        self.assertEqual(len(rest["jobs"]), 3)
+        self.assertTrue(set(x["id"] for x in result["jobs"]).isdisjoint(x["id"] for x in rest["jobs"]))
+        self.assertIsNone(rest["next_cursor"])
+
+    def test_optional_creation_brief_reaches_provider(self):
+        self.spec["brief"] = "低机位慢推，光线由冷蓝转暖"
+        job = self.submit()
+        self.worker.tick()
+        self.assertIn(self.spec["brief"], self.ark.receipts[0]["content"][0]["text"])
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
 
     def test_real_lifecycle_archive_and_restart(self):
         uploaded = self.upload("image", self.image, "搭配.png")

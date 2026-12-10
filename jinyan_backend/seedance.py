@@ -50,6 +50,8 @@ def create_payload(spec, references):
         "创作一支全新的竖屏时尚短片。仅参考视频中的运镜、动作节奏与剪辑时机，"
         "保留主体动作的连续性。避免复刻原片水印、文字、品牌标识和具体人物身份。"
     )
+    if spec.get("brief"):
+        text += f" 复刻要求：{spec['brief']}。"
     if spec.get("character"):
         text += f" 人物外观参考：{spec['character']}。"
     if spec.get("garment"):

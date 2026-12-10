@@ -18,6 +18,8 @@ const state = {
   benchmark: BENCHMARKS[0],
   hasVideo: false,
   videoReference: null,
+  previewUrl: null,
+  template: null,
   garmentFile: null,
   garmentIdx: 0,
   customGarmentName: '',
@@ -64,7 +66,8 @@ function renderVideo() {
   document.getElementById('videoTitle').textContent = bm.title;
   document.getElementById('videoTypeTag').textContent = bm.type === 'transition' ? '转场变装' : '单人氛围感';
   document.getElementById('videoMeta').textContent = bm.platform;
-  document.getElementById('transitionHint').style.display = bm.type === 'transition' ? 'block' : 'none';
+  document.getElementById('transitionHint').style.display = state.template?.type === 'transition' ? 'block' : 'none';
+  document.getElementById('clearVideo').hidden = !state.videoReference;
 }
 
 // 02 Garment + Compact Body Drawer
@@ -121,30 +124,45 @@ function renderCharacter() {
 }
 
 // Optional 1: Scene Library
+export function selectScene(scene) {
+  if (!state.scenes.some((item) => item.id === scene.id)) state.scenes.unshift(scene);
+  state.sceneId = scene.id;
+  state.sceneEnabled = true;
+  document.getElementById('chkEnableScene').checked = true;
+  document.getElementById('sceneDetails').open = true;
+  renderScenes();
+  renderPoseAtlas();
+}
+
 function renderScenes() {
   const wrap = document.getElementById('sceneLibraryWrap');
   wrap.style.display = state.sceneEnabled ? 'block' : 'none';
   document.getElementById('sceneStateText').textContent = state.sceneEnabled
-    ? `已选：${getScene().name}`
+    ? '已选 · ' + getScene().name
     : '保留原视频场景';
 
   const grid = document.getElementById('sceneLibraryGrid');
-  grid.innerHTML = state.scenes.map((s) => `
-    <div class="lib-card ${s.id === state.sceneId ? 'selected' : ''}" data-scene="${s.id}">
-      <div class="lib-swatch" style="background:${s.gradient}"></div>
-      <strong></strong>
-      <small>${s.angles} · ${s.lighting}</small>
-    </div>
-  `).join('');
-
-  grid.querySelectorAll('[data-scene]').forEach((el) => {
-    el.querySelector('strong').textContent = state.scenes.find((scene) => scene.id === el.dataset.scene).name;
-    el.addEventListener('click', () => {
-      state.sceneId = el.dataset.scene;
-      renderScenes();
-      renderPoseAtlas();
-    });
-  });
+  grid.replaceChildren(...state.scenes.map((scene) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'lib-card' + (scene.id === state.sceneId ? ' selected' : '');
+    button.setAttribute('aria-pressed', String(scene.id === state.sceneId));
+    const swatch = document.createElement(scene.image_url ? 'img' : 'div');
+    swatch.className = 'lib-swatch';
+    if (scene.image_url) {
+      swatch.src = scene.image_url;
+      swatch.alt = '';
+    } else {
+      swatch.style.background = scene.gradient;
+    }
+    const name = document.createElement('strong');
+    name.textContent = scene.name;
+    const hint = document.createElement('small');
+    hint.textContent = scene.image_url ? '已保存参考图' : scene.lighting;
+    button.append(swatch, name, hint);
+    button.addEventListener('click', () => selectScene(scene));
+    return button;
+  }));
 }
 
 // Optional 2: PoseAtlas (Non-mandatory, scene-aware recommendations, all selectable)
@@ -258,7 +276,33 @@ function renderAccessories() {
   });
 }
 
+export function selectCharacter(id) {
+  state.charId = id;
+  document.getElementById('charSelect').value = id;
+  renderCharacter();
+}
+
+export function useTemplate(template) {
+  state.template = template;
+  document.getElementById('appliedTemplate').hidden = !template;
+  document.getElementById('appliedTemplateName').textContent = template ? '已应用模板 · ' + template.title : '';
+  document.getElementById('jobTitle').placeholder = template?.title || '默认使用参考视频名';
+  if (template) {
+    document.getElementById('creativeBrief').value = template.camera + '，' + template.lighting;
+    const duration = Number.parseInt(template.duration, 10);
+    document.getElementById('durationSelect').value = duration >= 13 ? '15' : '10';
+    state.poseId = template.suggestedPose;
+    document.querySelector('#poseModeTabs [data-mode="static"]').click();
+  }
+  renderVideo();
+}
+
 function generationForm() {
+  const sourceInput = document.getElementById('videoUrlInput');
+  const address = sourceInput.value.trim();
+  if (address && address !== (state.videoReference?.url || state.videoReference?.asset_id)) {
+    if (!applyVideoAddress(address)) throw new Error('请填写 HTTPS 视频文件直链或 asset:// 素材 ID。');
+  }
   const garment = GARMENTS[state.garmentIdx];
   const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
   const scene = state.sceneEnabled ? getScene() : null;
@@ -267,7 +311,8 @@ function generationForm() {
       : '';
   return {
     spec: {
-      title: state.benchmark.title.slice(0, 160),
+      title: (document.getElementById('jobTitle').value.trim() || state.template?.title || state.benchmark.title).slice(0, 160),
+      brief: document.getElementById('creativeBrief').value.trim(),
       model: document.getElementById('modelSelect').value,
       duration: Number(document.getElementById('durationSelect').value),
       audio: !document.getElementById('chkSilent').checked,
@@ -275,7 +320,7 @@ function generationForm() {
       lock_hair: document.getElementById('chkLockHair').checked,
       garment: state.garmentFile ? '使用上传图片中的搭配' : garment.parts,
       character: character.name + '，' + character.hairLocked,
-      scene: scene?.file ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
+      scene: scene?.file || scene?.image_url ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
       pose,
       body: { height: state.body.height, weight: state.body.weight },
       accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
@@ -283,61 +328,75 @@ function generationForm() {
     video: state.videoReference,
     garment: state.garmentFile,
     scene: scene?.file,
+    sceneId: scene?.image_url ? scene.id : null,
     characterId: document.getElementById('characterAssetInput').value.trim(),
   };
 }
 
-// Bindings
-function bindEvents() {
-  function selectVideo(type, reference, title, message) {
-    state.benchmark = { ...type, title, platform: message };
-    state.hasVideo = true;
-    state.videoReference = reference;
-    renderVideo();
-  }
+function pickVideo(reference, title, message) {
+  const preview = document.getElementById('referencePreview');
+  preview.pause();
+  preview.removeAttribute('src');
+  if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+  state.previewUrl = reference?.file ? URL.createObjectURL(reference.file) : null;
+  if (state.previewUrl) preview.src = state.previewUrl;
+  preview.load();
+  preview.hidden = !state.previewUrl;
+  state.benchmark = { ...BENCHMARKS[0], title, platform: message };
+  state.hasVideo = Boolean(reference);
+  state.videoReference = reference;
+  renderVideo();
+}
 
+function applyVideoAddress(value) {
+  const asset = /^asset:\/\/[a-z0-9][a-z0-9_-]{2,123}$/i.test(value);
+  if (!asset) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || /(^|\.)(douyin\.com|xiaohongshu\.com|xhslink\.com|tiktok\.com|bilibili\.com)$/i.test(url.hostname)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  document.getElementById('videoFileInput').value = '';
+  pickVideo(asset ? { asset_id: value } : { url: value },
+    asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时由方舟读取');
+  return true;
+}
+
+function bindEvents() {
   const videoFile = document.getElementById('videoFileInput');
   const videoUrl = document.getElementById('videoUrlInput');
-  videoFile.addEventListener('change', (e) => {
-    const file = e.target.files?.[0];
+  videoFile.addEventListener('change', (event) => {
+    const file = event.target.files?.[0];
     if (!file) return;
     videoUrl.value = '';
-    selectVideo(BENCHMARKS[0], { file }, file.name, '本地文件 · 提交时上传');
+    pickVideo({ file }, file.name, '本地文件 · 提交时上传');
   });
-
   document.getElementById('importUrlBtn').addEventListener('click', () => {
-    const value = videoUrl.value.trim();
-    const asset = /^asset:\/\/[a-z0-9][a-z0-9_-]{2,123}$/i.test(value);
     const message = document.getElementById('generationMessage');
-    if (!asset) {
-      try {
-        const url = new URL(value);
-        if (url.protocol !== 'https:') throw new Error();
-        if (/(^|\.)(douyin\.com|xiaohongshu\.com|xhslink\.com|tiktok\.com|bilibili\.com)$/i.test(url.hostname)) {
-          throw new Error();
-        }
-      } catch {
-        message.textContent = '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。';
-        message.classList.add('warn');
-        return;
-      }
-    }
-    videoFile.value = '';
-    selectVideo(
-      BENCHMARKS[0], asset ? { asset_id: value } : { url: value },
-      asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时由方舟读取'
-    );
-    message.textContent = '';
-    message.classList.remove('warn');
+    const applied = applyVideoAddress(videoUrl.value.trim());
+    message.textContent = applied ? '' : '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。';
+    message.classList.toggle('warn', !applied);
   });
-
+  document.getElementById('clearVideo').addEventListener('click', () => {
+    videoFile.value = '';
+    videoUrl.value = '';
+    pickVideo(null, '', '');
+  });
+  document.getElementById('clearTemplate').addEventListener('click', () => {
+    const brief = document.getElementById('creativeBrief');
+    if (state.template && brief.value === state.template.camera + '，' + state.template.lighting) brief.value = '';
+    useTemplate(null);
+  });
   for (const [id, sample] of [['demoAtmosBtn', BENCHMARKS[0]], ['demoTransBtn', BENCHMARKS[4]]]) {
-    document.getElementById(id).addEventListener('click', () => {
-      videoFile.value = '';
-      videoUrl.value = '';
-      selectVideo(sample, null, sample.title, '示例 · 请补充参考视频');
-    });
+    document.getElementById(id).addEventListener('click', () => useTemplate(sample));
   }
+  window.addEventListener('workspace-view', (event) => {
+    if (event.detail !== '/') document.getElementById('referencePreview').pause();
+  });
 
   document.getElementById('cycleGarmentBtn').addEventListener('click', () => {
     document.getElementById('garmentFileInput').value = '';
@@ -385,20 +444,14 @@ function bindEvents() {
   document.getElementById('addSceneFile').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    const newSc = {
-      id: `sc-new-${Date.now()}`,
+    selectScene({
+      id: 'local-' + crypto.randomUUID(),
       name: f.name.replace(/\.[^.]+$/, ''),
       file: f,
-      angles: '本地图片',
-      lighting: '提交时上传',
-      gradient: 'linear-gradient(135deg, #2d3748 0%, #718096 100%)'
-    };
-    state.scenes.unshift(newSc);
-    state.sceneId = newSc.id;
-    state.sceneEnabled = true;
-    document.getElementById('chkEnableScene').checked = true;
-    renderScenes();
-    renderPoseAtlas();
+      lighting: '本地图片 · 提交时上传',
+      gradient: 'linear-gradient(135deg, #2d3748 0%, #718096 100%)',
+    });
+    e.target.value = '';
   });
 
   document.querySelectorAll('#poseModeTabs .seg-btn').forEach((btn) => {

@@ -13,6 +13,11 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 
 然后访问 [本地工作台](http://127.0.0.1:18800/)。
 
+- 爆款复刻可设置参考视频、穿搭、人物、场景、姿势、任务名称和复刻要求。
+- 爆款库由本地模板组成，可搜索、按类型筛选并带入工作台。使用模板后仍需选择参考视频。
+- 场景库提供示例描述，也可保存自己的参考图。选择图片后下一单会使用原图作为模型参考。
+- 任务记录可按状态、名称或单号查找，支持预览、下载和异常恢复。
+
 ## 方舟专用 Key
 
 在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。移除启动命令中的 --prompt-key 后，也可在本机工作台的密码框输入密钥。后端先查询任务列表验证鉴权，成功后只保存在进程内存，重启需重新输入。已有密钥管理设施可以通过进程环境变量 JINYAN_ARK_API_KEY 提供密钥。
@@ -33,7 +38,7 @@ python -m jinyan_backend --check-key --prompt-key
 - 参考视频使用公开可访问的 HTTPS 文件直链、方舟视频素材 ID，或上传 MP4 / MOV。分享页链接需要先取得有权使用的源文件。上传单个视频的时长为 2–15 秒（2.0）或 2–30 秒（2.5），最大 200 MiB。
 - 上传穿搭和场景使用 PNG、JPEG 或 WebP，单张最多 8 MiB。服务校验图片后作为原图参考传给 Seedance。身材、姿势、选中的场景描述、配饰与胶片颗粒进入文字指令。
 - 使用真人形象先在方舟完成授权，并填入相应的素材 ID。素材权限取决于方舟项目和授权配置。 [素材授权说明](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
-- 本地视频上传还需要华北 2（北京）私有 TOS 桶。分别在服务进程环境提供 JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK。测试权限只需要专用前缀 jinyan/references/ 的上传与读取权限。方舟通过有效期 24 小时的签名链接读入视频。可在 TOS 上为该前缀设置对象生命周期；在国内北京区且已验证方舟能访问内网桶时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
+- 本地视频上传还需要华北 2（北京）私有 TOS 桶。可在工作台「本地视频上传」填写桶名、AK、SK 和可选 STS Token，在本机验证桶访问，凭据只存进程内存。服务进程也可读取 JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。浏览器配置需要 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的签名链接读入视频。可在 TOS 上为该前缀设置对象生命周期；在国内北京区且已验证方舟能访问内网桶时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
 
 ## 任务和数据
 
