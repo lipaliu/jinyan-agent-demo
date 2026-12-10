@@ -30,7 +30,7 @@ from .worker import view_job
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
     "console.css", "console.js", "admin-ui.js", "admin-directory.js", "management-nav.js", "management-nav.css",
-    "white-model.js", "scene-library.js",
+    "white-model.js", "scene-library.js", "draft.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 ADMIN_VIEWS = {"admin", "admin/settings", "admin/billing", "admin/logs", "admin/users", "admin/announcements", "admin/feedback"}

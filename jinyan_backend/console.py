@@ -14,7 +14,7 @@ from .billing import Billing
 from .control import SettingsConflict, record_operation, safe_user
 from .database import DB_FILENAME, SCHEMA_VERSION, check_database
 from .media import DEFAULT_TOS_REGION, TosStorage
-from .seedance import MODELS, Ark, ArkError, create_payload
+from .seedance import MODELS, Ark, ArkError, create_payload, public_https
 from .store import JOB_GROUPS
 from .worker import view_job
 
@@ -534,11 +534,16 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         duration = body.get("duration")
         if not isinstance(model, str) or model not in MODELS or type(duration) is not int or duration not in (5, 10, 15):
             abort(400, "请选择金颜支持的模型和时长。")
+        example = field(body, "example_url", 2048, required=False) if "example_url" in body else None
+        if example and not public_https(example).path.lower().endswith((".mp4", ".webm")):
+            abort(400, "示例视频须为公网 HTTPS 的 MP4 或 WebM 直链。")
         values = (ident, field(body, "title", 60), field(body, "brief", 120), model,
-                  duration, flag(body, "audio"), flag(body, "enabled"), time.time())
-        write("""INSERT INTO templates VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                  duration, flag(body, "audio"), flag(body, "enabled"), time.time(), example)
+        write("""INSERT INTO templates(id,title,brief,model,duration,audio,enabled,updated_at,example_url)
+                  VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                   title=excluded.title,brief=excluded.brief,model=excluded.model,duration=excluded.duration,
-                  audio=excluded.audio,enabled=excluded.enabled,updated_at=excluded.updated_at""", values)
+                  audio=excluded.audio,enabled=excluded.enabled,updated_at=excluded.updated_at,
+                  example_url=COALESCE(excluded.example_url,templates.example_url)""", values)
         audit("template_save", ident)
         return jsonify(id=ident)
 

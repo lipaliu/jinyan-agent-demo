@@ -9,7 +9,7 @@
 </head>
 <body>
   <div class="shell">
-    <aside class="sidebar workspace-sidebar" aria-label="工作台导航">
+    <aside class="sidebar workspace-sidebar" id="creative-sidebar" aria-label="工作台导航">
       <div>
         <a class="brand" href="/" data-route>
           <span class="brand-icon">金</span>
@@ -33,6 +33,7 @@
     <div class="main-col">
       <header class="header">
         <div class="header-left">
+          <button type="button" id="creative-menu" class="btn-secondary" aria-expanded="false" aria-controls="creative-sidebar">菜单</button>
           <span id="viewTitle">爆款复刻</span>
         </div>
         <a class="header-right" href="/history" data-route>任务记录</a>
@@ -44,6 +45,7 @@
           <h1>爆款复刻</h1>
           <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
         </div>
+        <div class="draft-status"><span id="draftStatus" role="status"></span><button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button></div>
         <div id="appliedTemplate" class="workspace-note" hidden>
           <span id="appliedTemplateName"></span>
           <button type="button" class="link-btn" id="clearTemplate">清除模板</button>
@@ -52,17 +54,17 @@
         <!-- 3 Required Cards (Mira Native) -->
         <section class="asset-grid">
           <!-- 参考视频 -->
-          <article class="asset-entry">
+          <article class="asset-entry" id="videoField">
             <div class="asset-heading">
               <h3>爆款参考视频</h3>
               <small>必填 · 复刻运镜与氛围</small>
             </div>
 
-            <label class="asset-picker" id="videoPicker">
+            <label class="asset-picker" id="videoPicker" role="button" tabindex="0" aria-describedby="videoSourceHint">
               <div class="asset-empty" id="videoEmpty">
                 <b>＋</b>
                 <strong>上传参考视频</strong>
-                <small>支持 MP4 / MOV，或使用下方的文件直链</small>
+                <small id="videoSourceHint">支持 MP4 / MOV，或使用下方的文件直链</small>
               </div>
               <div id="videoFilled" style="display:none;width:100%;text-align:left;">
                 <div class="breakdown-title">
@@ -80,8 +82,12 @@
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
             </div>
             <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
+            <p class="field-hint warn" id="videoValidation" hidden></p>
+            <a class="link-btn" id="videoConnectionLink" href="/admin/settings#overview" hidden>查看视频渠道配置</a>
             <div class="white-model-controls">
               <button type="button" class="btn-secondary" id="submitWhiteModel">转白模</button>
+              <span class="field-hint" id="whiteModelAvailability" hidden></span>
+              <a class="link-btn" id="whiteModelConfig" href="/admin/settings#overview" hidden>查看配置</a>
               <a class="link-btn" href="/history" data-route id="whiteModelHistory" hidden>查看白模任务</a>
               <p class="field-hint" id="whiteModelStatus" role="status" hidden></p>
               <div id="whiteModelResult" hidden>
@@ -378,8 +384,11 @@
               胶片颗粒
             </label>
           </div>
-          <button type="button" class="btn-submit" id="submitBtn" disabled>开始生成</button>
+          <button type="button" class="btn-submit" id="submitBtn" aria-describedby="generationMessage videoValidation" disabled>开始生成</button>
           <p class="field-hint" id="pointsQuote" role="status" hidden></p>
+          <p class="field-hint" id="generationMessage" role="status" tabindex="-1"></p>
+          <a class="link-btn recent-job-link" id="recentJobLink" href="/history" data-route hidden>查看任务进度</a>
+          <a class="link-btn" id="generationFeedback" href="/account#account-feedback" hidden>反馈这次请求</a>
         </section>
 
         <!-- Lightweight Recent Runs -->
@@ -409,14 +418,12 @@
             <p class="field-hint" id="tosMessage" role="status"></p>
           </div>
         </details>
-        <p class="field-hint" id="generationMessage" role="status"></p>
-        <a class="link-btn recent-job-link" id="recentJobLink" href="/history" data-route hidden>查看任务进度</a>
         </section>
 
         <section id="trendView" data-view="/trending" tabindex="-1" hidden>
           <div class="intro"><h1>爆款库</h1><p>选择运镜和节奏模板，带回复刻工作台后添加自己的参考视频。</p></div>
           <div class="workspace-toolbar">
-            <label>类型<select class="select" id="trendFilter"><option value="">全部类型</option><option value="atmosphere">氛围感</option><option value="transition">转场变装</option></select></label>
+            <label>类型<select class="select" id="trendFilter"><option value="">全部类型</option><option value="configured">工作台模板</option><option value="atmosphere">氛围感</option><option value="transition">转场变装</option></select></label>
             <label>搜索模板<input class="input" id="trendSearch" type="search" placeholder="按主题、运镜或布光搜索" /></label>
           </div>
           <div class="catalog-grid" id="trendGrid"></div>
@@ -469,7 +476,7 @@
         </template>
 
         <section id="historyView" data-view="/history" tabindex="-1" hidden>
-          <div class="intro"><h1>任务记录</h1><p>查看生成进度、核对方舟单号和下载成片。</p></div>
+          <div class="intro"><h1>任务记录</h1><p>查看生成进度、核对供应商单号和下载成片。</p></div>
           <div class="workspace-toolbar">
             <label>状态<select class="select" id="historyFilter"><option value="">全部状态</option><option value="active">处理中</option><option value="success">已完成</option><option value="attention">待处理</option><option value="cancelled">已取消</option></select></label>
             <label>搜索任务<input class="input" id="historySearch" type="search" maxlength="160" placeholder="任务名称或单号" /></label>
@@ -553,7 +560,7 @@
         </section>
 
         <section id="peopleView" data-view="/people" tabindex="-1" hidden>
-          <div class="intro"><h1>我的人物</h1><p>选择人物风格，或在复刻表单填写经方舟授权的人物素材 ID。</p></div>
+          <div class="intro"><h1>我的人物</h1><p id="personChannelHint">查看当前渠道可用的人物参考方式。</p></div>
           <form id="portraitForm" class="inline-url-box" hidden>
             <input class="input" name="label" aria-label="人物名称" placeholder="人物名称" maxlength="60" required>
             <input class="input" name="asset_id" aria-label="已授权的方舟素材 ID" placeholder="已授权的方舟素材 ID" maxlength="130" required>

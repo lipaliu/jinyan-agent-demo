@@ -1,20 +1,19 @@
 import { api, upload } from './generation.js';
 
-const storageKey = 'jinyan-runninghub-white-model';
-
 export function bindWhiteModel(readVideo, useVideo) {
   const submit = document.getElementById('submitWhiteModel');
   const status = document.getElementById('whiteModelStatus');
   const history = document.getElementById('whiteModelHistory');
   const result = document.getElementById('whiteModelResult');
+  const availability = document.getElementById('whiteModelAvailability');
+  const configLink = document.getElementById('whiteModelConfig');
   const player = document.getElementById('whiteModelPreview');
   const download = document.getElementById('downloadWhiteModel');
   let state;
   let completed;
   let pollTimer;
-  try {
-    state = JSON.parse(sessionStorage.getItem(storageKey));
-  } catch { /* The task always remains available in the server history. */ }
+  let config;
+  let storageKey;
 
   const remember = (record) => {
     state = record;
@@ -28,6 +27,26 @@ export function bindWhiteModel(readVideo, useVideo) {
     status.textContent = message;
     status.classList.toggle('warn', warning);
   };
+  function applyAvailability() {
+    const blocked = config && !config.white_model_ready && !state?.pending;
+    submit.disabled = !config || Boolean(blocked);
+    availability.hidden = !blocked;
+    availability.textContent = blocked ? '白模暂不可用' : '';
+    configLink.hidden = !blocked || !config.canManage;
+  }
+  window.addEventListener('generation-config', event => {
+    config = event.detail;
+    if (!storageKey) {
+      storageKey = 'jinyan-runninghub-white-model:' + config.storageScope;
+      try {
+        state = JSON.parse(sessionStorage.getItem(storageKey));
+      } catch { /* The task always remains available in the server history. */ }
+      if (state?.jobId) watch(state.jobId);
+      if (state?.pending) report('上次提交未收到回执。再次点「转白模」可核对同一请求。', true);
+    }
+    applyAvailability();
+  });
+  applyAvailability();
   const setResult = (job) => {
     completed = job?.video_url ? job : null;
     result.hidden = !completed;
@@ -61,7 +80,6 @@ export function bindWhiteModel(readVideo, useVideo) {
       if (!payload) {
         const { video, title } = readVideo();
         if (!video || video.asset_id || video.white_job_id) throw new Error('请选择原始视频文件或支持的分享链接。');
-        const config = await api('/api/config');
         if (!config.white_model_ready) throw new Error('管理员尚未配置 RunningHub 白模。');
         if (video.file) report('正在上传原视频…');
         const reference = video.file ? await upload(video.file, 'video') : video;
@@ -80,11 +98,9 @@ export function bindWhiteModel(readVideo, useVideo) {
       if (state?.pending && [400, 409, 413].includes(error.status)) remember(null);
       report(error.message, true);
     } finally {
-      submit.disabled = false;
+      applyAvailability();
     }
   });
   document.getElementById('useWhiteModel').addEventListener('click', () => completed && useVideo(completed));
   window.addEventListener('white-model-reference', (event) => useVideo(event.detail));
-  if (state?.jobId) watch(state.jobId);
-  if (state?.pending) report('上次提交未收到回执。再次点「转白模」可核对同一请求。', true);
 }

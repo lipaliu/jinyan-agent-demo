@@ -57,6 +57,7 @@ export const OPEN_SOURCE_STACK = [
 export const BENCHMARKS = [
   {
     id: 'bm-niseko-night',
+    shots: ['交代雪夜', '中景慢推', '回眸收尾'],
     title: '二世谷雪夜氛围感·一镜到底',
     platform: '小红书',
     type: 'atmosphere',
@@ -71,6 +72,7 @@ export const BENCHMARKS = [
   },
   {
     id: 'bm-hemu-ski',
+    shots: ['全身入镜', '沿滑行跟拍', '回眸定格'],
     title: '禾木修身双板·回眸微笑',
     platform: '抖音',
     type: 'atmosphere',
@@ -85,6 +87,7 @@ export const BENCHMARKS = [
   },
   {
     id: 'bm-sunset-party',
+    shots: ['落日逆光', '半身环绕', '举杯收尾'],
     title: '将军山夕阳派对·雪顶举杯',
     platform: '小红书',
     type: 'atmosphere',
@@ -99,6 +102,7 @@ export const BENCHMARKS = [
   },
   {
     id: 'bm-jet-dealer',
+    shots: ['客舱近景', '俯拍发牌', '回到人物'],
     title: '私人飞机客舱·管家发牌',
     platform: '抖音',
     type: 'atmosphere',
@@ -113,6 +117,7 @@ export const BENCHMARKS = [
   },
   {
     id: 'bm-transition-change',
+    shots: ['展示第一套', '挥手遮挡', '切到第二套'],
     title: '雪场挥手一秒变装·双套换衣',
     platform: '抖音',
     type: 'transition',

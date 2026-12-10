@@ -47,10 +47,14 @@
       <h1>我的账号</h1>
       <p id="account-name"></p>
       <button type="button" id="logout">退出登录</button>
-      <div class="grid">
-        <section class="card">
-          <h2>公告</h2>
-          <div id="notices"></div>
+      <nav class="tabs account-tabs" aria-label="账号分区">
+        <a href="#account-safety">账户安全</a>
+        <a href="#account-wallet">积分与订单</a>
+        <a href="#account-feedback">反馈记录</a>
+        <a href="#account-notices">公告</a>
+      </nav>
+      <div class="account-panels">
+        <section class="card" id="account-safety" data-account-panel>
           <h2>账户安全</h2>
           <form id="password-form" class="fields">
             <label>当前密码<input type="password" name="previous" autocomplete="current-password" maxlength="128" required></label>
@@ -59,7 +63,7 @@
             <p class="message" role="status"></p>
           </form>
         </section>
-        <section class="card">
+        <section class="card" id="account-wallet" data-account-panel hidden>
           <h2>我的积分</h2>
           <p id="account-credit-balance"></p>
           <div id="account-credit-records"></div>
@@ -69,7 +73,7 @@
           <h2>我的积分订单</h2>
           <div id="account-orders"></div>
         </section>
-        <section class="card">
+        <section class="card" id="account-feedback" data-account-panel hidden>
           <h2>反馈</h2>
           <form id="feedback-form" class="fields">
             <label>问题描述<textarea name="message" rows="4" maxlength="2000" required></textarea></label>
@@ -79,6 +83,10 @@
             <p class="message" role="status"></p>
           </form>
           <div id="my-feedback"></div>
+        </section>
+        <section class="card" id="account-notices" data-account-panel hidden>
+          <h2>公告</h2>
+          <div id="notices"></div>
         </section>
       </div>
     </section>

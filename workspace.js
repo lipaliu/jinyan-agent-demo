@@ -22,7 +22,20 @@ poseDetails.addEventListener('toggle', () => {
   else inlineAtlas.close();
 });
 let managed = false;
+let generationConfig;
 let configuredTemplates = [];
+const mobileMenu = byId('creative-menu');
+function toggleMenu(open) {
+  document.querySelector('.shell').classList.toggle('creative-nav-open', open);
+  mobileMenu.setAttribute('aria-expanded', String(open));
+}
+mobileMenu.onclick = () => toggleMenu(mobileMenu.getAttribute('aria-expanded') !== 'true');
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && mobileMenu.getAttribute('aria-expanded') === 'true') {
+    toggleMenu(false);
+    mobileMenu.focus();
+  }
+});
 
 async function loadPublishedTemplates() {
   if (!managed) return;
@@ -33,11 +46,21 @@ async function loadPublishedTemplates() {
 async function loadPortraits() {
   if (!managed) return;
   const { items } = await api('/api/portraits');
+  const compatible = generationConfig?.generation_provider === 'ark';
+  byId('portraitForm').hidden = !compatible;
+  byId('personChannelHint').textContent = compatible
+    ? '可选用风格描述，或保存已有授权的方舟人物 ID。'
+    : '当前 ToAPIs 任务可用人物风格描述，或在复刻页填写授权图片直链和认证组 ID。';
   byId('savedPeople').replaceChildren(...items.map(item => {
     const card = makeCard({
       title: item.label, tags: '方舟授权素材', description: item.asset_id, action: '用于复刻',
-      onUse: () => { useSavedPortrait(item); go('/'); },
+      onUse: () => { if (useSavedPortrait(item)) go('/'); },
     });
+    const use = card.querySelector('button');
+    if (!compatible) {
+      use.disabled = true;
+      use.textContent = '仅适用于方舟';
+    }
     const remove = el('button', 'btn-secondary', '移除记录');
     remove.type = 'button';
     remove.addEventListener('click', async () => {
@@ -79,6 +102,7 @@ function openView(path, focus = true) {
   byId('viewTitle').textContent = names.get(path);
   document.title = names.get(path) + ' · 金颜';
   if (focus) {
+    toggleMenu(false);
     panels.get(path).focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }
@@ -100,13 +124,18 @@ function go(href) {
   openView(target.pathname);
 }
 
+window.addEventListener('workspace-navigate', event => go(event.detail));
+window.addEventListener('generation-config', event => {
+  generationConfig = event.detail;
+  if (currentPath() === '/people') loadPortraits().catch(error => { byId('portraitMessage').textContent = error.message; });
+});
 window.addEventListener('white-model-reference', () => go('/'));
 
 function includesQuery(values, query) {
   return values.some((value) => value?.toLowerCase().includes(query));
 }
 
-function makeCard({ title, tags, description, extra, gradient, image, action, onUse }) {
+function makeCard({ title, tags, description, extra, gradient, image, action, onUse, details, example, shots }) {
   const card = el('article', 'catalog-card');
   if (image) {
     const preview = el('img', 'catalog-preview');
@@ -117,12 +146,31 @@ function makeCard({ title, tags, description, extra, gradient, image, action, on
   } else if (gradient) {
     const preview = el('div', 'catalog-swatch');
     preview.style.background = gradient;
-    preview.setAttribute('aria-hidden', 'true');
+    if (shots?.length) {
+      preview.classList.add('catalog-storyboard');
+      const beats = el('ol');
+      for (const shot of shots) beats.append(el('li', '', shot));
+      preview.append(el('p', '', '镜头示意'), beats);
+    } else preview.setAttribute('aria-hidden', 'true');
     card.append(preview);
   }
   const content = el('div', 'catalog-text');
   content.append(el('div', 'catalog-tags', tags), el('h2', '', title), el('p', '', description));
   if (extra) content.append(el('p', 'field-hint', extra));
+  if (details) content.append(el('p', 'template-details', details));
+  if (example) {
+    const panel = el('details', 'template-example');
+    const video = el('video');
+    video.src = example;
+    video.preload = 'none';
+    video.controls = true;
+    video.playsInline = true;
+    video.addEventListener('error', () => { panel.querySelector('p').hidden = false; });
+    const error = el('p', 'field-hint', '示例视频暂时无法播放。');
+    error.hidden = true;
+    panel.append(el('summary', 'link-btn', '观看参考示例'), video, error);
+    content.append(panel);
+  }
   const use = el('button', 'btn-secondary', action);
   use.type = 'button';
   use.addEventListener('click', onUse);
@@ -141,6 +189,11 @@ function renderTemplates() {
     description: item.brief || item.camera,
     extra: item.lighting,
     gradient: item.gradient,
+    details: item.type === 'configured'
+      ? '带入模型、' + item.duration + ' 秒和' + (item.audio ? '有声' : '无声') + '设置'
+      : '带入 ' + (Number.parseInt(item.duration, 10) >= 13 ? '15' : '10') + ' 秒、起始姿势和复刻要求',
+    example: item.example_url,
+    shots: item.shots,
     action: '使用模板',
     onUse: () => {
       useTemplate(item);
@@ -178,7 +231,7 @@ api('/api/account/session').then(session => {
   if (!managed) return;
   mountManagementNavigation(byId('managedNav'), session.user);
   byId('demoFooter').hidden = true;
-  byId('portraitForm').hidden = false;
+  byId('portraitForm').hidden = generationConfig?.generation_provider !== 'ark';
   if (currentPath() === '/people') return loadPortraits();
   if (currentPath() === '/trending') return loadPublishedTemplates();
 }).catch(error => { byId('generationMessage').textContent = error.message; });

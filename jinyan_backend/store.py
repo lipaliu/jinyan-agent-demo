@@ -92,6 +92,8 @@ class Store:
                 upgrade_scenes(db)
             if version < 5:
                 upgrade_account_directory(db)
+            if version < 6:
+                db.execute("ALTER TABLE templates ADD COLUMN example_url TEXT")
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 

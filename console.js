@@ -10,6 +10,8 @@ const adminMessage = byId('admin-message');
 let superAdmin = false;
 let actor;
 let billingSection = null;
+let activeTab = '';
+let settingsDirty = false;
 const models = ['seedance-2.0', 'seedance-2.5'];
 const statusOptions = [['', '全部状态'], ['active', '处理中'], ['success', '已完成'],
   ['attention', '待核查'], ['cancelled', '已取消']];
@@ -73,7 +75,7 @@ function form(host, onSubmit, name = '保存') {
     } catch (error) {
       message(output, error.message, true);
     } finally {
-      submit.disabled = false;
+      submit.disabled = submit.dataset.clean === 'true';
     }
   });
   return f;
@@ -295,11 +297,14 @@ async function settings(host) {
   const box = card('模型、生成默认值与任务调度', host);
   const config = form(box, async () => {
     const payload = values(config);
+    const savedFields = JSON.stringify(payload);
     payload.models = models.filter(model => payload[model]);
     models.forEach(model => delete payload[model]);
     payload.default_duration = Number(payload.default_duration);
     const saved = await request('/api/admin/settings', { ...payload, revision: state.revision }, 'PUT');
     state = saved;
+    initial = savedFields;
+    updateDirty();
     return { message: '已保存配置版本 ' + saved.revision };
   });
   for (const model of models) {
@@ -321,7 +326,7 @@ async function settings(host) {
   input(config, '开放作品分享链接解析', 'links_enabled', { type: 'checkbox', value: state.links_enabled });
   const preview = element('pre');
   preview.hidden = true;
-  config.append(action('预览生成提示词', async () => {
+  const previewButton = action('预览生成提示词', async () => {
     const draft = values(config);
     const result = await request('/api/admin/settings/preview', {
       model: draft.default_model, duration: Number(draft.default_duration),
@@ -329,8 +334,37 @@ async function settings(host) {
     });
     preview.textContent = [result.model, result.ratio, result.resolution, result.duration + ' 秒', '', result.prompt].join('\n');
     preview.hidden = false;
-  }), preview);
-  box.append(element('p', '新任务记录提交时的创作规范和查询参数。暂停接单时，已受理任务继续查询和归档。'));
+  });
+  const actions = node('div', undefined, 'settings-savebar');
+  const save = config.querySelector('button.primary');
+  save.textContent = '保存生成配置';
+  const output = config.querySelector('.message');
+  const changed = node('span', '配置已保存');
+  changed.role = 'status';
+  actions.append(changed, previewButton, save, output);
+  for (const [name, fields] of [
+    ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_audio', 'prompt']],
+    ['并发与排队', ['max_active', 'max_active_per_user', 'max_queued_per_user', 'paused']],
+    ['查询重试与素材', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled']],
+  ]) {
+    const group = node('fieldset', undefined, 'settings-group');
+    group.append(node('legend', name));
+    const entries = node('div', undefined, 'fields two');
+    for (const field of fields) entries.append(config.elements.namedItem(field).closest('label'));
+    group.append(entries);
+    config.append(group);
+  }
+  config.append(preview, actions);
+  let initial = JSON.stringify(values(config));
+  function updateDirty() {
+    settingsDirty = JSON.stringify(values(config)) !== initial;
+    changed.textContent = settingsDirty ? '有未保存的修改' : '配置已保存';
+    save.disabled = !superAdmin || !settingsDirty;
+    save.dataset.clean = String(save.disabled);
+  }
+  config.addEventListener('input', updateDirty);
+  config.addEventListener('change', updateDirty);
+  updateDirty();
   if (!superAdmin) for (const control of config.elements) control.disabled = true;
 }
 
@@ -381,6 +415,9 @@ async function templates(host) {
   id.type = 'hidden'; id.name = 'id'; template.append(id);
   input(template, '模板名称', 'title', { required: true, maxLength: 60 });
   input(template, '复刻要求', 'brief', { required: true, rows: 3, maxLength: 120 });
+  input(template, '授权示例视频直链（选填）', 'example_url', {
+    type: 'url', maxLength: 2048, placeholder: 'https://…/example.mp4',
+  });
   input(template, '模型', 'model', { options: models, value: 'seedance-2.5' });
   input(template, '时长', 'duration', { options: [5, 10, 15].map(value => [value, value + ' 秒']), value: 10 });
   input(template, '生成音频', 'audio', { type: 'checkbox' });
@@ -442,6 +479,7 @@ async function announcements(host) {
       rowCells(body, [identity, pill(item.published ? '已发布' : '草稿', item.published ? 'green' : 'neutral'), timestamp(item.updated_at), edit]);
     },
   });
+  panel.querySelector('.table-scroll').classList.add('mobile-records');
   function showEditor(item = {}) {
     title.textContent = item.id ? '编辑公告' : '新建公告';
     const editor = node('form', undefined, 'fields');
@@ -483,6 +521,7 @@ async function feedbackInbox(host) {
         pill(item.state === 'closed' ? '已处理' : '待处理', item.state === 'closed' ? 'green' : 'amber'), timestamp(item.updated_at), view]);
     },
   });
+  panel.querySelector('.table-scroll').classList.add('mobile-records');
   function showFeedback(item) {
     title.textContent = item.username + '的反馈';
     content.replaceChildren(node('p', item.message, 'feedback-message'), node('p', '最近更新 · ' + timestamp(item.updated_at)));
@@ -783,6 +822,7 @@ async function operations(host) {
   actions.append(submit, reset);
   search.append(actions);
   const { body, wrap } = table(['时间', '操作账号', '操作', '关联编号', '详情']);
+  wrap.classList.add('mobile-records');
   const footer = node('div', undefined, 'table-footer');
   const result = node('p');
   result.role = 'status';
@@ -848,6 +888,13 @@ async function operations(host) {
 const tabs = { overview, settings, jobs, templates, assets, users, announcements, feedback: feedbackInbox, operations, billing };
 let requestVersion = 0;
 async function showTab(name) {
+  if (activeTab === 'settings' && name !== 'settings' && settingsDirty &&
+      !confirm('生成配置有未保存的修改。确定离开？')) {
+    history.replaceState(null, '', '#settings');
+    return;
+  }
+  if (name !== activeTab) settingsDirty = false;
+  activeTab = name;
   const current = ++requestVersion;
   const tab = tabs[name] || overview;
   const panel = document.createElement('div');
@@ -878,7 +925,18 @@ async function showTab(name) {
 async function loadAccount(user) {
   byId('account-page').hidden = false;
   byId('account-name').textContent = user.username + ' · ' + (user.role === 'admin' ? '管理员' : '用户');
-  await loadOwnWallet(user);
+  const sections = [...document.querySelectorAll('[data-account-panel]')];
+  function showPanel() {
+    const current = sections.find(section => '#' + section.id === location.hash) || sections[0];
+    sections.forEach(section => { section.hidden = section !== current; });
+    for (const link of document.querySelectorAll('.account-tabs a')) {
+      if (link.hash === '#' + current.id) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+  }
+  window.addEventListener('hashchange', showPanel);
+  showPanel();
+  loadOwnWallet(user).catch(error => message(byId('account-purchase-message'), error.message, true));
   const password = byId('password-form');
   password.onsubmit = async event => {
     event.preventDefault();
@@ -905,6 +963,11 @@ async function loadAccount(user) {
       [item.message, item.reply].filter(Boolean).join('\n'));
   }
   const feedback = byId('feedback-form');
+  const context = new URLSearchParams(location.search);
+  for (const name of ['job_id', 'request_id']) {
+    const value = context.get(name) || '';
+    if (/^[a-f0-9]{32}$/.test(value)) feedback.elements[name].value = value;
+  }
   feedback.onsubmit = async event => {
     event.preventDefault();
     const button = feedback.querySelector('button');
@@ -1042,5 +1105,11 @@ start().catch(error => {
   } else {
     byId('admin-page').hidden = false;
     message(adminMessage, error.message, true);
+  }
+});
+window.addEventListener('beforeunload', event => {
+  if (activeTab === 'settings' && settingsDirty) {
+    event.preventDefault();
+    event.returnValue = '';
   }
 });

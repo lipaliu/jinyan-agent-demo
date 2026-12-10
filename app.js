@@ -14,6 +14,7 @@ import {
 } from './mannequin3d.js';
 import { api, mountGeneration } from './generation.js';
 import { bindWhiteModel } from './white-model.js';
+import { mountDraft } from './draft.js';
 
 const SHARE_HOST = /(^|\.)(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.(com|cn)|kuaishou\.com|gifshow\.com)$/i;
 const UNSUPPORTED_SHARE_HOST = /(^|\.)(tiktok\.com|bilibili\.com)$/i;
@@ -22,6 +23,10 @@ const portraitFields = {
   character_side: 'characterSideInput',
   character_three_quarter: 'characterThreeQuarterInput',
 };
+let generationConfig;
+let draft;
+let touched = false;
+const draftChanged = () => { touched = true; draft?.schedule(); };
 
 const state = {
   benchmark: BENCHMARKS[0],
@@ -93,6 +98,13 @@ function renderVideo() {
   document.getElementById('clearVideo').hidden = !state.videoReference;
 }
 
+function videoChanged() {
+  const validation = document.getElementById('videoValidation');
+  validation.hidden = true;
+  window.dispatchEvent(new Event('generation-input'));
+  draftChanged();
+}
+
 // 02 Garment + Compact Body Drawer
 function fittingMatchesBody() {
   return state.fittingProfile && bodyInputs.every(({ dataset: { bodyField } }) =>
@@ -145,13 +157,14 @@ function renderBodyDrawer() {
   }
 }
 
-function bindBodyDrawer() {
-  const update = () => {
+function updateBody() {
     bodyMannequin.setBody(state.body);
     poseMannequin.setBody(state.body);
     renderBodyDrawer();
     if (state.fittingProfile) renderGarmentSource();
-  };
+}
+
+function bindBodyDrawer() {
 
   const pills = document.getElementById('bodyPresetPills');
   pills.innerHTML = BODY_PRESETS.map((p) => `
@@ -166,7 +179,8 @@ function bindBodyDrawer() {
       if (!p) return;
       state.bodyPresetId = p.id;
       state.body = { ...p };
-      update();
+      updateBody();
+      draftChanged();
     });
   });
   for (const input of bodyInputs) {
@@ -174,10 +188,11 @@ function bindBodyDrawer() {
       const key = input.dataset.bodyField;
       state.body[key] = bodyUnits[key] ? input.valueAsNumber : input.valueAsNumber / 100;
       state.bodyPresetId = null;
-      update();
+      updateBody();
+      draftChanged();
     });
   }
-  update();
+  updateBody();
 }
 
 // 03 Character
@@ -207,6 +222,7 @@ export function selectScene(scene) {
   document.getElementById('sceneDetails').open = true;
   renderScenes();
   renderPoseAtlas();
+  draftChanged();
 }
 
 function renderScenes() {
@@ -265,6 +281,7 @@ function setPoseImage(slot, reference) {
   status.classList.remove('warn');
   renderPoseAtlas();
   window.dispatchEvent(new Event('pose-reference-change'));
+  draftChanged();
 }
 
 // Optional pose reference
@@ -397,6 +414,7 @@ function renderAccessories() {
       if (state.accIds.has(id)) state.accIds.delete(id);
       else state.accIds.add(id);
       renderAccessories();
+      draftChanged();
     });
   });
 }
@@ -406,6 +424,7 @@ export function selectCharacter(id) {
   state.charId = id;
   document.getElementById('charSelect').value = id;
   renderCharacter();
+  draftChanged();
 }
 
 export function selectAtlasReference(reference) {
@@ -428,18 +447,23 @@ export function selectAtlasReference(reference) {
     state.customGarmentName = reference.title;
     document.getElementById('garmentFileInput').value = '';
     renderGarment();
+    draftChanged();
     return 'clothingPicker';
   }
   state.atlasPortrait = reference;
   document.getElementById('atlasCharacterDescription').value = Array.from(reference.description).slice(0, 65).join('');
   renderCharacter();
+  draftChanged();
   return 'personPicker';
 }
 
 export function useSavedPortrait(asset) {
+  if (generationConfig?.generation_provider === 'toapis') return false;
   state.atlasPortrait = null;
   document.getElementById('characterAssetInput').value = 'asset://' + asset.asset_id;
   renderCharacter();
+  draftChanged();
+  return true;
 }
 
 export function useTemplate(template) {
@@ -455,6 +479,8 @@ export function useTemplate(template) {
       document.getElementById('durationSelect').value = String(template.duration);
       document.getElementById('chkSilent').checked = !template.audio;
       renderVideo();
+      draftChanged();
+      window.dispatchEvent(new Event('generation-controls'));
       return;
     }
     document.getElementById('creativeBrief').value = template.camera + '，' + template.lighting;
@@ -464,6 +490,8 @@ export function useTemplate(template) {
     document.querySelector('#poseModeTabs [data-mode="static"]').click();
   }
   renderVideo();
+  draftChanged();
+  window.dispatchEvent(new Event('generation-controls'));
 }
 
 function selectedVideo() {
@@ -471,7 +499,8 @@ function selectedVideo() {
   const relay = document.documentElement.dataset.videoProvider === 'toapis';
   const address = sourceInput.value.trim();
   if (address && address !== (state.videoReference?.url || state.videoReference?.asset_id || state.videoReference?.share_url)) {
-    if (!applyVideoAddress(address)) throw new Error('请粘贴一条支持的分享链接，或使用视频直链、方舟素材 ID。');
+    if (!applyVideoAddress(address)) throw new Error(relay ? '请输入 ToAPIs 可用的 HTTPS 视频直链，或上传视频。'
+      : '请输入 HTTPS 视频直链、方舟素材 ID，或上传视频。');
   }
   return state.videoReference;
 }
@@ -549,6 +578,7 @@ function pickVideo(reference, title, message, remotePreview) {
   state.hasVideo = Boolean(reference);
   state.videoReference = reference;
   renderVideo();
+  videoChanged();
 }
 
 function sharedAddress(value) {
@@ -568,6 +598,7 @@ function sharedAddress(value) {
 function applyVideoAddress(value) {
   const shareUrl = sharedAddress(value);
   if (shareUrl) {
+    if (!generationConfig?.share_links_ready) return false;
     document.getElementById('videoFileInput').value = '';
     document.getElementById('videoUrlInput').value = shareUrl;
     pickVideo({ share_url: shareUrl }, '平台参考视频', '分享链接 · 提交时解析');
@@ -710,6 +741,7 @@ function bindImagePreparation() {
       state.fittingProfile = selection.action === 'try-on' ? selection.body : null;
       state.customGarmentName = result.name;
       renderGarment();
+      draftChanged();
     }
     dialog.close();
   });
@@ -733,7 +765,15 @@ function bindEvents() {
     importButton.disabled = false;
     reportImport('');
   };
-  videoUrl.addEventListener('input', invalidateImport);
+  videoUrl.addEventListener('input', () => {
+    invalidateImport();
+    videoChanged();
+  });
+  document.getElementById('videoPicker').addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    videoFile.click();
+  });
   document.getElementById('replaceVideo').addEventListener('click', () => videoFile.click());
   videoFile.addEventListener('change', (event) => {
     const file = event.target.files?.[0];
@@ -744,9 +784,15 @@ function bindEvents() {
   });
   importButton.addEventListener('click', async () => {
     const value = videoUrl.value.trim();
+    const relay = generationConfig?.generation_provider === 'toapis';
+    if (sharedAddress(value) && !generationConfig?.share_links_ready) {
+      reportImport('分享链接解析暂不可用，请上传视频或使用 HTTPS 视频文件直链。', true);
+      return;
+    }
     if (!sharedAddress(value)) {
       const applied = applyVideoAddress(value);
-      reportImport(applied ? '' : '请粘贴一条抖音、小红书或快手分享链接，或上传视频。', !applied);
+      reportImport(applied ? '' : relay ? '请输入 HTTPS 视频文件直链，或上传视频。'
+        : '请输入 HTTPS 视频文件直链、方舟素材 ID，或上传视频。', !applied);
       return;
     }
     const controller = new AbortController();
@@ -810,6 +856,7 @@ function bindEvents() {
     state.customGarmentName = '';
     state.garmentIdx = (state.garmentIdx + 1) % GARMENTS.length;
     renderGarment();
+    draftChanged();
   });
 
   document.getElementById('garmentFileInput').addEventListener('change', (e) => {
@@ -820,6 +867,7 @@ function bindEvents() {
     state.fittingProfile = null;
     state.customGarmentName = f.name;
     renderGarment();
+    draftChanged();
   });
 
   const clearAtlasPortrait = document.getElementById('clearAtlasPortrait');
@@ -833,6 +881,7 @@ function bindEvents() {
     state.sceneEnabled = e.target.checked;
     renderScenes();
     renderPoseAtlas();
+    draftChanged();
   });
 
   document.getElementById('addSceneFile').addEventListener('change', (e) => {
@@ -860,6 +909,7 @@ function bindEvents() {
       }
       renderPoseAtlas();
       window.dispatchEvent(new Event('pose-reference-change'));
+      draftChanged();
     });
   });
 
@@ -907,6 +957,66 @@ function bindEvents() {
 
 }
 
+const draftControls = ['videoUrlInput', 'jobTitle', 'creativeBrief', 'modelSelect', 'durationSelect', 'chkSilent',
+  'chkGrain', 'chkLockHair', 'atlasCharacterDescription', 'relayCharacterUrl', 'relayCharacterGroup', ...Object.values(portraitFields)];
+const draftFields = ['benchmark', 'videoReference', 'template', 'garmentFile', 'fittingProfile', 'atlasGarment',
+  'garmentIdx', 'customGarmentName', 'bodyPresetId', 'body', 'charId', 'atlasPortrait', 'sceneEnabled',
+  'poseMode', 'poseId', 'startPoseId', 'endPoseId', 'activeSlot'];
+
+function collectDraft() {
+  return {
+    values: Object.fromEntries(draftControls.map(id => {
+      const field = document.getElementById(id);
+      return [id, field.type === 'checkbox' ? field.checked : field.value];
+    })),
+    selection: Object.fromEntries(draftFields.map(key => [key, state[key]])),
+    poses: Object.fromEntries(Object.entries(state.poseImages).map(([key, value]) => {
+      if (!value) return [key, null];
+      const { previewUrl, ...source } = value;
+      return [key, source];
+    })),
+    scene: getScene(),
+    accessories: [...state.accIds],
+    preview: state.videoReference?.white_job_id ? state.previewUrl : null,
+  };
+}
+
+function restoreDraft(record) {
+  if (touched || !record?.values || !record.selection) return false;
+  const { values, selection, scene, poses, preview, accessories } = record;
+  useTemplate(selection.template || null);
+  for (const key of draftFields) if (key in selection) state[key] = selection[key];
+  if (scene) {
+    if (!state.scenes.some(item => item.id === scene.id)) state.scenes.unshift(scene);
+    state.sceneId = scene.id;
+  }
+  state.accIds = new Set(accessories);
+  state.poseImages = { start: null, end: null };
+  if (poses?.start) setPoseImage('start', poses.start);
+  if (poses?.end) setPoseImage('end', poses.end);
+  for (const id of draftControls) {
+    const field = document.getElementById(id);
+    if (!(id in values)) continue;
+    if (field.type === 'checkbox') field.checked = Boolean(values[id]);
+    else if (field.tagName !== 'SELECT' || [...field.options].some(option => option.value === values[id] && !option.disabled)) field.value = values[id];
+  }
+  if (state.videoReference) {
+    pickVideo(state.videoReference, state.benchmark.title, state.benchmark.platform, preview);
+    state.benchmark = selection.benchmark;
+  }
+  document.getElementById('charSelect').value = state.charId;
+  document.getElementById('chkEnableScene').checked = state.sceneEnabled;
+  document.querySelector('#poseModeTabs [data-mode="' + state.poseMode + '"]')?.click();
+  updateBody();
+  renderVideo();
+  renderGarment();
+  renderCharacter();
+  renderScenes();
+  renderPoseAtlas();
+  renderAccessories();
+  return true;
+}
+
 // Init
 renderVideo();
 renderGarment();
@@ -916,4 +1026,21 @@ renderScenes();
 renderPoseAtlas();
 renderAccessories();
 bindEvents();
-mountGeneration(generationForm);
+document.getElementById('workView').addEventListener('input', event => {
+  if (draftControls.includes(event.target.id) || event.target.hasAttribute('data-body-field')) draftChanged();
+});
+const submitArea = document.querySelector('.generation-bar');
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty('--generation-height', submitArea.offsetHeight + 'px');
+}).observe(submitArea);
+mountGeneration(generationForm, {
+  hasVideo: () => Boolean(state.videoReference || document.getElementById('videoUrlInput').value.trim()),
+  onConfig: config => { generationConfig = config; },
+  onReady: async session => {
+    draft = await mountDraft(session.user?.id || 'local-demo', {
+      snapshot: collectDraft, restore: restoreDraft, status: document.getElementById('draftStatus'),
+      clear: document.getElementById('clearDraft'),
+    });
+    if (touched && !document.getElementById('draftStatus').textContent.startsWith('已恢复')) draft.schedule();
+  },
+});

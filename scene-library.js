@@ -140,7 +140,17 @@ export function mountSceneLibrary(onUse) {
     grid.dataset.layout = layout;
     const cards = [...activeFolders.map(folderCard), ...scenes.map((item) => sceneCard(item, acrossFolders))];
     const empty = loading && !loaded ? '正在加载场景库…' : query ? '没有匹配的场景或文件夹。' : '这个目录还没有场景图。';
-    grid.replaceChildren(...(cards.length ? cards : [el('p', 'empty-state', empty)]));
+    const placeholder = el('div', 'empty-state scene-empty');
+    placeholder.append(el('p', '', empty));
+    if (!loading && !query && !presetsOnly) {
+      const browse = el('button', 'btn-secondary', '浏览示例');
+      const upload = el('button', 'btn-submit', '上传场景');
+      browse.type = upload.type = 'button';
+      browse.onclick = () => scopeButtons.find(button => button.dataset.sceneScope === 'preset').click();
+      upload.onclick = () => byId('librarySceneFile').click();
+      placeholder.append(browse, upload);
+    }
+    grid.replaceChildren(...(cards.length ? cards : [placeholder]));
   }
 
   async function open() {

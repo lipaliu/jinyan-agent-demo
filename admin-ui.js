@@ -42,8 +42,10 @@ export function table(labels) {
 
 export function rowCells(body, values) {
   const row = body.insertRow();
-  for (const value of values) {
+  const headings = body.parentElement.tHead.rows[0].cells;
+  for (const [index, value] of values.entries()) {
     const cell = row.insertCell();
+    if (headings[index]) cell.dataset.label = headings[index].textContent;
     cell.append(value instanceof Node ? value : String(value ?? '—'));
   }
   return row;

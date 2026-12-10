@@ -63,6 +63,16 @@
   color: #6c6373;
   font-size: 11px;
 }
+.sidebar .management-links a,
+.sidebar .management-account,
+.sidebar .management-icon,
+.sidebar .management-account small { color: #d8d1e6; }
+.sidebar .management-links a:hover,
+.sidebar .management-account:hover { color: #fff; background: #ffffff14; }
+.sidebar .management-links a[aria-current],
+.sidebar .management-account[aria-current] { color: #fff; background: #6544a466; }
+.sidebar .management-avatar { color: #fff; background: #523d75; }
+.sidebar .management-account { border-top-color: #ffffff24; }
 @media (min-width: 961px) {
   .workspace-sidebar {
     align-self: start;

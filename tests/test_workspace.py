@@ -336,6 +336,22 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(self.admin.post("/api/admin/connection/tos", json=payload).status_code, 200)
             TOS.return_value.check_bucket.assert_called_once()
 
+    def test_template_example_validates_url_and_preserves_older_editor_payloads(self):
+        path = "/api/admin/templates"
+        sample = {"title": "运镜练习", "brief": "以中景缓慢推进", "model": "seedance-2.5",
+                  "duration": 5, "audio": False, "enabled": True}
+        self.assertEqual(self.admin.put(path, json={**sample, "example_url": "http://127.0.0.1/x.mp4"}).status_code, 400)
+        self.assertEqual(self.admin.put(path, json={**sample, "example_url": "https://media.example.org/page"}).status_code, 400)
+        url = "https://media.example.org/example.mp4?variant=2"
+        created = self.admin.put(path, json={**sample, "example_url": url})
+        self.assertEqual(created.status_code, 200, created.json)
+        self.assertEqual(self.creator.get("/api/templates").json["items"][0]["example_url"], url)
+        ident = created.json["id"]
+        self.assertEqual(self.admin.put(path, json={**sample, "id": ident}).status_code, 200)
+        self.assertEqual(self.creator.get("/api/templates").json["items"][0]["example_url"], url)
+        self.assertEqual(self.admin.put(path, json={**sample, "id": ident, "example_url": ""}).status_code, 200)
+        self.assertEqual(self.creator.get("/api/templates").json["items"][0]["example_url"], "")
+
     def test_templates_notices_feedback_diagnostics_and_link_bridge(self):
         saved = self.admin.put("/api/admin/templates", json={
             "title": "工作台模板", "brief": "运动风", "model": "seedance-2.5", "duration": 5,

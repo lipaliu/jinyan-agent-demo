@@ -122,6 +122,24 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
   let transfer;
   let loadId = 0;
 
+  function thumbnailStatus(container, image) {
+    const hint = el('span', 'atlas-thumb-status', '缩略图加载中');
+    hint.setAttribute('aria-hidden', 'true');
+    image.addEventListener('load', () => { hint.hidden = true; });
+    image.addEventListener('error', () => {
+      hint.hidden = false;
+      hint.textContent = '缩略图加载失败，可打开预览';
+    });
+    container.classList.add('atlas-thumb-frame');
+    container.append(image, hint);
+    return url => {
+      if (image.getAttribute('src') === url) return;
+      hint.hidden = false;
+      hint.textContent = '缩略图加载中';
+      image.src = url;
+    };
+  }
+
   function updatePoseCard(card, current) {
     const url = card.dataset.poseUrl;
     for (const button of card.querySelectorAll('[data-slot]')) {
@@ -143,7 +161,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     thumb.alt = '';
     thumb.loading = 'lazy';
     thumb.decoding = 'async';
-    thumbnail.append(thumb);
+    const loadThumbnail = thumbnailStatus(thumbnail, thumb);
     const angle = el('select', 'select atlas-pose-angle');
     angle.setAttribute('aria-label', '姿势视角 · ' + item.title);
     const views = singleView ? [image] : item.images;
@@ -167,7 +185,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       const view = activeView();
       card.dataset.poseUrl = view.full;
       card.dataset.poseTitle = item.title + ' · ' + view.label;
-      thumb.src = view.thumb;
+      loadThumbnail(view.thumb);
       updatePoseCard(card, poseSelection());
     };
     const current = poseSelection();
@@ -201,11 +219,12 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       const card = el('button', 'atlas-card');
       card.type = 'button';
       const thumb = el('img');
-      thumb.src = image.thumb;
       thumb.alt = '';
       thumb.loading = 'lazy';
       thumb.decoding = 'async';
-      card.append(thumb, el('strong', '', item.title), el('small', '', item.tags.join(' · ')));
+      const frame = el('span', 'atlas-generic-thumb');
+      thumbnailStatus(frame, thumb)(image.thumb);
+      card.append(frame, el('strong', '', item.title), el('small', '', item.tags.join(' · ')));
       card.addEventListener('click', () => preview(item, image));
       return card;
     });
