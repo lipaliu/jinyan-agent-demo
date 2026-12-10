@@ -20,6 +20,7 @@ async (page) => {
   assert((await (await page.request.get(origin + '/api/references/check/' + id)).json()).state === 'succeeded',
     '预检结果没有保存');
   await page.goto(origin + '/admin/settings');
+  await page.getByRole('button', { name: '生成配置', exact: true }).click();
   await page.getByRole('heading', { name: '供应商实测与调度', exact: true }).waitFor();
   const quota = page.getByLabel('兼容预览存储配额（MiB）', { exact: true });
   await quota.fill('64');
