@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from flask import Flask, abort, g, jsonify, redirect, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
+from .body_profile import describe_body, read_body_profile
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
     DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, MediaError, TosStorage,
@@ -151,13 +152,14 @@ def read_spec(store, body, *, owner=None):
     if not spec["character"] and "character" not in refs:
         raise ValueError("请填写人物描述或提供参考素材。")
     if "body" in body:
-        size = body["body"]
-        fields = (("height", 150, 182), ("weight", 38, 68))
-        if not isinstance(size, dict) or any(
-            type(size.get(key)) is not int or not low <= size[key] <= high for key, low, high in fields
-        ):
-            raise ValueError("身高或体重超出选项范围。")
-        spec["body"] = {key: size[key] for key, _, _ in fields}
+        spec["body"] = read_body_profile(body["body"])
+    garment_fitting = body.get("garment_fitting", False)
+    if not isinstance(garment_fitting, bool):
+        raise ValueError("试衣图标记格式不正确。")
+    if garment_fitting:
+        if "garment" not in refs or "body" not in spec:
+            raise ValueError("体型试衣参考须同时提供试衣图和身材参数。")
+        spec["garment_fitting"] = True
     accessories = body.get("accessories", [])
     if not isinstance(accessories, list) or len(accessories) > 9:
         raise ValueError("配饰选项格式不正确。")
@@ -332,13 +334,20 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             images = [uploaded_image_reference(upload)]
             if operation == "try-on":
                 mannequin = request.files.get("body")
-                height = request.form.get("height", type=int)
-                weight = request.form.get("weight", type=int)
-                if mannequin is None or height not in range(150, 183) or weight not in range(38, 69):
+                if mannequin is None:
                     abort(400, "请先生成有效的体型白模参考。")
+                raw_profile = request.form.get("profile")
+                if raw_profile is None:
+                    raw_body = {key: request.form.get(key, type=int) for key in ("height", "weight")}
+                else:
+                    try:
+                        raw_body = json.loads(raw_profile)
+                    except json.JSONDecodeError:
+                        abort(400, "身材参数格式不正确。")
+                profile = read_body_profile(raw_body)
                 images.append(uploaded_image_reference(mannequin))
-                prompt = (f"将图1里的服装穿在图2的无脸白模上，体型参考身高 {height} cm、体重 {weight} kg。"
-                          "以图2的肩、腰、臀、腿部比例和姿势为准，呈现图1服装的款式、材质、花纹以及贴合和垂坠。"
+                prompt = (f"将图1里的服装穿在图2的无脸白模上。体型参考{describe_body(profile)}。"
+                          "以图2的肩、胸、腰、臀和四肢比例为准，呈现图1服装的款式、材质、花纹以及贴合和垂坠。"
                           "生成全身试衣参考图，保留无脸模特、素色背景、无文字。")
             else:
                 prompt = IMAGE_EDIT_PROMPTS[operation]

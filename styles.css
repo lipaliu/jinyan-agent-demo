@@ -508,7 +508,18 @@ details.mira-details > summary:hover {
 
 .mini-slider input[type="range"] {
   width: 100%;
+  margin-inline: 0;
   accent-color: #8e789f;
+}
+
+.body-shape-hint {
+  margin: 10px 0 6px;
+}
+
+.body-shape-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 12px;
 }
 
 /* Optional Reference Group */

@@ -30,6 +30,7 @@ const state = {
   previewUrl: null,
   template: null,
   garmentFile: null,
+  fittingProfile: null,
   atlasGarment: null,
   garmentIdx: 0,
   customGarmentName: '',
@@ -90,11 +91,22 @@ function renderVideo() {
 }
 
 // 02 Garment + Compact Body Drawer
+function fittingMatchesBody() {
+  return state.fittingProfile && bodyInputs.every(({ dataset: { bodyField } }) =>
+    state.fittingProfile[bodyField] === state.body[bodyField]);
+}
+
+function renderGarmentSource() {
+  let source = state.atlasGarment ? '衣装图鉴' : state.garmentFile ? '已选参考图' : '示例描述';
+  if (state.fittingProfile) source = fittingMatchesBody() ? '体型试衣图' : '试衣图 · 原体型';
+  document.getElementById('garmentSource').textContent = source;
+}
+
 function renderGarment() {
   const g = GARMENTS[state.garmentIdx];
   document.getElementById('garmentEditButtons').hidden = !state.garmentFile;
   document.getElementById('garmentTitle').textContent = state.customGarmentName || g.name;
-  document.getElementById('garmentSource').textContent = state.atlasGarment ? '衣装图鉴' : state.garmentFile ? '已选参考图' : '示例描述';
+  renderGarmentSource();
   renderAtlasThumb('garmentAtlasThumb', state.atlasGarment);
   const parts = state.garmentFile
     ? ['提交时上传原图']
@@ -104,16 +116,43 @@ function renderGarment() {
     .join('');
 }
 
+const bodyInputs = [...document.querySelectorAll('[data-body-field]')];
+const bodyUnits = { height: ' cm', weight: ' kg' };
+
+function bodyProfile() {
+  const profile = Object.fromEntries(bodyInputs.map(({ dataset: { bodyField } }) => [bodyField, state.body[bodyField]]));
+  if (state.bodyPresetId) profile.preset_id = state.bodyPresetId;
+  return profile;
+}
+
 function renderBodyDrawer() {
   const preset = BODY_PRESETS.find((p) => p.id === state.bodyPresetId);
   document.getElementById('bodySummaryText').textContent =
     `${preset ? preset.name : '自定义'} · ${state.body.height}cm / ${state.body.weight}kg`;
-  document.getElementById('lblHeight').textContent = `${state.body.height} cm`;
-  document.getElementById('lblWeight').textContent = `${state.body.weight} kg`;
+  for (const input of bodyInputs) {
+    const key = input.dataset.bodyField;
+    const displayValue = bodyUnits[key] ? state.body[key] : Math.round(state.body[key] * 100);
+    if (Number(input.value) !== displayValue) input.value = displayValue;
+    document.querySelector(`[data-body-value="${key}"]`).textContent = displayValue + (bodyUnits[key] ?? '');
+  }
+  for (const button of document.querySelectorAll('#bodyPresetPills [data-preset]')) {
+    const active = button.dataset.preset === state.bodyPresetId;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', active);
+  }
+}
+
+function bindBodyDrawer() {
+  const update = () => {
+    bodyMannequin.setBody(state.body);
+    poseMannequin.setBody(state.body);
+    renderBodyDrawer();
+    if (state.fittingProfile) renderGarmentSource();
+  };
 
   const pills = document.getElementById('bodyPresetPills');
   pills.innerHTML = BODY_PRESETS.map((p) => `
-    <button type="button" class="pill-btn ${state.bodyPresetId === p.id ? 'active' : ''}" data-preset="${p.id}">
+    <button type="button" class="pill-btn" data-preset="${p.id}">
       ${p.name}
     </button>
   `).join('');
@@ -124,13 +163,18 @@ function renderBodyDrawer() {
       if (!p) return;
       state.bodyPresetId = p.id;
       state.body = { ...p };
-      document.getElementById('slHeight').value = p.height;
-      document.getElementById('slWeight').value = p.weight;
-      bodyMannequin.setBody(state.body);
-      poseMannequin.setBody(state.body);
-      renderBodyDrawer();
+      update();
     });
   });
+  for (const input of bodyInputs) {
+    input.addEventListener('input', () => {
+      const key = input.dataset.bodyField;
+      state.body[key] = bodyUnits[key] ? input.valueAsNumber : input.valueAsNumber / 100;
+      state.bodyPresetId = null;
+      update();
+    });
+  }
+  update();
 }
 
 // 03 Character
@@ -375,6 +419,7 @@ export function selectAtlasReference(reference) {
   if (reference.kind === 'costume') {
     state.atlasGarment = reference;
     state.garmentFile = reference.file;
+    state.fittingProfile = null;
     state.customGarmentName = reference.title;
     document.getElementById('garmentFileInput').value = '';
     renderGarment();
@@ -467,10 +512,11 @@ function generationForm() {
       grain: document.getElementById('chkGrain').checked,
       lock_hair: document.getElementById('chkLockHair').checked,
       garment: state.garmentFile ? '使用上传图片中的搭配' : garment.parts,
+      ...(fittingMatchesBody() && { garment_fitting: true }),
       character: characterDescription,
       scene: scene?.file || scene?.image_url ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
       pose,
-      body: { height: state.body.height, weight: state.body.weight },
+      body: bodyProfile(),
       accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
     },
     video,
@@ -597,7 +643,7 @@ function bindImagePreparation() {
       const file = scene?.file || (!scene && state.garmentFile);
       if (!file && !scene?.image_url) return;
       reset();
-      selection = { action, file, scene, body: { ...state.body } };
+      selection = { action, file, scene, body: bodyProfile() };
       document.getElementById('imagePreparationTitle').textContent = labels[action];
       const fitting = action === 'try-on' ? `按 ${state.body.height} cm、${state.body.weight} kg 的白模渲染。` : '';
       document.getElementById('imagePreparationNote').textContent = `${fitting}确认后会调用一次 Seedream。可预览结果，再决定是否用于复刻。`;
@@ -623,8 +669,7 @@ function bindImagePreparation() {
       if (selected.action === 'try-on') {
         const neutral = { torsoTilt: 0, hipShift: 0, leftArm: [-0.2, 0], rightArm: [0.2, 0], leftLeg: [-0.08, 0], rightLeg: [0.08, 0], yawOffset: 0 };
         form.append('body', await captureWhiteModel(createWhiteModel(selected.body, neutral), 0), '体型白模.png');
-        form.append('height', selected.body.height);
-        form.append('weight', selected.body.weight);
+        form.append('profile', JSON.stringify(selected.body));
       }
       const response = await fetch(`/api/images/prepare/${selected.action}`, { method: 'POST', body: form, signal });
       if (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/jpeg')) {
@@ -657,6 +702,7 @@ function bindImagePreparation() {
       document.getElementById('garmentFileInput').value = '';
       state.atlasGarment = null;
       state.garmentFile = result;
+      state.fittingProfile = selection.action === 'try-on' ? selection.body : null;
       state.customGarmentName = result.name;
       renderGarment();
     }
@@ -754,6 +800,7 @@ function bindEvents() {
     document.getElementById('garmentFileInput').value = '';
     state.atlasGarment = null;
     state.garmentFile = null;
+    state.fittingProfile = null;
     state.customGarmentName = '';
     state.garmentIdx = (state.garmentIdx + 1) % GARMENTS.length;
     renderGarment();
@@ -764,24 +811,9 @@ function bindEvents() {
     if (!f) return;
     state.atlasGarment = null;
     state.garmentFile = f;
+    state.fittingProfile = null;
     state.customGarmentName = f.name;
     renderGarment();
-  });
-
-  document.getElementById('slHeight').addEventListener('input', (e) => {
-    state.bodyPresetId = null;
-    state.body.height = Number(e.target.value);
-    bodyMannequin.setBody(state.body);
-    poseMannequin.setBody(state.body);
-    renderBodyDrawer();
-  });
-
-  document.getElementById('slWeight').addEventListener('input', (e) => {
-    state.bodyPresetId = null;
-    state.body.weight = Number(e.target.value);
-    bodyMannequin.setBody(state.body);
-    poseMannequin.setBody(state.body);
-    renderBodyDrawer();
   });
 
   const clearAtlasPortrait = document.getElementById('clearAtlasPortrait');
@@ -870,11 +902,9 @@ function bindEvents() {
 }
 
 // Init
-bodyMannequin.setBody(state.body);
-poseMannequin.setBody(state.body);
 renderVideo();
 renderGarment();
-renderBodyDrawer();
+bindBodyDrawer();
 renderCharacter();
 renderScenes();
 renderPoseAtlas();

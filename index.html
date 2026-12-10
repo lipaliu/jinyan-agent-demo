@@ -138,7 +138,7 @@
             <!-- Compact Collapsible Body Drawer (Optional) -->
             <details class="mira-details body-mini-drawer" id="bodyDrawer">
               <summary>
-                <span>身材设置（合衣用）</span>
+                <span>身材设置</span>
                 <span class="summary-state" id="bodySummaryText">默认 · 沙漏 168cm / 49kg</span>
               </summary>
               <div class="details-body">
@@ -147,13 +147,32 @@
                   <div>
                     <div class="preset-pills" id="bodyPresetPills"></div>
                     <div class="mini-slider">
-                      <label>身高 <strong id="lblHeight">168 cm</strong></label>
-                      <input type="range" id="slHeight" min="150" max="182" value="168" />
+                      <label for="slHeight">身高 <strong data-body-value="height">168 cm</strong></label>
+                      <input type="range" id="slHeight" data-body-field="height" min="150" max="182" value="168" />
                     </div>
                     <div class="mini-slider" style="margin-bottom:0;">
-                      <label>体重 <strong id="lblWeight">49 kg</strong></label>
-                      <input type="range" id="slWeight" min="38" max="68" value="49" />
+                      <label for="slWeight">体重 <strong data-body-value="weight">49 kg</strong></label>
+                      <input type="range" id="slWeight" data-body-field="weight" min="38" max="68" value="49" />
                     </div>
+                  </div>
+                </div>
+                <p class="field-hint body-shape-hint" id="bodyShapeHint">轮廓用 0–100 的相对值表示。</p>
+                <div class="body-shape-controls" aria-label="体型轮廓">
+                  <div class="mini-slider">
+                    <label for="slShoulder">肩宽 <strong data-body-value="shoulder">48</strong></label>
+                    <input type="range" id="slShoulder" data-body-field="shoulder" aria-describedby="bodyShapeHint" min="0" max="100" value="48" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slBust">胸部 <strong data-body-value="bust">78</strong></label>
+                    <input type="range" id="slBust" data-body-field="bust" aria-describedby="bodyShapeHint" min="0" max="100" value="78" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slWaist">腰部 <strong data-body-value="waist">24</strong></label>
+                    <input type="range" id="slWaist" data-body-field="waist" aria-describedby="bodyShapeHint" min="0" max="100" value="24" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slHip">臀部 <strong data-body-value="hip">80</strong></label>
+                    <input type="range" id="slHip" data-body-field="hip" aria-describedby="bodyShapeHint" min="0" max="100" value="80" />
                   </div>
                 </div>
               </div>

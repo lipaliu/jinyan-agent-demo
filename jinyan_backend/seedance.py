@@ -8,6 +8,7 @@ from urllib.parse import quote, urlsplit
 import requests
 from PIL import Image, ImageOps
 
+from .body_profile import describe_body
 from .media import IMAGE_LIMIT, MIB, MediaError, RESULT_LIMIT, inspect_image, video_container
 
 
@@ -74,8 +75,7 @@ def create_payload(spec, references, *, prompt=""):
     if spec.get("garment"):
         text += f" 穿搭参考：{spec['garment']}。"
     if spec.get("body"):
-        body = spec["body"]
-        text += f" 人物体型参考身高 {body['height']} cm、体重 {body['weight']} kg。"
+        text += f" 人物体型参考{describe_body(spec['body'])}。保持各镜头人物体型一致。"
     if spec.get("scene"):
         text += f" 场景：{spec['scene']}。"
     else:
@@ -93,8 +93,9 @@ def create_payload(spec, references, *, prompt=""):
         {"type": "text", "text": ""},
         {"type": "video_url", "video_url": {"url": video}, "role": "reference_video"},
     ]
+    garment_use = "参考服装款式、贴合和目标人物体型轮廓" if spec.get("garment_fitting") else "仅参考穿搭"
     image_uses = (
-        ("garment", "仅参考穿搭"),
+        ("garment", garment_use),
         *((role, None) for role in CHARACTER_IMAGE_FIELDS),
         ("scene", "仅参考场景背景"),
         ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),

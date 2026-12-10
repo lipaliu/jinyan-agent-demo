@@ -323,6 +323,44 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(transport.request.call_args.args,
                          ("GET", relay.base_url + relay.task_path + "/" + self.spec["request_id"]))
 
+    def test_body_profile_is_saved_and_reaches_seedance_and_try_on(self):
+        body = {"height": 168, "weight": 49, "preset_id": "hourglass",
+                "shoulder": 0.3, "bust": 0.78, "waist": 0.24, "hip": 0.8}
+        self.spec["body"] = body
+        self.spec["references"]["garment"] = {"url": "https://media.example.org/fitting.jpg"}
+        self.spec["garment_fitting"] = True
+        job = self.submit()
+        saved = json.loads(self.store.get(job)["spec"])
+        self.assertEqual(saved["body"], body)
+        self.worker.tick()
+        video_prompt = self.ark.receipts[0]["content"][0]["text"]
+        self.assertIn("参考服装款式、贴合和目标人物体型轮廓", video_prompt)
+
+        self.ark.key = "fixture-key"
+        with patch.dict("os.environ", {"JINYAN_SEEDREAM_MODEL": "fixture-seedream"}):
+            client = create_app(self.worker, accounts=False).test_client()
+        result = {"data": [{"b64_json": b64encode(self.image).decode()}]}
+        with patch.object(Ark, "request", return_value=result) as send:
+            with client.post("/api/images/prepare/try-on", data={
+                "file": (BytesIO(self.image), "garment.png"), "body": (BytesIO(self.image), "body.png"),
+                "profile": json.dumps(body),
+            }) as reply:
+                self.assertEqual(reply.status_code, 200)
+            image_payload = send.call_args.args[2]
+            self.assertEqual(len(image_payload["image"]), 2)
+        for prompt in (video_prompt, image_payload["prompt"]):
+            for cue in ("身高 168 cm、体重 49 kg", "沙漏 S 型体型", "肩宽偏窄（相对值 30%）",
+                        "胸部轮廓偏饱满（相对值 78%）", "腰部轮廓偏纤细（相对值 24%）",
+                        "臀部轮廓偏圆润（相对值 80%）"):
+                self.assertIn(cue, prompt)
+
+    def test_body_profile_invalid_controls_do_not_create_a_job(self):
+        for field, invalid in (("shoulder", True), ("hip", 1.01), ("bust", "0.7"), ("preset_id", ["pear"])):
+            with self.subTest(field=field):
+                self.spec["body"] = {"height": 168, "weight": 49, field: invalid}
+                self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs").json["jobs"], [])
+
     def test_workspace_routes_and_filtered_history(self):
         for url in ("/", "/trending", "/atlas", "/history", "/scenes", "/people"):
             with self.client.get(url) as response:
