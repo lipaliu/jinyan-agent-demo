@@ -3,6 +3,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 from threading import Lock
 from uuid import UUID
 
@@ -111,7 +112,7 @@ def read_spec(store, body):
     return req_id, spec
 
 
-def create_app(worker):
+def create_app(worker, *, worker_alive=None):
     static_dir = Path(__file__).resolve().parent.parent
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -159,6 +160,23 @@ def create_app(worker):
         if filename not in STATIC:
             abort(404)
         return send_from_directory(static_dir, filename, max_age=0)
+
+    @app.get("/api/health")
+    def health():
+        return jsonify(status="ok")
+
+    @app.get("/api/ready")
+    def ready():
+        if worker_alive is not None and not worker_alive():
+            abort(503, "任务进程未启动。")
+        try:
+            with store.connection() as db:
+                db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
+        except sqlite3.Error:
+            abort(503, "任务数据库暂不可读。")
+        return jsonify(
+            status="ready", generation_ready=worker.ark.ready, local_video_ready=worker.storage is not None,
+        )
 
     @app.get("/api/config")
     def config():

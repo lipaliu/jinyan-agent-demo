@@ -3,11 +3,13 @@ from contextlib import closing
 import getpass
 import logging
 import os
+import signal
 from pathlib import Path
 import sqlite3
 import sys
 from threading import Event, Thread
 
+from waitress import create_server
 from werkzeug.serving import make_server
 
 from .api import create_app
@@ -21,6 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description="金颜 Agent 本地工作台")
     parser.add_argument("--data-dir", type=Path, default=os.getenv("JINYAN_DATA_DIR"))
     parser.add_argument("--port", type=int, default=18800)
+    parser.add_argument("--production", action="store_true", help="使用 Waitress 运行服务")
     parser.add_argument("--prompt-key", action="store_true", help="在终端隐藏输入专用 Key，仅本次运行有效")
     parser.add_argument("--check-key", action="store_true", help="查询方舟任务接口验证鉴权，不创建生成任务")
     args = parser.parse_args()
@@ -46,19 +49,33 @@ def main():
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
             parser.error("该数据目录已有金颜后端在使用。")
-        server = make_server("127.0.0.1", args.port, create_app(worker), threaded=True)
-        worker.recover()
         stop = Event()
         thread = Thread(target=worker.run, args=(stop,), name="jinyan-worker", daemon=True)
+        app = create_app(worker, worker_alive=thread.is_alive)
+        if args.production:
+            server = create_server(
+                app, host="127.0.0.1", port=args.port, threads=6,
+                max_request_body_size=app.config["MAX_CONTENT_LENGTH"], channel_timeout=90,
+            )
+            serve, close = server.run, server.close
+        else:
+            server = make_server("127.0.0.1", args.port, app, threaded=True)
+            serve, close = server.serve_forever, server.server_close
+
+        def shutdown(signum, frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, shutdown)
+        worker.recover()
         thread.start()
         print(f"金颜 Agent 已运行在 http://127.0.0.1:{args.port}/", flush=True)
         try:
-            server.serve_forever()
+            serve()
         except KeyboardInterrupt:
             pass
         finally:
             stop.set()
-            server.server_close()
+            close()
             thread.join(timeout=38)
     return 0
 

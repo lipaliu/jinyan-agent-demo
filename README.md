@@ -18,6 +18,8 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 - 场景库提供示例描述，也可保存自己的参考图。选择图片后下一单会使用原图作为模型参考。
 - 任务记录可按状态、名称或单号查找，支持预览、下载和异常恢复。
 
+部署在服务器时加上 --production，使用 Waitress 处理 HTTP。服务监听回环地址，可通过 SSH 加密转发访问。/api/health 检查 Web，/api/ready 检查任务进程和数据库，并单独报告方舟和 TOS 配置状态。
+
 ## 方舟专用 Key
 
 在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。移除启动命令中的 --prompt-key 后，也可在本机工作台的密码框输入密钥。后端先查询任务列表验证鉴权，成功后只保存在进程内存，重启需重新输入。已有密钥管理设施可以通过进程环境变量 JINYAN_ARK_API_KEY 提供密钥。
