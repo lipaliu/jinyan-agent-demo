@@ -1,6 +1,7 @@
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ import requests
 from PIL import Image
 
 from jinyan_backend.api import create_app
-from jinyan_backend.links import ShareResolver
+from jinyan_backend.links import ShareResolver, resolve
 from jinyan_backend.media import MIB, POSE_VIDEO_FRAMES, MediaError, TosStorage, probe_video
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
@@ -112,6 +113,18 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.store.get(job)["state"], "failed")
         self.assertIn("本地上传", self.store.get(job)["error"])
         self.assertEqual(self.ark.receipts, [])
+
+    def test_douyin_parser_accepts_the_observed_mp4_cdn(self):
+        share = "https://www.iesdouyin.com/share/video/12345/"
+        media = "https://v5-dy-ov-experiment.zjcdn.com/media/file.mp4"
+        result = {"code": 200, "data": {"aweme_detail": {"video": {"play_addr_h264": {"url_list": [media]}}}}}
+        with patch("jinyan_backend.links.requests.Session") as session:
+            http = session.return_value.__enter__.return_value
+            response = http.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [json.dumps(result).encode()]
+            self.assertEqual(resolve(share, "fixture-key"), media)
+            self.assertEqual(http.get.call_args.kwargs["params"], {"share_url": share})
 
     def test_three_character_views_are_the_same_identity_in_payload(self):
         refs = self.spec["references"]

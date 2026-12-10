@@ -14,7 +14,7 @@ import {
 } from './mannequin3d.js';
 import { api, mountGeneration } from './generation.js';
 
-const SHARE_HOST = /(^|\.)(douyin\.com|xiaohongshu\.com|xhslink\.(com|cn)|kuaishou\.com|gifshow\.com)$/i;
+const SHARE_HOST = /(^|\.)(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.(com|cn)|kuaishou\.com|gifshow\.com)$/i;
 const UNSUPPORTED_SHARE_HOST = /(^|\.)(tiktok\.com|bilibili\.com)$/i;
 const portraitFields = {
   character: 'characterAssetInput',

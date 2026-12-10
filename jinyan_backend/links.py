@@ -11,13 +11,13 @@ from .seedance import public_https
 
 
 SOURCES = {
-    "douyin": (("douyin.com",), "/api/v1/douyin/app/v3/fetch_one_video_by_share_url", "share_url"),
+    "douyin": (("douyin.com", "iesdouyin.com"), "/api/v1/douyin/app/v3/fetch_one_video_by_share_url", "share_url"),
     "xiaohongshu": (("xiaohongshu.com", "xhslink.com", "xhslink.cn"), "/api/v1/xiaohongshu/app_v2/get_video_note_detail", "share_text"),
     "kuaishou": (("kuaishou.com", "gifshow.com"), "/api/v1/kuaishou/web/fetch_one_video_by_url", "url"),
 }
-MEDIA_HOSTS = ("douyinvod.com", "douyin.com", "bytecdn.cn", "bytecdn.com", "volccdn.com", "pstatp.com",
+MEDIA_HOSTS = ("douyinvod.com", "douyin.com", "zjcdn.com", "bytecdn.cn", "bytecdn.com", "volccdn.com", "pstatp.com",
                "xhscdn.com", "xiaohongshu.com", "kwimgs.com", "kwaicdn.com", "gifshow.com", "ksapisrv.com")
-VIDEO_KEYS = ("play_addr", "play_addr_h264", "play_url", "playUrl", "masterUrl", "backupUrls",
+VIDEO_KEYS = ("play_addr_h264", "play_addr", "play_url", "playUrl", "master_url", "masterUrl", "mp4Url", "backupUrls",
               "download_addr", "videoUrl", "video_url", "videoPlayUrl", "main_url")
 
 
@@ -129,7 +129,9 @@ def resolve(url, api_key):
         raise ValueError("链接解析服务暂不可用，请稍后重试。") from None
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError("链接解析服务返回了无法识别的数据。") from None
-    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or str(payload.get("code")) not in {"0", "200"}:
+        raise ValueError("TikHub 未返回可用的作品数据，请检查链接和作品状态。")
+    data = payload.get("data")
     for candidate in candidate_urls(data):
         try:
             host = public_https(candidate).hostname.lower()
