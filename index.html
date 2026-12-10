@@ -162,13 +162,17 @@
 
             <select class="select" id="charSelect" aria-label="选择人物风格"></select>
             <input class="input character-asset" id="characterAssetInput" aria-label="授权人物素材 ID" placeholder="可选 · 方舟授权人物素材 ID" />
+            <div id="relayCharacter" hidden>
+              <input class="input character-asset" id="relayCharacterUrl" aria-label="授权人物图片直链" placeholder="可选 · 授权人物图片 HTTPS 直链" />
+              <input class="input character-asset" id="relayCharacterGroup" aria-label="ToAPIs 真人认证组 ID" placeholder="ToAPIs 真人认证组 ID" />
+            </div>
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="chkLockHair" checked />
                 保持发型一致
               </label>
-              <a class="link-btn" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
+              <a class="link-btn" id="characterGuide" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
             </div>
           </article>
         </section>

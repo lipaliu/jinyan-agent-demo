@@ -16,6 +16,7 @@ from .api import create_app
 from .media import TosStorage
 from .seedance import Ark, ArkError
 from .store import Store
+from .toapis import ToApis
 from .worker import Worker
 
 
@@ -25,24 +26,39 @@ def main():
     parser.add_argument("--port", type=int, default=18800)
     parser.add_argument("--production", action="store_true", help="使用 Waitress 运行服务")
     parser.add_argument("--prompt-key", action="store_true", help="在终端隐藏输入专用 Key，仅本次运行有效")
-    parser.add_argument("--check-key", action="store_true", help="查询方舟任务接口验证鉴权，不创建生成任务")
+    parser.add_argument("--check-key", action="store_true", help="验证当前生成渠道的 API Key")
     args = parser.parse_args()
-    api_key = getpass.getpass("金颜专用火山方舟 API Key: ") if args.prompt_key else os.getenv("JINYAN_ARK_API_KEY", "")
-    ark = Ark(api_key.strip())
+    provider = os.getenv("JINYAN_VIDEO_PROVIDER", "ark")
+    if provider not in ("ark", "toapis"):
+        parser.error("JINYAN_VIDEO_PROVIDER 须为 ark 或 toapis。")
+    ark_key = os.getenv("JINYAN_ARK_API_KEY", "").strip()
+    relay = None
+    if provider == "toapis":
+        toapis_key = os.getenv("JINYAN_TOAPIS_API_KEY", "").strip()
+        if directory := os.getenv("CREDENTIALS_DIRECTORY"):
+            credential = Path(directory) / "toapis.key"
+            if credential.is_file():
+                toapis_key = credential.read_text(encoding="utf-8").strip()
+        if args.prompt_key:
+            toapis_key = getpass.getpass("金颜专用 ToAPIs Key: ").strip()
+        relay = ToApis(toapis_key)
+    elif args.prompt_key:
+        ark_key = getpass.getpass("金颜专用火山方舟 API Key: ").strip()
+    ark = Ark(ark_key)
     if args.check_key:
         try:
-            ark.check_key()
+            (relay or ark).check_key()
         except ArkError as error:
             print(str(error), file=sys.stderr)
             return 1
-        print("方舟任务查询验证通过。")
+        print("生成渠道 API Key 验证通过。")
         return 0
 
     if args.data_dir is None:
         parser.error("启动工作台需要指定 --data-dir 或 JINYAN_DATA_DIR。")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = Store(args.data_dir)
-    worker = Worker(store, ark, TosStorage.from_env())
+    worker = Worker(store, ark, TosStorage.from_env() if relay is None else None, relay=relay)
     # Only one scheduler may reopen the journal and recover active jobs.
     with closing(sqlite3.connect(store.root / "worker-lock.sqlite3", timeout=0)) as lock:
         try:

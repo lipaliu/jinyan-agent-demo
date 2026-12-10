@@ -299,9 +299,10 @@ export function useTemplate(template) {
 
 function generationForm() {
   const sourceInput = document.getElementById('videoUrlInput');
+  const relay = document.documentElement.dataset.videoProvider === 'toapis';
   const address = sourceInput.value.trim();
   if (address && address !== (state.videoReference?.url || state.videoReference?.asset_id)) {
-    if (!applyVideoAddress(address)) throw new Error('请填写 HTTPS 视频文件直链或 asset:// 素材 ID。');
+    if (!applyVideoAddress(address)) throw new Error(relay ? '请填写 HTTPS 视频文件直链。' : '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。');
   }
   const garment = GARMENTS[state.garmentIdx];
   const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
@@ -330,6 +331,8 @@ function generationForm() {
     scene: scene?.file,
     sceneId: scene?.image_url ? scene.id : null,
     characterId: document.getElementById('characterAssetInput').value.trim(),
+    characterUrl: document.getElementById('relayCharacterUrl').value.trim(),
+    characterGroup: document.getElementById('relayCharacterGroup').value.trim(),
   };
 }
 
@@ -350,6 +353,7 @@ function pickVideo(reference, title, message) {
 
 function applyVideoAddress(value) {
   const asset = /^asset:\/\/[a-z0-9][a-z0-9_-]{2,123}$/i.test(value);
+  if (asset && document.documentElement.dataset.videoProvider === 'toapis') return false;
   if (!asset) {
     try {
       const url = new URL(value);
@@ -362,7 +366,7 @@ function applyVideoAddress(value) {
   }
   document.getElementById('videoFileInput').value = '';
   pickVideo(asset ? { asset_id: value } : { url: value },
-    asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时由方舟读取');
+    asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时读取');
   return true;
 }
 
@@ -378,7 +382,8 @@ function bindEvents() {
   document.getElementById('importUrlBtn').addEventListener('click', () => {
     const message = document.getElementById('generationMessage');
     const applied = applyVideoAddress(videoUrl.value.trim());
-    message.textContent = applied ? '' : '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。';
+    const relay = document.documentElement.dataset.videoProvider === 'toapis';
+    message.textContent = applied ? '' : relay ? '请填写 HTTPS 视频文件直链。' : '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。';
     message.classList.toggle('warn', !applied);
   });
   document.getElementById('clearVideo').addEventListener('click', () => {

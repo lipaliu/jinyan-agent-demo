@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 from .media import MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
 from .seedance import MODELS, TASK_ID, ArkError, public_https
 from .store import JOB_GROUPS, RequestConflict
+from .toapis import MODELS as RELAY_MODELS, TASK_ID as RELAY_TASK_ID, VIDEO_UPLOAD_LIMIT, check_references
 from .worker import view_job
 
 
@@ -36,7 +37,15 @@ def read_text(value, limit, name, *, required=False):
 
 
 def checked_ref(store, ref, role, model):
-    if not isinstance(ref, dict) or len(ref) != 1:
+    if not isinstance(ref, dict):
+        raise ValueError("每项参考素材须提供一种来源。")
+    if role in ("character", "video") and "real_avatar_group_id" in ref:
+        group = read_text(ref["real_avatar_group_id"], 124, "ToAPIs 真人认证组 ID", required=True)
+        if not ASSET_ID.fullmatch(group) or ref.keys() != {"url", "real_avatar_group_id"}:
+            raise ValueError("请同时提供有效的 ToAPIs 真人认证组 ID 和素材直链。")
+        return {**checked_ref(store, {"url": ref["url"]}, "scene" if role == "character" else role, model),
+                "real_avatar_group_id": group}
+    if len(ref) != 1:
         raise ValueError("每项参考素材须提供一种来源。")
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
@@ -175,18 +184,22 @@ def create_app(worker, *, worker_alive=None):
         except sqlite3.Error:
             abort(503, "任务数据库暂不可读。")
         return jsonify(
-            status="ready", generation_ready=worker.ark.ready, local_video_ready=worker.storage is not None,
+            status="ready", generation_ready=worker.generation.ready, local_video_ready=worker.local_video_ready,
         )
 
     @app.get("/api/config")
     def config():
+        relay = worker.relay is not None
         return jsonify(
-            provider="火山方舟", models=list(MODELS), generation_ready=worker.ark.ready,
-            local_video_ready=worker.storage is not None,
+            provider="ToAPIs 中转" if relay else "火山方舟", models=list(MODELS),
+            generation_provider="toapis" if relay else "ark", generation_ready=worker.generation.ready,
+            local_video_ready=worker.local_video_ready, video_upload_limit=VIDEO_UPLOAD_LIMIT if relay else VIDEO_LIMIT,
         )
 
     @app.post("/api/config/ark")
     def register_ark_key():
+        if worker.relay is not None:
+            abort(409, "金颜的新任务由服务端配置的 ToAPIs 渠道处理。")
         request.max_content_length = 1024
         payload = request.get_json()
         key = payload.get("key") if isinstance(payload, dict) else None
@@ -203,6 +216,8 @@ def create_app(worker, *, worker_alive=None):
 
     @app.post("/api/config/tos")
     def register_tos():
+        if worker.relay is not None:
+            abort(409, "ToAPIs 渠道使用自身的素材上传接口。")
         request.max_content_length = 16 * 1024
         payload = request.get_json()
         if not isinstance(payload, dict):
@@ -264,9 +279,13 @@ def create_app(worker, *, worker_alive=None):
         try:
             job = store.request_receipt(req_id, spec)
             if job is None:
-                if not worker.ark.ready:
-                    abort(503, "尚未配置金颜的火山方舟 API Key。")
-                if "upload_id" in spec["references"]["video"] and worker.storage is None:
+                if not worker.generation.ready:
+                    abort(503, "尚未配置金颜的生成渠道 API Key。")
+                if worker.relay is not None:
+                    check_references(store, spec)
+                elif any("real_avatar_group_id" in ref for ref in spec["references"].values()):
+                    abort(400, "ToAPIs 真人认证组只能用于中转任务。")
+                if "upload_id" in spec["references"]["video"] and not worker.local_video_ready:
                     abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
                 job = store.create(req_id, spec)
         except RequestConflict:
@@ -322,8 +341,9 @@ def create_app(worker, *, worker_alive=None):
     @app.post("/api/jobs/<job_id>/resume")
     def resume(job_id):
         job = job_or_404(job_id)
-        if not worker.ark.ready:
-            abort(503, "请先配置金颜的方舟 Key。")
+        client = worker.job_provider(job)
+        if client is None or not client.ready:
+            abort(503, "请先配置原任务生成渠道的 API Key。")
         target = {"query_failed": "provider_queued", "archive_failed": "downloading"}.get(job["state"])
         if target is None or not job["task_id"] or not store.transition(job_id, job["state"], target):
             abort(409, "该任务当前无需恢复。")
@@ -335,30 +355,36 @@ def create_app(worker, *, worker_alive=None):
         request.max_content_length = 1024
         payload = request.get_json()
         task_id = payload.get("task_id") if isinstance(payload, dict) else None
-        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
-            abort(400, "请输入完整的方舟任务单号。")
+        relay = job["provider"] == "toapis"
+        task_id = job["request_id"] if relay and task_id in (None, "") else task_id
+        if not isinstance(task_id, str) or not (RELAY_TASK_ID if relay else TASK_ID).fullmatch(task_id):
+            abort(400, "请输入完整的上游任务单号。")
         if job["task_id"] == task_id:
             return jsonify(view_job(job))
         if job["state"] != "submit_unknown":
-            abort(409, "只有提交结果待核对的任务可以关联方舟单号。")
-        if not worker.ark.ready:
-            abort(503, "请先配置金颜的方舟 Key。")
+            abort(409, "只有提交结果待核对的任务可以关联上游单号。")
+        client = worker.job_provider(job)
+        if client is None or not client.ready:
+            abort(503, "请先配置原任务生成渠道的 API Key。")
         try:
-            receipt = worker.ark.query(task_id)
+            receipt = client.query(task_id)
         except ArkError as error:
             return jsonify(error=str(error)), error.status or 502
         spec = json.loads(job["spec"])
         created_at = receipt.get("created_at")
-        if (receipt.get("id") != task_id or receipt.get("model") != MODELS[spec["model"]]
+        provider_id = receipt.get("id")
+        matching = (isinstance(provider_id, str) and bool(RELAY_TASK_ID.fullmatch(provider_id))
+                    and receipt.get("client_business_id") == job["request_id"]) if relay else provider_id == task_id
+        if (not matching or receipt.get("model") != (RELAY_MODELS if relay else MODELS)[spec["model"]]
                 or type(created_at) not in (int, float)
                 or not job["created_at"] - 120 <= created_at <= job["updated_at"] + 120):
-            abort(409, "方舟单号的模型或建单时间与这条任务不匹配。")
+            abort(409, "上游单号与这条任务不匹配。")
         try:
-            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=task_id)
+            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=provider_id)
         except RequestConflict:
-            abort(409, "该方舟单号已关联其他任务。")
+            abort(409, "该上游单号已关联其他任务。")
         current = job_or_404(job_id)
-        if not linked and current["task_id"] != task_id:
+        if not linked and current["task_id"] != provider_id:
             abort(409, "任务状态已变化，请刷新记录。")
         return jsonify(view_job(current))
 

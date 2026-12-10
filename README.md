@@ -20,6 +20,17 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 
 部署在服务器时加上 --production，使用 Waitress 处理 HTTP。服务监听回环地址，可通过 SSH 加密转发访问。/api/health 检查 Web，/api/ready 检查任务进程和数据库，并单独报告方舟和 TOS 配置状态。
 
+## ToAPIs 中转
+
+新任务使用 ToAPIs 时，服务端设置 `JINYAN_VIDEO_PROVIDER=toapis`，通过 systemd
+`LoadCredential` 提供 `toapis.key`，或在本地通过 `JINYAN_TOAPIS_API_KEY` 提供密钥。
+`python -m jinyan_backend --check-key` 验证同一把 Key 可访问 `seedance-2` 和 `seedance-2-5`。
+已有方舟单号的任务用原方舟凭据查询和归档。中转建单响应不明确时，可以按原请求核对。
+
+ToAPIs 接受视频文件和公网 HTTPS 直链。上传视频限 2–15 秒、50 MB，上传的图片和视频使用
+ToAPIs 素材接口。经 ToAPIs 认证的人物图片可填写 HTTPS 直链和真人认证组 ID。
+方舟素材 ID 无法跨渠道使用。
+
 ## 方舟专用 Key
 
 在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。移除启动命令中的 --prompt-key 后，也可在本机工作台的密码框输入密钥。后端先查询任务列表验证鉴权，成功后只保存在进程内存，重启需重新输入。已有密钥管理设施可以通过进程环境变量 JINYAN_ARK_API_KEY 提供密钥。

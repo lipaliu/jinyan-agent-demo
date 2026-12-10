@@ -6,6 +6,7 @@ import threading
 from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
 from .seedance import ArkError, create_payload
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
+from .toapis import check_references, create_relay_payload
 
 
 LOG = logging.getLogger(__name__)
@@ -13,9 +14,9 @@ RETRY_LIMIT = 8
 STATUS_EXPLAINED = {
     "queued": (2, "已建单，等待准备素材"),
     "preparing": (15, "正在准备参考素材"),
-    "submitting": (55, "正在提交方舟"),
-    "provider_queued": (70, "方舟已受理，等待生成"),
-    "running": (85, "方舟正在生成"),
+    "submitting": (55, "正在提交生成任务"),
+    "provider_queued": (70, "上游已受理，等待生成"),
+    "running": (85, "视频正在生成"),
     "downloading": (95, "正在下载并校验成片"),
     "succeeded": (100, "已完成"),
     "submit_unknown": (55, "提交结果待核对"),
@@ -32,7 +33,7 @@ def view_job(job):
     progress, label = STATUS_EXPLAINED[job["state"]]
     video = f"/api/jobs/{job['id']}/video" if job["state"] == "succeeded" else None
     return {
-        "id": job["id"], "task_id": job["task_id"], "model": spec["model"],
+        "id": job["id"], "task_id": job["task_id"], "model": spec["model"], "provider": job["provider"],
         "title": spec["title"], "duration": spec["duration"], "state": job["state"],
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
         "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
@@ -42,11 +43,23 @@ def view_job(job):
 
 
 class Worker:
-    def __init__(self, store, ark, storage, *, poll_seconds=5):
+    def __init__(self, store, ark, storage, *, poll_seconds=5, relay=None):
         self.store = store
         self.ark = ark
         self.storage = storage
         self.poll_seconds = poll_seconds
+        self.relay = relay
+
+    @property
+    def generation(self):
+        return self.ark if self.relay is None else self.relay
+
+    @property
+    def local_video_ready(self):
+        return self.storage is not None if self.relay is None else self.relay.ready
+
+    def job_provider(self, job):
+        return self.relay if job["provider"] == "toapis" else self.ark
 
     def recover(self):
         self.store.recover()
@@ -63,7 +76,9 @@ class Worker:
                 if not item:
                     raise MediaError("本地参考素材记录已丢失，请重新上传。")
                 path = self.store.uploads / item["filename"]
-                if role == "video":
+                if self.relay is not None:
+                    references[role] = self.relay.upload(path, item["mime"])
+                elif role == "video":
                     references[role] = self.storage.stage(path, item["mime"])
                 else:
                     references[role] = image_reference(path, item["mime"])
@@ -71,19 +86,26 @@ class Worker:
 
     def submit(self, job):
         spec = json.loads(job["spec"])
-        if self.storage is None and "upload_id" in spec["references"]["video"]:
+        if self.relay is None and self.storage is None and "upload_id" in spec["references"]["video"]:
             self.store.transition(job["id"], "queued", "queued", error="等待配置私有 TOS 后继续。", delay=30)
             return
         if not self.store.transition(job["id"], "queued", "preparing"):
             return
         reserve_space(self.store.root, RESULT_LIMIT)
-        payload = create_payload(spec, self.resolve_references(spec))
-        self.store.update(job["id"], "submitting")
-        receipt = self.ark.create(payload)
+        if self.relay is None:
+            payload = create_payload(spec, self.resolve_references(spec))
+            provider = "ark"
+        else:
+            check_references(self.store, spec)
+            payload = create_relay_payload(spec, self.resolve_references(spec), job["request_id"])
+            provider = "toapis"
+        if not self.store.transition(job["id"], "preparing", "submitting", provider=provider):
+            return
+        receipt = self.generation.create(payload)
         self.store.update(job["id"], "provider_queued", task_id=receipt, delay=self.poll_seconds)
 
     def poll(self, job):
-        raw = self.ark.query(job["task_id"])
+        raw = self.job_provider(job).query(job["task_id"])
         state = raw.get("status")
         key = job["id"]
         if state in ("queued", "running"):
@@ -93,31 +115,32 @@ class Worker:
         elif state == "failed":
             details = raw.get("error")
             code = details.get("code") if isinstance(details, dict) else None
-            message = "方舟返回生成失败，请在控制台按任务单号查看详情。"
+            message = "上游返回生成失败，请在供应商控制台按任务单号查看详情。"
             if isinstance(code, str) and any(term in code.lower() for term in ("realperson", "portrait", "face")):
-                message = "真人参考素材未通过校验，请使用已授权的方舟素材 ID。"
+                message = "真人参考素材未通过校验，请使用供应商已认证的素材。"
             self.store.update(key, "failed", error=message)
         elif state in ("cancelled", "canceled", "expired"):
             self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired")
         else:
-            raise ArkError("方舟返回未知任务状态，等待再次查询。", retryable=True)
+            raise ArkError("上游返回未知任务状态，等待再次查询。", retryable=True)
 
     def archive(self, job):
         result = self.store.output(job["id"])
         if not result.is_file():
             reserve_space(self.store.root, RESULT_LIMIT)
-            response = self.ark.query(job["task_id"])
+            client = self.job_provider(job)
+            response = client.query(job["task_id"])
             content = response.get("content")
             url = content.get("video_url") if isinstance(content, dict) else None
             if not url:
-                raise ArkError("方舟暂未返回可归档的成片地址。", retryable=True)
+                raise ArkError("上游暂未返回可归档的成片地址。", retryable=True)
             temporary = result.with_suffix(".part")
             try:
-                self.ark.download(url, temporary)
+                client.download(url, temporary)
                 try:
                     probe_video(temporary)
                 except MediaError as error:
-                    raise ArkError(f"方舟成片无法通过视频校验。{error}", retryable=True) from None
+                    raise ArkError(f"成片无法通过视频校验。{error}", retryable=True) from None
                 temporary.replace(result)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -134,9 +157,10 @@ class Worker:
         self.store.update(job["id"], result, error=message)
 
     def tick(self):
-        if not self.ark.ready:
+        providers = [name for name, client in (("ark", self.ark), ("toapis", self.relay)) if client and client.ready]
+        if not providers:
             return False
-        job = self.store.next_job()
+        job = self.store.next_job(accept_new=self.generation.ready, providers=providers)
         if not job:
             return False
         state = job["state"]

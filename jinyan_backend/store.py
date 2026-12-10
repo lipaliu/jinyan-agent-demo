@@ -14,7 +14,7 @@ JOB_GROUPS = {
     "attention": ("failed", "submit_unknown", "query_failed", "archive_failed", "expired"),
     "cancelled": ("cancelled",),
 }
-SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对方舟任务记录，避免重复提交。"
+SUBMISSION_UNKNOWN = "上游是否受理待核对。请按原任务记录核对，避免重复提交。"
 
 
 class RequestConflict(Exception):
@@ -49,6 +49,7 @@ class Store:
                     request_id TEXT UNIQUE NOT NULL,
                     spec TEXT NOT NULL,
                     state TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'ark',
                     task_id TEXT,
                     error TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0,
@@ -60,6 +61,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_schedule ON jobs(state, next_at);
                 CREATE INDEX IF NOT EXISTS jobs_history ON jobs(created_at DESC);
             """)
+            if "provider" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN provider TEXT NOT NULL DEFAULT 'ark'")
 
     @contextmanager
     def connection(self):
@@ -120,11 +123,14 @@ class Store:
                 (*values, limit, offset)
             )]
 
-    def next_job(self):
+    def next_job(self, *, accept_new=True, providers=("ark", "toapis")):
         with self.connection() as db:
             row = db.execute(
                 """SELECT * FROM jobs WHERE state IN (?, ?, ?, ?) AND next_at <= ?
-                   ORDER BY next_at, created_at LIMIT 1""", (*WAITING, time.time())
+                   AND ((state = 'queued' AND ?) OR (state <> 'queued' AND provider IN (?, ?)))
+                   ORDER BY next_at, created_at LIMIT 1""",
+                (*WAITING, time.time(), accept_new, "ark" if "ark" in providers else "",
+                 "toapis" if "toapis" in providers else "")
             ).fetchone()
             return dict(row) if row else None
 
@@ -137,14 +143,15 @@ class Store:
                 (state, task_id, error, now, now + delay, attempts, key)
             )
 
-    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0):
+    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0, provider=None):
         now = time.time()
         try:
             with self.connection() as db:
                 changed = db.execute(
                     """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
+                       provider = COALESCE(?, provider),
                        updated_at = ?, next_at = ?, attempts = 0 WHERE id = ? AND state = ?""",
-                    (state, task_id, error, now, now + delay, key, previous),
+                    (state, task_id, error, provider, now, now + delay, key, previous),
                 ).rowcount
         except sqlite3.IntegrityError as exc:
             raise RequestConflict from exc
