@@ -64,7 +64,7 @@ async (page) => {
   await page.getByText('超时积分预留', { exact: true }).first().waitFor();
   await page.getByRole('button', { name: '超时积分预留', exact: true }).click();
   await page.getByText('当前无超过 6 小时的待核对积分预留。', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '费率与套餐', exact: true }).click();
+  await page.goto(origin + '/admin/billing#pricing');
   await page.getByText('模型积分定价', { exact: true }).waitFor();
   await page.getByText('4K 每秒积分', { exact: true }).first().waitFor();
   passed.push('billing-ui');

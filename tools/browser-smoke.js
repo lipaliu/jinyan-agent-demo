@@ -104,7 +104,7 @@ async (page) => {
   await recovered.getByRole('button', {name: '查看上次处理', exact: true}).click();
   await recovered.getByRole('link', {name: '下载图片', exact: true}).waitFor({timeout: 15_000});
   await recovered.goto(origin + '/admin/users');
-  await recovered.getByRole('heading', {name: '用户管理', exact: true}).waitFor();
+  await recovered.getByRole('heading', {name: '用户与任务', exact: true}).waitFor();
   await recovered.goto(origin + '/admin/billing');
   await recovered.getByText('导入供应商账单', {exact: true}).click();
   await recovered.getByLabel('复制 CSV 明细（金额单位为分）').fill(
