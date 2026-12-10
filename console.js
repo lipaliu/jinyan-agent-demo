@@ -197,14 +197,20 @@ async function overview(host) {
   const state = await api('/api/admin/overview');
   const summary = card('服务状态', host);
   const badges = element('div', undefined, 'stats');
-  const labels = { ark: '方舟', tos: 'TOS', links: '链接解析凭据', worker: '任务进程', database: '数据库' };
+  const labels = { ark: '方舟', toapis: 'ToAPIs', tos: 'TOS', runninghub: 'RunningHub', links: '链接解析', worker: '任务进程', database: '数据库' };
   for (const [key, ok] of Object.entries(state.services)) {
     badges.append(element('span', labels[key] + ' · ' + (ok === null ? '未知' : ok ? '就绪' : '未就绪')));
   }
-  summary.append(badges, element('p', '剩余磁盘 ' + (state.disk.free / 2**30).toFixed(1) + ' GiB'));
+  summary.append(badges, element('p', '新任务渠道 · ' + labels[state.generation_provider]),
+    element('p', '剩余磁盘 ' + (state.disk.free / 2**30).toFixed(1) + ' GiB · 已用 ' + state.diagnostics.disk_used_percent + '%'));
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
   summary.append(element('p', '任务状态 ' + Object.entries(state.jobs).map(([key, value]) => key + ' ' + value).join('，')));
-  summary.append(element('p', '已有方舟单号 ' + state.usage.receipts + '，其中有用量凭证 ' + state.usage.with_usage));
+  summary.append(element('p', '已有供应商单号 ' + state.usage.receipts + '，其中有用量凭证 ' + state.usage.with_usage));
+  for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message'));
+  for (const { provider, state: status, count, oldest } of state.diagnostics.open_jobs) {
+    const minutes = Math.max(0, Math.floor((Date.now() / 1000 - oldest) / 60));
+    summary.append(element('p', labels[provider] + ' · ' + status + ' ' + count + ' 单 · 最早提交于 ' + minutes + ' 分钟前'));
+  }
   summary.append(element('p', '数据库结构版本 ' + state.schema_version));
   if (!superAdmin) return;
   const databaseResult = element('p', '', 'message');
@@ -217,7 +223,7 @@ async function overview(host) {
   const services = element('div', undefined, 'grid');
   host.append(services);
 
-  for (const [service, title] of [['ark', '方舟连接'], ['tos', 'TOS 对象存储'], ['links', '公开链接解析']]) {
+  for (const [service, title] of [['ark', '方舟连接'], ['toapis', 'ToAPIs 连接'], ['tos', 'TOS 对象存储'], ['links', '公开链接解析']]) {
     const box = card(title, services);
     box.append(element('p', state.persisted.includes(service) ? '凭据已保存。提交新值可替换。' : '可使用工作台专用凭据。'));
     const path = '/api/admin/connection/' + service;
@@ -453,7 +459,7 @@ function creditHistory(host, entries) {
   if (!entries.length) host.append(element('p', '暂无积分流水。'));
 }
 
-function costRow(host, job) {
+function costRow(host, job, refresh) {
   const status = job.amount_fen !== null ? '已核实 ' + money(job.amount_fen)
     : job.provider_cost_pending ? '待核账' : '尚无方舟计费记录';
   const usage = job.provider_usage ? Object.entries(job.provider_usage).map(([key, value]) => key + ' ' + value).join('，')
@@ -478,7 +484,7 @@ function costRow(host, job) {
     const result = await request('/api/admin/billing/' + encodeURIComponent(job.id),
       { amount_fen, evidence: payload.evidence, revision }, 'PUT');
     revision = result.revision;
-    await showTab('billing');
+    await refresh();
   }, '确认并登记');
   input(record, '核实金额（元）', 'amount', {
     required: true, maxLength: 11, value: job.amount_fen === null ? '' : (job.amount_fen / 100).toFixed(2),
@@ -556,7 +562,7 @@ async function billing(host) {
       '外部结算 ' + total.charged_points + ' 积分', '内部记账 ' + total.internal_points + ' 积分'].join(' · ');
     if (!offset) output.replaceChildren();
     output.querySelector('[data-load-more]')?.remove();
-    for (const job of data.items) costRow(output, job);
+    for (const job of data.items) costRow(output, job, loadCosts);
     if (!offset && !data.items.length) output.append(element('p', '暂无任务费用记录。'));
     if (data.next_offset !== null) {
       const more = action('加载更多', () => loadCosts(data.next_offset));

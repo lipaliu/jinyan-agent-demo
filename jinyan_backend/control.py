@@ -14,6 +14,7 @@ from uuid import uuid4
 from cryptography.fernet import Fernet
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from .database import apply_schema
 from .seedance import MODELS
 
 
@@ -69,8 +70,7 @@ class SettingsConflict(ValueError):
 
 
 def migrate(db):
-    db.executescript(SCHEMA)
-    db.execute("BEGIN IMMEDIATE")
+    apply_schema(db, SCHEMA)
     for table, name, field_type in (
         ("jobs", "owner_id", "TEXT"), ("jobs", "config", "TEXT"),
         ("jobs", "provider_usage", "TEXT"), ("jobs", "provider_started_at", "REAL"),
@@ -81,6 +81,11 @@ def migrate(db):
             db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {field_type}")
     db.execute("CREATE INDEX IF NOT EXISTS jobs_owner_history ON jobs(owner_id, created_at DESC, id DESC)")
     db.execute("INSERT OR IGNORE INTO runtime_settings VALUES (1, 1, '{}')")
+
+
+def record_operation(db, actor, action, target, detail):
+    db.execute("INSERT INTO operations(created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
+               (time.time(), actor, action, target, detail))
 
 
 def safe_user(row):
@@ -301,6 +306,5 @@ class Control:
 
     def log(self, actor, action, target="", detail=""):
         with self.store.connection() as db:
-            db.execute("INSERT INTO operations(created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
-                       (time.time(), actor, action, target, detail))
+            record_operation(db, actor, action, target, detail)
             db.execute("DELETE FROM operations WHERE id <= (SELECT max(id)-10000 FROM operations)")

@@ -63,6 +63,52 @@ class FinanceTests(unittest.TestCase):
         credits = self.member_client.get("/api/account/credits").json
         return credits["balance"], credits["held"], credits["available"]
 
+    def test_external_generation_requires_a_published_price(self):
+        self.top_up(100)
+        quote = self.member_client.get("/api/account/points-quote?model=seedance-2.5&duration=5").json
+        self.assertFalse(quote["allowed"])
+        reply = self.member_client.post("/api/jobs", json=self.spec())
+        self.assertEqual(reply.status_code, 402, reply.json)
+        self.assertIn("计费", reply.json["error"])
+        self.assertEqual(self.amounts(), (100, 0, 100))
+        self.assertEqual(self.store.history(10, 0), [])
+
+    def test_two_channels_share_one_execution_slot_and_recovery_frees_it(self):
+        settings = {**self.settings(), "max_active": 1, "max_active_per_user": 1}
+        voyage = self.store.create(uuid4().hex, {"title": "视频"}, owner=self.staff["id"], provider="toapis")
+        white = self.store.create(uuid4().hex, {"title": "白模"}, owner=self.staff["id"], provider="runninghub")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            claimed = list(pool.map(lambda job: self.store.claim(job, settings), (voyage, white)))
+        self.assertEqual(sum(claimed), 1)
+        active, waiting = (voyage, white) if claimed[0] else (white, voyage)
+        self.assertIsNone(self.store.next_job(settings, providers=(waiting["provider"],)))
+        self.store.transition(active["id"], "preparing", "submitting")
+        self.store.recover()
+        self.assertEqual(self.store.get(active["id"])["state"], "submit_unknown")
+        self.assertEqual(self.store.next_job(settings, providers=(waiting["provider"],))["id"], waiting["id"])
+        self.assertTrue(self.store.claim(waiting, settings))
+
+    def test_workspace_snapshot_restores_media_and_rejects_corrupt_archive(self):
+        job = self.store.create(uuid4().hex, {"title": "待归档"}, owner=self.staff["id"])
+        self.store.output(job["id"]).write_bytes(b"archived fixture")
+        self.store.update(job["id"], "succeeded")
+        self.store.uploads.joinpath("fixture.png").write_bytes(b"uploaded fixture")
+        self.store.add_asset({"id": uuid4().hex, "kind": "image", "name": "fixture.png",
+                              "filename": "fixture.png", "mime": "image/png", "size": 16, "metadata": {}},
+                             owner=self.staff["id"])
+        backup = self.root / "complete"
+        restored = self.root / "recovered"
+        self.assertEqual(backup_database(self.store.root, backup, with_media=True)["media_files"], 2)
+        self.assertEqual(restore_database(backup, restored, with_media=True)["media_files"], 2)
+        self.assertEqual((restored / "uploads" / "fixture.png").read_bytes(), b"uploaded fixture")
+        video = Path("results", job["id"] + ".mp4")
+        self.assertEqual((restored / video).read_bytes(), b"archived fixture")
+        (backup / video).write_bytes(b"corrupt")
+        rejected = self.root / "rejected"
+        with self.assertRaises(ValueError):
+            restore_database(backup, rejected, with_media=True)
+        self.assertFalse(rejected.exists())
+
     def test_balance_precheck_price_snapshot_and_exact_one_charge(self):
         revision = self.model_price(4)
         missing = self.member_client.post("/api/jobs", json={**self.spec(), "points_rate_revision": revision})

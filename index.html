@@ -79,7 +79,6 @@
             <div class="inline-url-box">
               <input type="text" class="input" id="videoUrlInput" aria-label="分享文案、视频直链或素材 ID" placeholder="抖音、小红书、快手分享文案 / 视频直链 / 素材 ID" maxlength="3000" />
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
-              <button type="button" class="btn-secondary" id="resolveShareBtn" hidden>解析分享链接</button>
             </div>
             <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
             <div class="white-model-controls">
@@ -191,13 +190,17 @@
                 <p class="field-hint">优先填正面。方舟会用这些素材参考同一人的外观。</p>
               </div>
             </details>
+            <div id="relayCharacter" hidden>
+              <input class="input character-asset" id="relayCharacterUrl" aria-label="授权人物图片直链" placeholder="可选 · 授权人物图片 HTTPS 直链" />
+              <input class="input character-asset" id="relayCharacterGroup" aria-label="ToAPIs 真人认证组 ID" placeholder="ToAPIs 真人认证组 ID" />
+            </div>
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="chkLockHair" checked />
                 保持发型一致
               </label>
-              <a class="link-btn" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
+              <a class="link-btn" id="characterGuide" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
             </div>
             <div class="asset-footer">
               <a class="link-btn" href="/atlas?kind=portrait" data-route>从人像图鉴选风格</a>

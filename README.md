@@ -1,6 +1,6 @@
 # 金颜 Agent · 视频复刻工作台
 
-金颜通过参考视频和人物、穿搭、场景等素材调用火山方舟 Seedance，生成新的竖屏短片。浏览器通过本地 Flask 服务提交任务，后端用 SQLite 保存任务、方舟单号和归档状态。输出为 720p、9:16 的 MP4。
+金颜通过参考视频和人物、穿搭、场景等素材调用 Seedance，生成新的竖屏短片。后端用 SQLite 保存任务、原供应商单号、积分和归档状态。输出为 720p、9:16 的 MP4。
 
 ## 启动
 
@@ -22,7 +22,7 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 - 左侧「参考图库」可浏览 RuiC-PoseAtlas 的完整在线姿势、衣装、人像图鉴，按分类、视角等筛选，预览原图并选入对应的复刻参考。索引与缩略图由浏览器按需从上游加载。
 - 任务记录可按状态、名称或单号查找，支持预览、下载和异常恢复。
 
-部署在服务器时加上 --production，使用 Waitress 处理 HTTP。服务监听回环地址，可通过 SSH 加密转发访问。/api/health 检查 Web，/api/ready 检查任务进程和数据库，并单独报告方舟和 TOS 配置状态。
+部署在服务器时加上 `--production`。公网 HTTPS、旧数据迁移、升级回退和日常运维见[部署与恢复](docs/deployment.md)。
 
 ## 管理后台
 
@@ -33,10 +33,21 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 - 「复刻模板」发布金颜自己的模型、时长、音频与复刻要求，发布后从创作端爆款库带入表单。「素材管理」管理共享场景和已保存的方舟授权人物引用。
 - 「全部任务」按状态、账号、任务名称和单号查找。管理员可以核对结果不明的原方舟单号，任务所有者可恢复已有单号的查询和归档。用量只展示方舟实际返回的字段，无凭证时标记为暂无用量。
 - 「积分与计费」分别核对用户积分和供应商成本。超级管理员可以设置各模型每秒积分、查看或调整账号积分、登记供应商费用及凭证。账单明细或零费用依据经核实后登记，修改记录保留凭证版本。缺少凭证的供应商记录保持待核账，可按账号、任务号、凭证和核账状态查询。
-- 积分规则默认关闭。启用后，内部账号按成功归档的成片记录用量，外部账号提交生成时按当前模型和所选成片时长预留积分，成片归档后扣除一次。明确失败、已取消或任务过期时释放预留。查询或归档暂时失败时仍可用原单号恢复，超级管理员核实无法交付并填写依据后可终止任务，供应商账单继续独立核查。历史任务保留原记录，不追扣积分。
+- 积分规则按模型启用。内部账号可先运行并保留用量记录，外部账号须有启用的模型价格和足额余额。提交时按当时报价预留积分，成片归档后扣除一次。明确失败、取消或过期会释放预留。查询或归档暂时失败时可用原单号恢复。超级管理员核实无法交付并填写依据后可终止任务，供应商账单继续独立核查。历史任务保留原记录。
 - 超级管理员可以发布积分套餐。用户从「账户与安全」申请订单并与管理员线下核对付款，超级管理员按实收金额和独立收款流水号核款后发放积分。订单保留创建时的金额和积分，重复确认同一流水不会重复发放。
 - 「公告与反馈」负责发布消息及跟进用户反馈。「日志管理」可按分类、操作、账号或请求编号查找记录。超级管理员可更改服务凭据、计费规则和权限，普通管理员可处理公告、反馈、模板和普通账号。
 - 如需解析抖音、小红书、快手公开单条视频，在总览保存专用 TikHub 凭据，并在生成配置开启。解析仅从提供方取视频地址，使用普通直链或上传文件仍沿用原流程。解析凭据验证需要实际调用提供方，测试环境可以用模拟响应验证。
+
+## ToAPIs 中转
+
+新任务使用 ToAPIs 时，服务端设置 `JINYAN_VIDEO_PROVIDER=toapis`，通过 systemd
+`LoadCredential` 提供 `toapis.key`，或在本地通过 `JINYAN_TOAPIS_API_KEY` 提供密钥。
+`python -m jinyan_backend --check-key` 验证同一把 Key 可访问 `seedance-2` 和 `seedance-2-5`。
+每条任务保存原生成渠道，切换新任务的渠道后仍用原渠道查询和归档。中转建单响应不明确时，可以按原请求核对。
+
+ToAPIs 接受视频文件和公网 HTTPS 直链。上传视频限 2–15 秒、50 MB，上传的图片和视频使用
+ToAPIs 素材接口。经 ToAPIs 认证的人物图片可填写 HTTPS 直链和真人认证组 ID。
+方舟素材 ID 对应方舟渠道。托管账号使用供应商素材前，由超级管理员通过 `PUT /api/admin/users/<账号ID>/provider-assets` 设置 `provider`、`reference` 和 `enabled`。方舟授权填写素材 ID，ToAPIs 授权填写真人认证组 ID。
 
 ## 方舟专用 Key
 
@@ -61,7 +72,7 @@ python -m jinyan_backend --check-key --prompt-key
 - 展开「姿势参考」即可浏览和搜索 [RuiC-PoseAtlas](https://hruiccc.github.io/RuiC-PoseAtlas/?lang=zh)。在卡片上切换视角并点「设为起始」或「设为结束」，也可点缩略图应用到当前姿势位置。选择结束会切换到「动态动作」，提交时会读取所选原图，并随参考视频一起发送。 [原作者使用规则](https://ai-pose-gallery.pages.dev/)
 - 「人像图鉴」可预览原图并带入可编辑的发型、风格描述。「指定同一人物」可填写方舟可信虚拟人像或已授权真人素材的主要视角，另选填同一人的侧面和斜侧素材 ID。提交时会分别引用各视角并说明它们属于同一人物。素材权限和最终人物一致性分别以方舟素材状态和成片验收为准。 [人像原站](https://ai-portrait-gallery.pages.dev/) · [方舟肖像指南](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
 - 在「爆款参考视频」选一段原视频后点「转白模」即可调用 Mira 使用的 RunningHub 视频转白模工作流。支持上传 MP4 或 MOV、已接入的分享链接及其视频文件直链。任务记录可预览、下载白模 MP4，也可主动将它设为复刻参考。白模结果供 Seedance 使用时仍由私有 TOS 暂存。
-- 本地视频上传可复用华北 2（北京）或华东 2（上海）的私有 TOS 桶。在工作台「本地视频上传」填写地域、桶名、AK、SK 和可选 STS Token。表单凭据只存进程内存。服务进程也可读取 JINYAN_TOS_REGION、JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。未指定地域时默认北京。
+- 方舟渠道的本地视频可复用北京或上海的私有 TOS 桶。由超级管理员在「运行总览」保存 TOS 配置，或通过 `JINYAN_TOS_REGION`、`JINYAN_TOS_BUCKET`、`JINYAN_TOS_AK`、`JINYAN_TOS_SK` 和 `JINYAN_TOS_TOKEN` 提供。未指定地域时默认北京。ToAPIs 渠道使用自身的素材上传接口。
 - 配置验证需要桶级 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的预签名链接读取视频。上海桶使用公网签名。使用北京桶且已验证方舟能访问内网端点时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
 
 ## RunningHub 白模
@@ -76,7 +87,7 @@ python -m jinyan_backend --check-key --prompt-key
 
 - 有穿搭参考图时可生成单张分件平铺图，或打开身材设置后生成试衣图。试衣使用所选体型的白模图及身高体重作为参考。
 - 选中上传的场景图或场景库中的图片后可生成无人空镜。输出是生成式编辑的候选图，使用前请检查背景还原。
-- 每次在弹窗中确认后调用一次 Seedream，结果可下载，或设为本次复刻的参考图。关闭弹窗前可先下载需要留存的结果。
+- 内部账号每次确认后调用一次 Seedream，结果可下载，或设为本次复刻的参考图。白模和图片编辑目前仅向内部账号开放。
 
 ## 任务和数据
 
@@ -86,12 +97,13 @@ SQLite 首次启动时按数据库版本升级。已有账号默认保留为内�
 
 ```powershell
 python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --check-db
-python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --backup-db D:/Mira/local-data/jinyan-agent/backup-before-upgrade
+python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --backup-workspace D:/Mira/local-data/jinyan-agent/backup-before-upgrade
+python -m jinyan_backend --verify-workspace D:/Mira/local-data/jinyan-agent/backup-before-upgrade
 python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --migrate-db
-python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/restore-check --restore-db D:/Mira/local-data/jinyan-agent/backup-before-upgrade
+python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/restore-check --restore-workspace D:/Mira/local-data/jinyan-agent/backup-before-upgrade
 ```
 
-在线备份使用 SQLite 一致性快照。备份目录须独立于运行数据目录，含加密配置时一并保存配置密钥。恢复先校验文件哈希和数据库外键，目标须为全新目录。完整恢复任务的预览与下载还需要对应的 uploads 和 results 素材备份。
+在线备份保存 SQLite 一致性快照、已登记的素材和成功归档的成片。含加密配置时一并保存配置密钥。恢复先校验哈希、数据库外键和密钥，目标须为全新目录。
 
 提交响应不明确时，任务显示「提交结果待核对」并保留本地单号。如果方舟已有对应视频任务，在记录里填入方舟单号，金颜会核对模型、创建时间和单号归属，再继续查询原任务。未开始上传或提交的本地任务可以取消。
 

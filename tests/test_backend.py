@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
@@ -18,6 +19,7 @@ from jinyan_backend.media import MIB, MediaError, TosStorage
 from jinyan_backend.runninghub import RunningHub, WHITE_MODEL
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
+from jinyan_backend.toapis import ToApis
 from jinyan_backend.worker import Worker
 
 
@@ -118,7 +120,9 @@ class BackendTests(unittest.TestCase):
     def test_douyin_parser_accepts_the_observed_mp4_cdn(self):
         share = "https://www.iesdouyin.com/share/video/12345/"
         media = "https://v5-dy-ov-experiment.zjcdn.com/media/file.mp4"
-        result = {"code": 200, "data": {"aweme_detail": {"video": {"play_addr_h264": {"url_list": [media]}}}}}
+        result = {"code": 200, "data": {"aweme_detail": {
+            "aweme_id": "12345", "video": {"play_addr_h264": {"url_list": [media]}},
+        }}}
         with patch("jinyan_backend.links.requests.Session") as session:
             http = session.return_value.__enter__.return_value
             response = http.get.return_value.__enter__.return_value
@@ -233,7 +237,7 @@ class BackendTests(unittest.TestCase):
     def test_image_preparation_sends_correct_inputs_and_returns_image(self):
         self.ark.key = "fixture-key"
         with patch.dict("os.environ", {"JINYAN_SEEDREAM_MODEL": "fixture-seedream"}):
-            client = create_app(self.worker).test_client()
+            client = create_app(self.worker, accounts=False).test_client()
         provider_reply = {"data": [{"b64_json": b64encode(self.image).decode()}]}
         with patch.object(Ark, "request", return_value=provider_reply) as send:
             for action in ("flat-lay", "try-on", "scene-cleanup"):
@@ -251,6 +255,73 @@ class BackendTests(unittest.TestCase):
                 else:
                     self.assertTrue(payload["image"].startswith("data:image/png;base64,"))
             self.assertEqual(send.call_count, 3)
+
+    def test_relay_generation_uploads_references_and_archives_through_original_channel(self):
+        legacy = self.submit()
+        self.worker.tick()
+        self.assertEqual(self.store.get(legacy)["provider"], "ark")
+        self.ark.ready = False
+        transport = Mock()
+        transport.request.side_effect = [
+            Mock(status_code=200, json=Mock(return_value={"data": {"url": "https://files.toapis.cn/input.mp4"}})),
+            Mock(status_code=200, json=Mock(return_value={"data": {"url": "https://files.toapis.cn/outfit.png"}})),
+            Mock(status_code=201, json=Mock(return_value={"id": "tsk_vid_new"})),
+            Mock(status_code=200, json=Mock(return_value={"status": "in_progress"})),
+            *[Mock(status_code=200, json=Mock(return_value={
+                "status": "completed", "result": {"data": [{"url": "https://files.toapis.cn/final.mp4"}]},
+            })) for _ in range(2)],
+        ]
+        download = MagicMock()
+        download.__enter__.return_value.status_code = 200
+        download.__enter__.return_value.iter_content.return_value = [self.clip]
+        transport.get.return_value = download
+        self.worker.relay = ToApis("test-key", transport)
+        self.assertTrue(self.client.get("/api/config").json["local_video_ready"])
+        self.assertEqual(self.client.post("/api/config/ark", json={"key": "anotherkey"}).status_code, 409)
+        self.spec["request_id"] = str(uuid4())
+        self.spec["references"] = {
+            "video": {"upload_id": self.upload("video", self.clip, "ref.mp4").json["id"]},
+            "garment": {"upload_id": self.upload("image", self.image, "outfit.png").json["id"]},
+            "character": {"url": "https://media.example.org/person.png", "real_avatar_group_id": "group_123"},
+        }
+        job = self.submit()
+        self.worker.tick()
+        payload = transport.request.call_args_list[2].kwargs["json"]
+        self.assertEqual(payload["model"], "seedance-2-5")
+        self.assertEqual(payload["client_business_id"], self.spec["request_id"])
+        self.assertEqual(payload["video_with_roles"][0]["role"], "reference_video")
+        self.assertEqual(payload["image_with_roles"][1]["real_avatar_group_id"], "group_123")
+        self.assertEqual(self.store.get(job)["provider"], "toapis")
+        self.assertEqual(self.store.get(legacy)["state"], "provider_queued")
+        self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "running")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "succeeded")
+        self.assertEqual(self.store.output(job).read_bytes(), self.clip)
+        self.assertNotIn("headers", transport.get.call_args.kwargs)
+
+    def test_relay_reconciles_by_business_id_without_submitting_again(self):
+        transport = Mock()
+        relay = ToApis("test-key", transport)
+        self.worker.relay = relay
+        self.spec["model"] = "seedance-2.0"
+        transport.request.side_effect = [
+            requests.Timeout(),
+            Mock(status_code=200, json=Mock(return_value={
+                "id": "tsk_vid_original", "client_business_id": self.spec["request_id"],
+                "model": "seedance-2", "status": "queued", "created_at": time.time(),
+            })),
+        ]
+        job = self.submit()
+        self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "submit_unknown")
+        self.assertFalse(self.worker.tick())
+        result = self.client.post(f"/api/jobs/{job}/reconcile", json={})
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(result.json["task_id"], "tsk_vid_original")
+        self.assertEqual(transport.request.call_args.args,
+                         ("GET", relay.base_url + relay.task_path + "/" + self.spec["request_id"]))
 
     def test_workspace_routes_and_filtered_history(self):
         for url in ("/", "/trending", "/atlas", "/history", "/scenes", "/people"):
@@ -572,6 +643,24 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.store.get(job_id)["state"], "archive_failed")
         self.ark.fail_download = False
         self.assertEqual(self.client.post(f"/api/jobs/{job_id}/resume").status_code, 200)
+        self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "succeeded")
+        self.assertEqual(len(self.ark.receipts), 1)
+
+    def test_provider_auth_errors_pause_after_bounded_retries_and_keep_receipt(self):
+        job_id = self.submit()
+        self.worker.tick()
+        with patch.object(self.ark, "query", side_effect=ArkError("鉴权失败", status=403)):
+            for _ in range(8):
+                with self.store.connection() as db:
+                    db.execute("UPDATE jobs SET next_at=0 WHERE id=?", (job_id,))
+                self.assertTrue(self.worker.tick())
+        item = self.store.get(job_id)
+        self.assertEqual((item["state"], item["task_id"]), ("query_failed", "cgt-test-001"))
+        self.assertEqual(len(self.ark.receipts), 1)
+        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/resume").status_code, 200)
+        self.ark.status = "succeeded"
+        self.worker.tick()
         self.worker.tick()
         self.assertEqual(self.store.get(job_id)["state"], "succeeded")
         self.assertEqual(len(self.ark.receipts), 1)

@@ -77,6 +77,29 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(answer.status_code, 201, answer.json)
         return answer.json["id"]
 
+    def test_only_super_admin_can_grant_a_provider_reference_to_one_account(self):
+        self.store.control.create_user("operator", PASSWORD, "admin")
+        operator = self.login("operator")
+        self.worker.relay = MockArk()
+        url = "/api/admin/users/" + self.user["id"] + "/provider-assets"
+        grant = {"provider": "toapis", "reference": "group-fixture-001", "enabled": True}
+        spec = self.spec()
+        spec["references"]["character"] = {
+            "url": "https://media.example.org/portrait.jpg", "real_avatar_group_id": grant["reference"],
+        }
+        self.assertEqual(self.creator.post("/api/jobs", json=spec).status_code, 403)
+        self.assertEqual(operator.put(url, json=grant).status_code, 403)
+        self.assertEqual(self.admin.put(url, json=grant).status_code, 200)
+        self.assertEqual(self.admin.get(url).json["items"], [{"provider": "toapis", "reference": grant["reference"]}])
+        answer = self.creator.post("/api/jobs", json=spec)
+        self.assertEqual(answer.status_code, 202, answer.json)
+        self.assertEqual(self.store.get(answer.json["id"])["provider"], "toapis")
+        self.assertEqual(self.second.get("/api/jobs/" + answer.json["id"]).status_code, 404)
+        self.assertEqual(self.second.post("/api/jobs", json={**spec, "request_id": uuid4().hex}).status_code, 403)
+        self.assertEqual(self.admin.put(url, json={**grant, "enabled": False}).status_code, 200)
+        self.assertEqual(self.creator.post("/api/jobs", json={**spec, "request_id": uuid4().hex}).status_code, 403)
+        self.assertEqual(self.creator.post("/api/jobs", json=spec).json["id"], answer.json["id"])
+
     def test_sessions_roles_ownership_and_idempotency(self):
         unsigned = self.app.test_client()
         self.assertEqual(unsigned.get("/").location, "/login")
@@ -266,7 +289,9 @@ class WorkspaceTests(unittest.TestCase):
         url = "https://www.douyin.com/video/123"
         self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 403)
         self.settings(links_enabled=True)
-        self.store.control.save_secret("links", {"key": "offline-tikhub-key"})
+        self.assertEqual(self.admin.post("/api/admin/connection/links", json={
+            "key": "offline-tikhub-key", "save": True,
+        }).status_code, 200)
         with patch("jinyan_backend.console.links.resolve", return_value="https://v.douyinvod.com/reference.mp4") as call:
             self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 200)
             call.assert_called_once_with(url, "offline-tikhub-key")

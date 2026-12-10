@@ -9,6 +9,7 @@ from uuid import uuid4
 from flask import Blueprint, abort, g, jsonify, request
 
 from . import links, wallet
+from .toapis import ToApis
 from .billing import Billing
 from .control import safe_user
 from .database import DB_FILENAME, SCHEMA_VERSION, check_database
@@ -65,6 +66,10 @@ def restore_connections(worker):
         worker.ark = Ark(saved["key"])
     if saved := control.secret("tos"):
         worker.storage = TosStorage.configure(**saved)
+    if saved := control.secret("toapis"):
+        worker.relay = ToApis(saved["key"])
+    if saved := control.secret("links"):
+        worker.share_resolver = links.ShareResolver(saved["key"])
 
 
 def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
@@ -148,8 +153,10 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         usage = rows("""SELECT count(task_id) AS receipts, count(provider_usage) AS with_usage
                         FROM jobs WHERE task_id IS NOT NULL""")[0]
         return jsonify(
-            services={"ark": worker.ark.ready, "tos": worker.storage is not None, "links": "links" in saved,
+            services={"ark": worker.ark.ready, "tos": worker.storage is not None, "links": worker.share_resolver.ready,
+                      "toapis": bool(worker.relay and worker.relay.ready), "runninghub": worker.runninghub.ready,
                       "worker": worker_alive() if worker_alive is not None else None, "database": True},
+            generation_provider=worker.generation_provider, diagnostics=worker.operations(),
             disk={"free": disk.free, "total": disk.total}, settings=control.settings(), schema_version=SCHEMA_VERSION,
             jobs={row["state"]: row["count"] for row in rows("SELECT state,count(*) AS count FROM jobs GROUP BY state")},
             tos={"bucket": worker.storage.bucket, "region": getattr(worker.storage, "region", None)}
@@ -160,6 +167,10 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     def database_check():
         require_super_admin()
         return jsonify(check_database(store.root / DB_FILENAME))
+
+    @console.get("/api/admin/diagnostics")
+    def diagnostics():
+        return jsonify(worker.operations())
 
     @console.put("/api/admin/settings")
     def update_settings():
@@ -191,21 +202,24 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         save = flag(body, "save")
         try:
             with worker.credentials_lock:
-                if service == "ark":
+                if service in ("ark", "toapis"):
                     key = field(body, "key", 256)
                     if not KEY_FORMAT.fullmatch(key):
-                        raise ValueError("请填写有效的方舟 API Key。")
-                    # List-only verification never creates a chargeable video task.
-                    worker.ark.check_key(key)
+                        raise ValueError("请填写有效的供应商 API Key。")
+                    adapter = worker.ark if service == "ark" else worker.relay or ToApis("")
+                    adapter.check_key(key)
                     if save:
                         open_jobs = rows("SELECT 1 FROM jobs WHERE state IN ("
                                          "'queued','preparing','submitting','provider_queued','running','downloading',"
-                                         "'submit_unknown','query_failed','archive_failed') LIMIT 1")
-                        if worker.ark.ready and open_jobs:
-                            abort(409, "还有正在处理或可恢复的任务，处理完成后再切换方舟凭据。")
-                        control.save_secret("ark", {"key": key})
-                        worker.ark = Ark(key)
-                    detail = "方舟任务查询通过"
+                                         "'submit_unknown','query_failed','archive_failed') AND provider=? LIMIT 1", (service,))
+                        if adapter.ready and open_jobs:
+                            abort(409, "这个渠道还有正在处理或可恢复的任务，请完成核对后再切换凭据。")
+                        control.save_secret(service, {"key": key})
+                        if service == "ark":
+                            worker.ark = Ark(key)
+                        else:
+                            worker.relay = ToApis(key)
+                    detail = "方舟任务查询通过" if service == "ark" else "ToAPIs 模型列表校验通过"
                 elif service == "tos":
                     settings = tos_candidate(body)
                     storage = TosStorage.configure(**settings)
@@ -224,6 +238,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
                     if not KEY_FORMAT.fullmatch(key):
                         raise ValueError("请填写有效的链接解析 Key。")
                     control.save_secret("links", {"key": key})
+                    worker.share_resolver = links.ShareResolver(key)
                     detail = "凭据已保存，尚未发起解析调用"
                 else:
                     abort(404)
@@ -235,6 +250,35 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     @console.get("/api/admin/users")
     def users():
         return jsonify(items=[safe_user(row) for row in rows("SELECT * FROM users ORDER BY username")])
+
+    @console.get("/api/admin/users/<owner>/provider-assets")
+    def provider_asset_grants(owner):
+        require_super_admin()
+        if not rows("SELECT 1 FROM users WHERE id=?", (owner,)):
+            abort(404)
+        return jsonify(items=rows(
+            "SELECT provider,reference FROM provider_asset_grants WHERE owner_id=? ORDER BY provider,reference", (owner,),
+        ))
+
+    @console.put("/api/admin/users/<owner>/provider-assets")
+    def update_provider_asset_grant(owner):
+        require_super_admin()
+        body = data()
+        provider = body.get("provider")
+        reference = field(body, "reference", 124)
+        enabled = flag(body, "enabled")
+        if provider not in ("ark", "toapis") or not ASSET_ID.fullmatch(reference):
+            abort(400, "请输入有效的供应商和授权素材编号。")
+        with store.connection() as db:
+            if not db.execute("SELECT 1 FROM users WHERE id=?", (owner,)).fetchone():
+                abort(404)
+            statement = ("INSERT OR IGNORE INTO provider_asset_grants VALUES (?,?,?)" if enabled else
+                         "DELETE FROM provider_asset_grants WHERE owner_id=? AND provider=? AND reference=?")
+            db.execute(statement, (owner, provider, reference))
+            wallet.audit_event(db, g.user["id"], "provider_asset_grant", owner, {
+                "provider": provider, "reference": reference, "enabled": enabled,
+            })
+        return jsonify(ok=True)
 
     @console.post("/api/admin/users")
     def create_user():
@@ -553,18 +597,5 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         if administrator:
             audit("portrait_remove", ident)
         return jsonify(ok=True)
-
-    @console.post("/api/links/resolve")
-    def resolve_link():
-        if not control.settings()["links_enabled"]:
-            abort(403, "链接解析未启用，请上传视频文件。")
-        if not (config := control.secret("links")):
-            abort(503, "管理员尚未配置链接解析。")
-        url = field(data(), "url", 1800)
-        links.source(url)
-        returned = links.resolve(url, config["key"])
-        audit("link_resolved", "share")
-        return jsonify(url=returned)
-
 
     app.register_blueprint(console)

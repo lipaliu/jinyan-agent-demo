@@ -134,6 +134,12 @@ def resolve(url, api_key):
     if not isinstance(payload, dict) or str(payload.get("code")) not in {"0", "200"}:
         raise ValueError("TikHub 未返回可用的作品数据，请检查链接和作品状态。")
     data = payload.get("data")
+    if "/douyin/" in path and isinstance(data, dict) and isinstance(data.get("aweme_detail"), dict):
+        post = data["aweme_detail"]
+        match = re.search(r"/video/([0-9]+)", urlsplit(url).path)
+        if match and str(post.get("aweme_id") or post.get("item_id") or "") != match[1]:
+            raise ValueError("返回的抖音作品与分享链接不匹配。")
+        data = post.get("video")
     for candidate in candidate_urls(data):
         try:
             host = public_https(candidate).hostname.lower()

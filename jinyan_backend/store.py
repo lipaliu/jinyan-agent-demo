@@ -9,10 +9,12 @@ from uuid import uuid4
 from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
-from .database import SCHEMA_VERSION, upgrade_wallet
+from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_routing, upgrade_wallet
+from .seedance import MODELS
 
 
 WAITING = ("queued", "provider_queued", "running", "downloading")
+EXECUTING = ("preparing", "submitting", "provider_queued", "running")
 JOB_GROUPS = {
     "active": ("queued", "preparing", "submitting", "provider_queued", "running", "downloading"),
     "success": ("succeeded",),
@@ -43,12 +45,13 @@ class Store:
         self.uploads.mkdir(parents=True, exist_ok=True)
         self.results.mkdir(exist_ok=True)
         with self.connection() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError("数据库版本高于当前程序，请使用对应的金颜版本。")
-            db.execute("PRAGMA journal_mode=WAL")
             if version == 0:
-                db.executescript("""
+                apply_schema(db, """
                 CREATE TABLE IF NOT EXISTS assets (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -67,6 +70,7 @@ class Store:
                     request_id TEXT UNIQUE NOT NULL,
                     spec TEXT NOT NULL,
                     state TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'ark',
                     task_id TEXT,
                     error TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0,
@@ -79,14 +83,16 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_history ON jobs(created_at DESC);
                 """)
                 migrate(db)
-                db.executescript(BILLING_SCHEMA + "\nPRAGMA user_version=1;")
-            if version < SCHEMA_VERSION:
+                apply_schema(db, BILLING_SCHEMA)
+            if version < 2:
                 upgrade_wallet(db, wallet.SCHEMA)
+            if version < 3:
+                upgrade_routing(db)
         self.control = Control(self)
 
     @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.root / "jinyan.sqlite3", timeout=10)
+        db = sqlite3.connect(self.root / DB_FILENAME, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -95,7 +101,7 @@ class Store:
         finally:
             db.close()
 
-    def create(self, request_id, spec, *, owner=None, config=None, expected_rate=None):
+    def create(self, request_id, spec, *, owner=None, config=None, expected_rate=None, provider="ark"):
         encoded = json.dumps(spec, ensure_ascii=False, sort_keys=True)
         key = uuid4().hex
         now = time.time()
@@ -111,11 +117,11 @@ class Store:
                 if pending[0] >= config["max_queued_per_user"]:
                     raise QueueFull("等待中的任务已到账号上限。")
             db.execute(
-                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at, owner_id, config)
-                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
-                (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None),
+                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at, owner_id, config, provider)
+                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
+                (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None, provider),
             )
-            if config and owner:
+            if config and owner and spec["model"] in MODELS:
                 wallet.admit(db, key, owner, spec, expected_rate)
             return self._job(db, key)
 
@@ -161,27 +167,42 @@ class Store:
                 (*values, limit, offset)
             )]
 
-    def next_job(self, config=None, *, seedance_ready=True, white_model_ready=False, white_model='white-model'):
+    @staticmethod
+    def can_start(db, config):
+        total = db.execute("SELECT count(*) FROM jobs WHERE state IN (?,?,?,?)", EXECUTING).fetchone()[0]
+        return not config["paused"] and total < config["max_active"]
+
+    def next_job(self, config=None, *, providers=("ark", "toapis", "runninghub")):
+        if not providers:
+            return None
+        provider_placeholders = ",".join("?" for _ in providers)
         with self.connection() as db:
-            if config:
-                active = ("preparing", "submitting", "provider_queued", "running")
-                total = db.execute("SELECT count(*) FROM jobs WHERE state IN (?,?,?,?)", active).fetchone()[0]
-                row = db.execute(
-                    """SELECT * FROM jobs AS j WHERE state IN (?,?,?,?) AND next_at<=?
-                       AND (state!='queued' OR (? AND (
-                            SELECT count(*) FROM jobs WHERE owner_id IS j.owner_id AND state IN (?,?,?,?)
-                       ) < ?))
-                       ORDER BY next_at, created_at LIMIT 1""",
-                    (*WAITING, time.time(), not config["paused"] and total < config["max_active"],
-                     *active, config["max_active_per_user"]),
-                ).fetchone()
-                return dict(row) if row else None
+            admission = self.can_start(db, config) if config else True
             row = db.execute(
-                """SELECT * FROM jobs WHERE state IN (?, ?, ?, ?) AND next_at <= ?
-                   AND CASE WHEN json_extract(spec, '$.model') = ? THEN ? ELSE ? END
-                   ORDER BY next_at, created_at LIMIT 1""", (*WAITING, time.time(), white_model, white_model_ready, seedance_ready)
+                f"""SELECT * FROM jobs AS j WHERE state IN (?,?,?,?) AND next_at<=?
+                   AND provider IN ({provider_placeholders})
+                   AND (state!='queued' OR (? AND (
+                        SELECT count(*) FROM jobs WHERE owner_id IS j.owner_id AND state IN (?,?,?,?)
+                   ) < ?))
+                   ORDER BY next_at, created_at, id LIMIT 1""",
+                (*WAITING, time.time(), *providers, admission, *EXECUTING, config["max_active_per_user"] if config else 2**31),
             ).fetchone()
             return dict(row) if row else None
+
+    def claim(self, job, config=None):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if config:
+                if not self.can_start(db, config):
+                    return False
+                count = db.execute("SELECT count(*) FROM jobs WHERE owner_id IS ? AND state IN (?,?,?,?)",
+                                   (job["owner_id"], *EXECUTING)).fetchone()[0]
+                if count >= config["max_active_per_user"]:
+                    return False
+            return bool(db.execute(
+                "UPDATE jobs SET state='preparing', updated_at=? WHERE id=? AND state='queued'",
+                (time.time(), job["id"]),
+            ).rowcount)
 
     def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0):
         now = time.time()
@@ -196,16 +217,17 @@ class Store:
             if updated:
                 wallet.finish(db, key, state)
 
-    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0):
+    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0, provider=None):
         now = time.time()
         try:
             with self.connection() as db:
                 changed = db.execute(
                     """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
+                       provider=COALESCE(?, provider),
                        updated_at = ?, next_at = ?, attempts = 0,
                        provider_started_at=CASE WHEN ? IN ('provider_queued','running') THEN ? ELSE provider_started_at END
                        WHERE id = ? AND state = ?""",
-                    (state, task_id, error, now, now + delay, state, now, key, previous),
+                    (state, task_id, error, provider, now, now + delay, state, now, key, previous),
                 ).rowcount
                 if changed:
                     wallet.finish(db, key, state)

@@ -3,7 +3,7 @@ import json
 import time
 from uuid import uuid4
 
-from .control import SettingsConflict
+from .control import SettingsConflict, record_operation
 from .seedance import MODELS
 
 
@@ -60,16 +60,17 @@ class InsufficientPoints(ValueError):
 
 
 def audit_event(db, actor, action, target, values):
-    db.execute("INSERT INTO operations(created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
-               (time.time(), actor, action, target, json.dumps(values, ensure_ascii=False)))
+    record_operation(db, actor, action, target, json.dumps(values, ensure_ascii=False))
 
 
 def account_points(db, owner):
-    balance = db.execute("SELECT COALESCE(sum(delta),0) FROM points_ledger WHERE owner_id=?", (owner,)).fetchone()[0]
-    held = db.execute(
-        """SELECT COALESCE(sum(points),0) FROM job_point_records
-           WHERE owner_id=? AND account_type='external' AND state='pending'""", (owner,),
-    ).fetchone()[0]
+    balance, held = db.execute(
+        """SELECT
+            (SELECT COALESCE(sum(delta),0) FROM points_ledger WHERE owner_id=?),
+            (SELECT COALESCE(sum(points),0) FROM job_point_records
+             WHERE owner_id=? AND account_type='external' AND state='pending')""",
+        (owner, owner),
+    ).fetchone()
     return {"balance": balance, "held": held, "available": balance - held}
 
 
@@ -107,9 +108,15 @@ def quote(db, owner, model, duration):
     account_type = user["account_type"]
     points = duration * rate["points_per_second"] if rate["enabled"] else 0
     balance = account_points(db, owner)
+    blocked_reason = ""
+    if account_type == "external":
+        if not rate["enabled"] or not points:
+            blocked_reason = "管理员尚未为此模型启用外部用户计费。"
+        elif balance["available"] < points:
+            blocked_reason = "可用积分不足，请查看账户余额或联系管理员。"
     return {**balance, "enabled": bool(rate["enabled"]), "rate_revision": rate["revision"],
             "points_per_second": rate["points_per_second"], "points": points, "account_type": account_type,
-            "allowed": account_type != "external" or balance["available"] >= points}
+            "allowed": not blocked_reason, "blocked_reason": blocked_reason}
 
 
 def admit(db, job_id, owner, spec, expected=None):
@@ -117,7 +124,7 @@ def admit(db, job_id, owner, spec, expected=None):
     if expected is not None and expected != charge["rate_revision"]:
         raise SettingsConflict("模型积分规则已变化，请重新查看积分预估。")
     if not charge["allowed"]:
-        raise InsufficientPoints("可用积分不足，请查看账户余额或联系管理员。")
+        raise InsufficientPoints(charge["blocked_reason"])
     if charge["account_type"] == "external" and charge["points"] and expected is None:
         raise SettingsConflict("请先确认当前模型的积分报价。")
     if charge["enabled"]:

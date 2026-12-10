@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 from uuid import UUID, uuid4
 
 from flask import Flask, abort, g, jsonify, redirect, request, send_file, send_from_directory
@@ -12,8 +13,8 @@ from werkzeug.exceptions import HTTPException
 
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
-    DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, TosStorage,
-    model_video_constraints, probe_video, save_upload, uploaded_image_reference,
+    DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, MediaError, TosStorage,
+    model_video_constraints, probe_video, reserve_space, save_upload, uploaded_image_reference,
 )
 from .runninghub import WHITE_MODEL
 from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
@@ -21,6 +22,7 @@ from .store import JOB_GROUPS, QueueFull, RequestConflict
 from .control import SettingsConflict
 from .console import COOKIE, register_console
 from .wallet import InsufficientPoints
+from .toapis import MODELS as RELAY_MODELS, TASK_ID as RELAY_TASK_ID, VIDEO_UPLOAD_LIMIT, check_references
 from .worker import view_job
 
 
@@ -53,8 +55,16 @@ def read_text(value, limit, name, *, required=False):
     return value
 
 
-def checked_ref(store, ref, role, model):
-    if not isinstance(ref, dict) or len(ref) != 1:
+def checked_ref(store, ref, role, model, *, owner=None):
+    if not isinstance(ref, dict):
+        raise ValueError("每项参考素材须提供一种来源。")
+    if role in ("character", "video") and "real_avatar_group_id" in ref:
+        group = read_text(ref["real_avatar_group_id"], 124, "ToAPIs 真人认证组 ID", required=True)
+        if not ASSET_ID.fullmatch(group) or ref.keys() != {"url", "real_avatar_group_id"}:
+            raise ValueError("请同时提供有效的 ToAPIs 真人认证组 ID 和素材直链。")
+        return {**checked_ref(store, {"url": ref["url"]}, "scene" if role == "character" else role, model),
+                "real_avatar_group_id": group}
+    if len(ref) != 1:
         raise ValueError("每项参考素材须提供一种来源。")
     if role in POSE_IMAGE_FIELDS and "upload_id" not in ref:
         raise ValueError("姿势参考请上传图片。")
@@ -67,12 +77,9 @@ def checked_ref(store, ref, role, model):
     if role == "video" and "white_job_id" in ref:
         job_id = read_text(ref["white_job_id"], 32, "白模任务编号", required=True)
         job = store.get(job_id) if re.fullmatch(r"[a-f0-9]{32}", job_id) else None
-        if not job or job["state"] != "succeeded" or json.loads(job["spec"])["model"] != WHITE_MODEL:
+        if (not job or (owner is not None and job["owner_id"] != owner)
+                or job["state"] != "succeeded" or json.loads(job["spec"])["model"] != WHITE_MODEL):
             raise ValueError("白模视频尚未完成或已经不可用。")
-        path = store.output(job_id)
-        if not path.is_file():
-            raise ValueError("白模视频文件已经不可用。")
-        model_video_constraints(probe_video(path), model)
         return {"white_job_id": job_id}
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
@@ -92,12 +99,14 @@ def checked_ref(store, ref, role, model):
     uploaded = store.asset(upload_id)
     if not uploaded or uploaded["kind"] != ("video" if role == "video" else "image"):
         raise ValueError("上传的参考素材不存在或类型不匹配。")
+    if owner is not None and uploaded["owner_id"] != owner and not (role == "scene" and uploaded["shared"]):
+        raise ValueError("找不到可用于此任务的参考素材。")
     if role == "video":
         model_video_constraints(uploaded["metadata"], model)
     return {"upload_id": upload_id}
 
 
-def read_spec(store, body):
+def read_spec(store, body, *, owner=None):
     if not isinstance(body, dict):
         raise ValueError("请求需要 JSON 对象。")
     try:
@@ -127,8 +136,8 @@ def read_spec(store, body):
         if not isinstance(value, bool):
             raise ValueError("开关设置格式不正确。")
         spec[name] = value
-    spec["references"] = {name: checked_ref(store, ref, name, model) for name, ref in refs.items()}
-    people = [spec["references"][role]["asset_id"] for role in CHARACTER_IMAGE_FIELDS if role in refs]
+    spec["references"] = {name: checked_ref(store, ref, name, model, owner=owner) for name, ref in refs.items()}
+    people = [spec["references"][role].get("asset_id") for role in CHARACTER_IMAGE_FIELDS if role in refs]
     if people and "character" not in refs:
         raise ValueError("添加其他视角前，请先填写主要人像素材 ID。")
     if len(people) != len(set(people)):
@@ -269,32 +278,46 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     def ready():
         if worker_alive is not None and not worker_alive():
             abort(503, "任务进程未启动。")
+        if worker.stalled_workers():
+            abort(503, "任务进程长时间没有更新。")
         try:
             with store.connection() as db:
                 db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
         except sqlite3.Error:
             abort(503, "任务数据库暂不可读。")
+        try:
+            reserve_space(store.root, 0)
+        except (OSError, MediaError):
+            abort(503, "工作目录剩余空间不足或不可用。")
         return jsonify(
-            status="ready", generation_ready=worker.ark.ready, local_video_ready=worker.storage is not None,
+            status="ready", generation_ready=worker.generation.ready, local_video_ready=worker.local_video_ready,
             white_model_ready=worker.runninghub.ready,
         )
 
     @app.get("/api/config")
     def config():
+        relay = worker.generation_provider == "toapis"
+        auxiliary_allowed = not g.user or g.user["account_type"] == "internal"
         result = dict(
-            provider="火山方舟", models=list(MODELS), generation_ready=worker.ark.ready,
-            local_video_ready=worker.storage is not None, share_links_ready=worker.share_resolver.ready,
-            image_edit_ready=bool(image_model and worker.ark.ready),
-            white_model_ready=worker.runninghub.ready,
+            provider="ToAPIs 中转" if relay else "火山方舟", models=list(MODELS),
+            generation_provider="toapis" if relay else "ark", generation_ready=worker.generation.ready,
+            local_video_ready=worker.local_video_ready, video_upload_limit=VIDEO_UPLOAD_LIMIT if relay else VIDEO_LIMIT,
+            share_links_ready=worker.share_resolver.ready,
+            image_edit_ready=bool(image_model and worker.ark.ready and auxiliary_allowed),
+            white_model_ready=worker.runninghub.ready and auxiliary_allowed,
         )
         if accounts:
             settings = store.control.settings()
             result.update({key: settings[key] for key in ("models", "default_model", "default_duration", "default_audio", "paused")})
-            result.update(managed=True, links_enabled=settings["links_enabled"] and store.control.has_secret("links"))
+            result.update(managed=True, share_links_ready=settings["links_enabled"] and worker.share_resolver.ready)
         return jsonify(result)
 
     @app.post("/api/images/prepare/<operation>")
     def prepare_image(operation):
+        if g.user and g.user["account_type"] != "internal":
+            abort(403, "素材图片处理仅对内部账号开放。")
+        if accounts and store.control.settings()["paused"]:
+            abort(503, "工作台已暂停接收新任务。")
         request.max_content_length = 17 * MIB
         if operation not in IMAGE_EDIT_PROMPTS and operation != "try-on":
             abort(404)
@@ -337,10 +360,15 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         body = request.get_json()
         message = read_text(body.get("url", "") if isinstance(body, dict) else "", 3000, "分享链接", required=True)
         share_url = share_address(message)
+        if accounts and not store.control.settings()["links_enabled"]:
+            abort(403, "链接解析未启用，请上传视频文件。")
         if not worker.share_resolver.ready:
             abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。")
         try:
-            return jsonify(share_url=share_url, url=worker.share_resolver(share_url))
+            url = worker.share_resolver(share_url)
+            if g.user:
+                store.control.log(g.user["id"], "link_resolved", "share")
+            return jsonify(share_url=share_url, url=url)
         except LinkError as error:
             abort(502, str(error))
 
@@ -348,6 +376,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     def register_ark_key():
         if accounts:
             abort(404)
+        if worker.generation_provider == "toapis":
+            abort(409, "新任务使用服务端配置的 ToAPIs 渠道。")
         request.max_content_length = 1024
         payload = request.get_json()
         key = payload.get("key") if isinstance(payload, dict) else None
@@ -364,6 +394,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
 
     @app.post("/api/white-model/jobs")
     def create_white_model_job():
+        if g.user and g.user["account_type"] != "internal":
+            abort(403, "白模转换仅对内部账号开放。")
+        owner = g.user["id"] if g.user else None
         request.max_content_length = 16 * 1024
         body = request.get_json()
         if not isinstance(body, dict):
@@ -372,8 +405,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             req_id = str(UUID(body.get("request_id", "")))
         except (ValueError, AttributeError, TypeError):
             abort(400, "请求单号格式不正确。")
-        ref = checked_ref(store, body.get("video"), "video", "seedance-2.5")
-        if "asset_id" in ref or "white_job_id" in ref:
+        ref = checked_ref(store, body.get("video"), "video", "seedance-2.5", owner=owner)
+        if ref.keys() & {"asset_id", "white_job_id", "real_avatar_group_id"}:
             abort(400, "转白模请上传原始参考视频，或选择支持的分享链接。")
         if "url" in ref and not under(public_https(ref["url"]).hostname.rstrip("."), MEDIA_HOSTS):
             abort(400, "请先下载原视频，再上传文件转换白模。")
@@ -381,13 +414,17 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         spec = {"model": WHITE_MODEL, "title": read_text(body.get("title", "参考视频 · 白模"), 160, "任务名称", required=True),
                 "duration": round(metadata["duration"], 1) if metadata else None, "references": {"video": ref}}
         try:
-            job = store.request_receipt(req_id, spec)
-            if job is None:
-                if not worker.runninghub.ready:
-                    abort(503, "管理员尚未配置 RunningHub 白模。")
-                if "share_url" in ref and not worker.share_resolver.ready:
-                    abort(503, "分享链接解析未配置，请上传视频文件转换白模。")
-                job = store.create(req_id, spec)
+            with credential_lock:
+                job = store.request_receipt(req_id, spec, owner=owner)
+                if job is None:
+                    settings = store.control.settings() if accounts else None
+                    if settings and settings["paused"]:
+                        abort(503, "工作台已暂停接收新任务。")
+                    if not worker.runninghub.ready:
+                        abort(503, "管理员尚未配置 RunningHub 白模。")
+                    if "share_url" in ref and (not worker.share_resolver.ready or settings and not settings["links_enabled"]):
+                        abort(503, "分享链接解析未配置，请上传视频文件转换白模。")
+                    job = store.create(req_id, spec, owner=owner, config=settings, provider="runninghub")
         except RequestConflict:
             abort(409, "该请求单号已用于其他任务。")
         return jsonify(view_job(job)), 202
@@ -396,6 +433,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     def register_tos():
         if accounts:
             abort(404)
+        if worker.generation_provider == "toapis":
+            abort(409, "ToAPIs 渠道使用自身的素材上传接口。")
         request.max_content_length = 16 * 1024
         payload = request.get_json()
         if not isinstance(payload, dict):
@@ -441,6 +480,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         path = store.uploads / item["filename"]
         if not path.is_file():
             abort(404, "场景图片文件已丢失。")
+        if g.user and item["owner_id"] != g.user["id"] and not item["shared"]:
+            store.control.log(g.user["id"], "admin_scene_access", asset_id)
         return send_file(path, mimetype=item["mime"], conditional=True)
 
     @app.post("/api/assets")
@@ -465,22 +506,41 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             with credential_lock:
                 job = store.request_receipt(req_id, spec, owner=owner)
                 if job is None:
-                    if owner:
-                        for role, reference in spec["references"].items():
-                            if upload_id := reference.get("upload_id"):
-                                asset = store.asset(upload_id)
-                                if not asset or asset["owner_id"] != owner and not (role == "scene" and asset["shared"]):
-                                    abort(400, "找不到可用于此任务的参考素材。")
                     config = store.control.settings() if accounts else None
                     if config and config["paused"]:
                         abort(503, "工作台已暂停接收新任务。")
                     if config and spec["model"] not in config["models"]:
                         abort(400, "该模型已停用，请重新选择模型。")
-                    if not worker.ark.ready:
-                        abort(503, "尚未配置金颜的火山方舟 API Key。")
-                    if "upload_id" in spec["references"]["video"] and worker.storage is None:
+                    channel = worker.generation_provider
+                    refs = spec["references"]
+                    video = refs["video"]
+                    if not worker.generation.ready:
+                        abort(503, "尚未配置金颜的生成渠道 API Key。")
+                    if channel != "toapis" and any("real_avatar_group_id" in ref for ref in refs.values()):
+                        abort(400, "ToAPIs 真人认证组只能用于中转任务。")
+                    if video.keys() & {"upload_id", "white_job_id"} and not worker.local_video_ready:
                         abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
-                    job = store.create(req_id, spec, owner=owner, config=config, expected_rate=expected_rate)
+                    if "share_url" in video and (not worker.share_resolver.ready or config and not config["links_enabled"]):
+                        abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 文件直链。")
+                    if owner is not None:
+                        with store.connection() as db:
+                            for role, ref in refs.items():
+                                if ref.keys() & {"upload_id", "white_job_id"}:
+                                    checked_ref(store, ref, role, spec["model"], owner=owner)
+                                grant = ref.get("asset_id") or ref.get("real_avatar_group_id")
+                                if grant and not db.execute(
+                                    "SELECT 1 FROM provider_asset_grants WHERE owner_id=? AND provider=? AND reference=?",
+                                    (owner, channel, grant),
+                                ).fetchone():
+                                    abort(403, "该供应商素材尚未授权给当前账号。")
+                    if white_job_id := video.get("white_job_id"):
+                        path = store.output(white_job_id)
+                        if not path.is_file():
+                            abort(400, "白模视频文件已经不可用。")
+                        model_video_constraints(probe_video(path), spec["model"])
+                    if channel == "toapis":
+                        check_references(store, spec)
+                    job = store.create(req_id, spec, owner=owner, config=config, expected_rate=expected_rate, provider=channel)
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")
         return jsonify(view_job(job)), 202
@@ -537,10 +597,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     @app.post("/api/jobs/<job_id>/resume")
     def resume(job_id):
         job = job_or_404(job_id)
-        is_white_model = json.loads(job["spec"])["model"] == WHITE_MODEL
-        provider = worker.runninghub if is_white_model else worker.ark
-        if not provider.ready:
-            abort(503, "请先配置 RunningHub。" if is_white_model else "请先配置金颜的方舟 Key。")
+        client = worker.job_provider(job)
+        if client is None or not client.ready:
+            abort(503, "请先配置原任务生成渠道的 API Key。")
         target = {"query_failed": "provider_queued", "archive_failed": "downloading"}.get(job["state"])
         if target is None or not job["task_id"] or not store.transition(job_id, job["state"], target):
             abort(409, "该任务当前无需恢复。")
@@ -556,30 +615,36 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         request.max_content_length = 1024
         payload = request.get_json()
         task_id = payload.get("task_id") if isinstance(payload, dict) else None
-        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
-            abort(400, "请输入完整的方舟任务单号。")
+        relay = job["provider"] == "toapis"
+        task_id = job["request_id"] if relay and task_id in (None, "") else task_id
+        if not isinstance(task_id, str) or not (RELAY_TASK_ID if relay else TASK_ID).fullmatch(task_id):
+            abort(400, "请输入完整的上游任务单号。")
         if job["task_id"] == task_id:
             return jsonify(view_job(job))
         if job["state"] != "submit_unknown":
-            abort(409, "只有提交结果待核对的任务可以关联方舟单号。")
-        if not worker.ark.ready:
-            abort(503, "请先配置金颜的方舟 Key。")
+            abort(409, "只有提交结果待核对的任务可以关联上游单号。")
+        client = worker.job_provider(job)
+        if client is None or not client.ready:
+            abort(503, "请先配置原任务生成渠道的 API Key。")
         try:
-            receipt = worker.ark.query(task_id)
+            receipt = client.query(task_id)
         except ArkError as error:
             return jsonify(error=str(error)), error.status or 502
         spec = json.loads(job["spec"])
         created_at = receipt.get("created_at")
-        if (receipt.get("id") != task_id or receipt.get("model") != MODELS[spec["model"]]
+        provider_id = receipt.get("id")
+        matching = (isinstance(provider_id, str) and bool(RELAY_TASK_ID.fullmatch(provider_id))
+                    and receipt.get("client_business_id") == job["request_id"]) if relay else provider_id == task_id
+        if (not matching or receipt.get("model") != (RELAY_MODELS if relay else MODELS)[spec["model"]]
                 or type(created_at) not in (int, float)
                 or not job["created_at"] - 120 <= created_at <= job["updated_at"] + 120):
-            abort(409, "方舟单号的模型或建单时间与这条任务不匹配。")
+            abort(409, "上游单号与这条任务不匹配。")
         try:
-            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=task_id)
+            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=provider_id)
         except RequestConflict:
-            abort(409, "该方舟单号已关联其他任务。")
+            abort(409, "该上游单号已关联其他任务。")
         current = job_or_404(job_id)
-        if not linked and current["task_id"] != task_id:
+        if not linked and current["task_id"] != provider_id:
             abort(409, "任务状态已变化，请刷新记录。")
         return jsonify(view_job(current))
 

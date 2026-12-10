@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 
@@ -10,16 +11,19 @@ from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
+from .toapis import check_references, create_relay_payload
 
 
 LOG = logging.getLogger(__name__)
 RETRY_LIMIT = 8
+HEARTBEAT_TIMEOUT = 300
+OPERATIONS_INTERVAL = 60
 STATUS_EXPLAINED = {
     "queued": (2, "已建单，等待准备素材"),
     "preparing": (15, "正在准备参考素材"),
-    "submitting": (55, "正在提交方舟"),
-    "provider_queued": (70, "方舟已受理，等待生成"),
-    "running": (85, "方舟正在生成"),
+    "submitting": (55, "正在提交生成任务"),
+    "provider_queued": (70, "上游已受理，等待生成"),
+    "running": (85, "视频正在生成"),
     "downloading": (95, "正在下载并校验成片"),
     "succeeded": (100, "已完成"),
     "submit_unknown": (55, "提交结果待核对"),
@@ -40,6 +44,7 @@ def view_job(job):
     video = f"/api/jobs/{job['id']}/video" if job["state"] == "succeeded" else None
     return {
         "id": job["id"], "request_id": job["request_id"], "task_id": job["task_id"], "model": spec["model"],
+        "provider": job["provider"],
         "title": spec["title"], "duration": spec["duration"], "state": job["state"],
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
         "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
@@ -54,7 +59,7 @@ def view_job(job):
 
 
 class Worker:
-    def __init__(self, store, ark, storage, *, poll_seconds=5, runninghub=None):
+    def __init__(self, store, ark, storage, *, poll_seconds=5, runninghub=None, relay=None, video_provider=None):
         self.store = store
         self.ark = ark
         self.storage = storage
@@ -63,11 +68,52 @@ class Worker:
         self.credentials_lock = threading.Lock()
         self.runninghub = runninghub if runninghub is not None else RunningHub(os.getenv("JINYAN_RUNNINGHUB_API_KEY", "").strip())
         self.share_resolver = ShareResolver(os.getenv("JINYAN_TIKHUB_API_KEY", "").strip())
+        self.relay = relay
+        self.video_provider = video_provider
+        self.heartbeats = {}
+
+    @property
+    def generation_provider(self):
+        return self.video_provider or ("toapis" if self.relay is not None else "ark")
+
+    @property
+    def generation(self):
+        return self.relay if self.generation_provider == "toapis" else self.ark
+
+    @property
+    def local_video_ready(self):
+        return self.generation.ready if self.generation_provider == "toapis" else self.storage is not None
+
+    def job_provider(self, job):
+        return {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}[job["provider"]]
 
     def recover(self):
         self.store.recover()
 
-    def resolve_references(self, spec, *, expires=86400):
+    def stalled_workers(self):
+        now = time.monotonic()
+        return [name for name, latest in self.heartbeats.copy().items() if now - latest > HEARTBEAT_TIMEOUT]
+
+    def operations(self):
+        with self.store.connection() as db:
+            states = db.execute("""SELECT provider,state,count(*) AS count,min(created_at) AS oldest
+                            FROM jobs WHERE state IN ('queued','preparing','submitting','provider_queued','running',
+                            'downloading','submit_unknown','query_failed','archive_failed')
+                            GROUP BY provider,state ORDER BY provider,state""").fetchall()
+        disk = shutil.disk_usage(self.store.root)
+        by_state = [dict(row) for row in states]
+        alerts = []
+        if disk.used * 100 >= disk.total * 80:
+            alerts.append("磁盘占用达到 80%")
+        if self.stalled_workers():
+            alerts.append("任务进程心跳超过五分钟")
+        if any(row["state"] == "queued" and time.time() - row["oldest"] > 600 for row in by_state):
+            alerts.append("有任务已排队十分钟")
+        if any(row["state"] in ("submit_unknown", "query_failed", "archive_failed") for row in by_state):
+            alerts.append("有上游单号、查询或成片归档待处理")
+        return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2)}
+
+    def resolve_references(self, spec, *, relay=None, expires=86400):
         references = {}
         for role, reference in spec["references"].items():
             if "asset_id" in reference:
@@ -80,13 +126,15 @@ class Worker:
                 path = self.store.output(reference["white_job_id"])
                 if not path.is_file():
                     raise MediaError("白模视频已丢失，请重新选择。")
-                references[role] = self.storage.stage(path, "video/mp4")
+                references[role] = relay.upload(path, "video/mp4") if relay else self.storage.stage(path, "video/mp4")
             else:
                 item = self.store.asset(reference["upload_id"])
                 if not item:
                     raise MediaError("本地参考素材记录已丢失，请重新上传。")
                 path = self.store.uploads / item["filename"]
-                if role == "video":
+                if relay is not None:
+                    references[role] = relay.upload(path, item["mime"])
+                elif role == "video":
                     if expires == 86400:
                         references[role] = self.storage.stage(path, item["mime"])
                     else:
@@ -95,28 +143,34 @@ class Worker:
                     references[role] = image_reference(path, item["mime"])
         return references
 
-    def submit(self, job):
+    def submit(self, job, provider, limits):
         spec = json.loads(job["spec"])
         if "portrait" in spec["references"]:
-            if self.store.transition(job["id"], "queued", "preparing"):
+            if self.store.claim(job, limits):
                 raise MediaError("该任务使用了旧版图鉴人像图片，请用人物描述或填写方舟人像素材 ID 后重新创建。")
             return
-        if self.storage is None and (spec["references"]["video"].keys() & {"upload_id", "white_job_id"}):
+        relay = provider if job["provider"] == "toapis" else None
+        if relay is None and self.storage is None and (spec["references"]["video"].keys() & {"upload_id", "white_job_id"}):
             self.store.transition(job["id"], "queued", "queued", error="等待配置私有 TOS 后继续。", delay=30)
             return
-        if not self.store.transition(job["id"], "queued", "preparing"):
+        if not self.store.claim(job, limits):
             return
         reserve_space(self.store.root, RESULT_LIMIT)
         config = json.loads(job["config"]) if job.get("config") else {}
-        payload = create_payload(spec, self.resolve_references(spec, expires=config.get("tos_expires", 86400)),
-                                 prompt=config.get("prompt", ""))
-        self.store.update(job["id"], "submitting")
-        receipt = self.ark.create(payload)
+        if relay:
+            check_references(self.store, spec)
+        refs = self.resolve_references(spec, relay=relay, expires=config.get("tos_expires", 86400))
+        prompt = config.get("prompt", "")
+        payload = (create_relay_payload(spec, refs, job["request_id"], prompt=prompt)
+                   if relay else create_payload(spec, refs, prompt=prompt))
+        if not self.store.transition(job["id"], "preparing", "submitting"):
+            return
+        receipt = provider.create(payload)
         self.store.update(job["id"], "provider_queued", task_id=receipt, delay=config.get("poll_seconds", self.poll_seconds))
 
-    def submit_white_model(self, job, spec):
+    def submit_white_model(self, job, spec, limits):
         ident = job["id"]
-        if not self.store.transition(ident, "queued", "preparing"):
+        if not self.store.claim(job, limits):
             return
         reserve_space(self.store.root, RESULT_LIMIT)
         source = spec["references"]["video"]
@@ -141,17 +195,19 @@ class Worker:
         finally:
             if temporary:
                 temporary.unlink(missing_ok=True)
-        self.store.update(ident, "submitting")
+        if not self.store.transition(ident, "preparing", "submitting"):
+            return
         receipt = self.runninghub.create(filename)
         self.store.update(ident, "provider_queued", task_id=receipt, delay=self.poll_seconds)
 
-    def poll(self, job, provider):
+    def poll(self, job):
+        provider = self.job_provider(job)
         config = json.loads(job["config"]) if job.get("config") else {}
         maximum_wait = config.get("provider_wait_minutes", 0)
         if maximum_wait and job.get("provider_started_at") and time.time() - job["provider_started_at"] > maximum_wait * 60:
             self.store.update(job["id"], "query_failed", error="等待超过后台设定的时限，仍可按原单号恢复查询。")
             return
-        name = 'RunningHub' if provider is self.runninghub else '方舟'
+        name = {"ark": "方舟", "toapis": "ToAPIs", "runninghub": "RunningHub"}[job["provider"]]
         raw = provider.query(job["task_id"])
         self.store.record_usage(job["id"], raw.get("usage"))
         state = raw.get("status")
@@ -206,37 +262,37 @@ class Worker:
         self.store.update(job["id"], result, error=message)
 
     def tick(self, channel=None):
-        seedance_ready = self.ark.ready and channel != WHITE_MODEL
-        white_model_ready = self.runninghub.ready and channel != "seedance"
-        if not (seedance_ready or white_model_ready):
-            return False
-        job = self.store.next_job(
-            self.store.control.settings() if self.managed else None, seedance_ready=seedance_ready, white_model_ready=white_model_ready, white_model=WHITE_MODEL)
+        clients = {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}
+        allowed = ("runninghub",) if channel == WHITE_MODEL else ("ark", "toapis") if channel == "seedance" else clients
+        providers = tuple(name for name in allowed if clients[name] and clients[name].ready)
+        limits = self.store.control.settings() if self.managed else None
+        job = self.store.next_job(limits, providers=providers)
         if not job:
             return False
         state = job["state"]
         config = json.loads(job['config']) if job.get('config') else {}
         spec = json.loads(job["spec"])
         white_model = spec["model"] == WHITE_MODEL
-        provider = self.runninghub if white_model else self.ark
+        provider = clients[job["provider"]]
         try:
             if state == "queued":
                 if white_model:
-                    self.submit_white_model(job, spec)
+                    self.submit_white_model(job, spec, limits)
                 else:
-                    self.submit(job)
+                    self.submit(job, provider, limits)
             elif state == "downloading":
                 self.archive(job, provider)
             else:
-                self.poll(job, provider)
+                self.poll(job)
         except ArkError as error:
+            authorization_error = error.status in (401, 403)
             if error.uncertain:
                 self.store.update(job["id"], "submit_unknown", error=SUBMISSION_UNKNOWN)
-            elif error.status in (401, 403) and state != "queued":
-                self.store.update(job["id"], state, error=str(error), delay=30)
-            elif error.retryable and state != "queued" and job["attempts"] + 1 < config.get("retry_limit", RETRY_LIMIT):
+            elif (error.retryable or authorization_error) and state != "queued" and job["attempts"] + 1 < config.get("retry_limit", RETRY_LIMIT):
                 attempts = job["attempts"] + 1
                 delay = min(300, config.get("poll_seconds", self.poll_seconds) * (2 ** attempts))
+                if authorization_error:
+                    delay = max(30, delay)
                 self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts)
             else:
                 self.report_failure(job, str(error))
@@ -253,8 +309,20 @@ class Worker:
         return True
 
     def run(self, stop: threading.Event, *, channel=None):
+        next_report = 0
+        last_alerts = []
         while not stop.is_set():
+            self.heartbeats[channel or "default"] = time.monotonic()
             try:
+                if channel in (None, "seedance") and time.monotonic() >= next_report:
+                    next_report = time.monotonic() + OPERATIONS_INTERVAL
+                    alerts = self.operations()["alerts"]
+                    if alerts != last_alerts:
+                        if alerts:
+                            LOG.warning("运行告警：%s", "、".join(alerts))
+                        else:
+                            LOG.info("运行告警已恢复")
+                        last_alerts = alerts
                 worked = self.tick(channel)
             except Exception as error:
                 LOG.error("Worker error: %s", type(error).__name__)

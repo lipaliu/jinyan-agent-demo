@@ -3,7 +3,7 @@ import json
 import time
 
 from .control import SettingsConflict
-from .wallet import account_points
+from .wallet import account_points, audit_event
 
 
 SCHEMA = """
@@ -27,17 +27,13 @@ CREATE TABLE IF NOT EXISTS job_provider_costs (
 """
 
 
-def event(db, actor, action, target, values):
-    db.execute("INSERT INTO operations(created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
-               (time.time(), actor, action, target, json.dumps(values, ensure_ascii=False)))
-
-
 class Billing:
     def __init__(self, store):
         self.store = store
 
     def credits(self, owner):
         with self.store.connection() as db:
+            db.execute("BEGIN")
             balances = account_points(db, owner)
             entries = db.execute("SELECT request_id,delta,reason,created_at FROM points_ledger "
                                  "WHERE owner_id=? ORDER BY created_at DESC, rowid DESC LIMIT 50", (owner,))
@@ -62,7 +58,7 @@ class Billing:
                 raise SettingsConflict("可用积分不足，无法减去在途任务已占用的积分。")
             db.execute("INSERT INTO points_ledger VALUES (?,?,?,?,?,?)",
                        (request_id, owner, delta, reason, actor, time.time()))
-            event(db, actor, "points_adjustment", owner, {"delta": delta, "request_id": request_id})
+            audit_event(db, actor, "points_adjustment", owner, {"delta": delta, "request_id": request_id})
             return totals["balance"] + delta
 
     def record_cost(self, job_id, amount, evidence, revision, actor):
@@ -87,13 +83,13 @@ class Billing:
             )
             db.execute("INSERT INTO provider_cost_revisions VALUES (?,?,?,?,?,?)",
                        (job_id, current + 1, amount, evidence, actor, time.time()))
-            event(db, actor, "provider_cost", job_id, {
+            audit_event(db, actor, "provider_cost", job_id, {
                 "before": {"amount_fen": old["amount_fen"], "evidence": old["evidence"]} if old else None,
                 "after": {"amount_fen": amount, "evidence": evidence},
             })
             return current + 1
 
-    def report(self, *, owner=None, offset=0, query='', state=''):
+    def report(self, *, owner=None, offset=0, query="", state=""):
         with self.store.connection() as db:
             db.execute("BEGIN")
             pending = """c.job_id IS NULL AND (j.task_id IS NOT NULL
@@ -107,7 +103,7 @@ class Billing:
                              AND (?='' OR instr(j.id,?)>0 OR instr(j.request_id,?)>0
                                 OR instr(COALESCE(j.task_id,''),?)>0 OR instr(COALESCE(c.evidence,''),?)>0
                                 OR instr(lower(COALESCE(json_extract(j.spec,'$.title'),'')),lower(?))>0)"""
-            params = (owner, owner, *([query] * 6))
+            params = (owner, owner, *((query,) * 6))
             states = {
                 "pending": pending,
                 "confirmed": "c.job_id IS NOT NULL",

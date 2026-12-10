@@ -124,6 +124,11 @@ def create_payload(spec, references, *, prompt=""):
 
 
 class Ark:
+    base_url = ARK_URL
+    task_path = TASKS
+    name = "方舟"
+    download_domains = (".volces.com", ".volcengine.com")
+
     def __init__(self, key, http=None):
         self.key = key
         self.http = http if http is not None else requests.Session()
@@ -134,27 +139,28 @@ class Ark:
     def ready(self):
         return bool(self.key)
 
-    def request(self, method, path, payload=None, *, key=None):
+    def request(self, method, path, payload=None, *, key=None, files=None):
         credential = self.key if key is None else key
         if not credential:
-            raise ArkError("尚未配置金颜的火山方舟 API Key。")
-        create = method == "POST"
+            raise ArkError(f"尚未配置金颜的{self.name} API Key。")
+        create = method == "POST" and path == self.task_path
+        body = {"json": payload} if files is None else {"files": files}
         try:
             response = self.http.request(
-                method, ARK_URL + path, json=payload,
+                method, self.base_url + path, **body,
                 headers={"Authorization": f"Bearer {credential}", "Accept": "application/json"},
-                timeout=(8, 35), allow_redirects=False
+                timeout=(8, 35 if files is None else 90), allow_redirects=False
             )
         except requests.RequestException:
-            raise ArkError("方舟请求连接或响应超时。", uncertain=create, retryable=not create) from None
+            raise ArkError(f"{self.name}请求连接或响应超时。", uncertain=create, retryable=not create) from None
         status = response.status_code
         if status not in (200, 201, 202):
             if status in (401, 403):
-                raise ArkError(f"方舟拒绝鉴权（HTTP {status}），请检查金颜 Key 和模型权限。", status=status)
+                raise ArkError(f"{self.name}拒绝鉴权（HTTP {status}），请检查金颜 Key 和模型权限。", status=status)
             if status == 429:
-                raise ArkError("方舟暂时限流（HTTP 429）。", retryable=not create)
+                raise ArkError(f"{self.name}暂时限流（HTTP 429）。", retryable=not create)
             transient = status >= 500 or status == 408
-            reason = f"方舟返回 HTTP {status}。"
+            reason = f"{self.name}返回 HTTP {status}。"
             try:
                 code = response.json().get("error", {}).get("code", "")
             except (ValueError, AttributeError):
@@ -169,7 +175,7 @@ class Ark:
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            raise ArkError("方舟返回格式异常。", uncertain=create, retryable=not create)
+            raise ArkError(f"{self.name}返回格式异常。", uncertain=create, retryable=not create)
         return data
 
     def create(self, payload):
@@ -215,9 +221,9 @@ class Ark:
         try:
             parsed = public_https(url)
         except (ValueError, TypeError):
-            raise ArkError("方舟成片下载地址无效。") from None
-        if not parsed.hostname.endswith((".volces.com", ".volcengine.com")):
-            raise ArkError("方舟返回了未知的成片存储域名。")
+            raise ArkError(f"{self.name}成片下载地址无效。") from None
+        if not parsed.hostname.endswith(self.download_domains):
+            raise ArkError(f"{self.name}返回了未知的成片存储域名。")
         try:
             with self.http.get(url, stream=True, timeout=(8, 40), allow_redirects=False) as response:
                 if response.status_code != 200:

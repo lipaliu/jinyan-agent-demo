@@ -87,7 +87,8 @@ function jobElement(job, onAction, canReconcile) {
   const stamp = new Date(job.created_at * 1000).toLocaleString('zh-CN', { hour12: false });
   taskInfo.append(el('time', 'field-hint', stamp));
   const taskId = job.task_id || job.id;
-  taskInfo.append(el('small', 'field-hint', (job.task_id ? (job.white_model ? 'RunningHub 单号 ' : '方舟单号 ') : '本地单号 ') + taskId));
+  const relay = job.provider === 'toapis';
+  taskInfo.append(el('small', 'field-hint', (job.task_id ? (job.white_model ? 'RunningHub 单号 ' : relay ? 'ToAPIs 单号 ' : '方舟单号 ') : '本地单号 ') + taskId));
   const copy = el('button', 'link-btn', '复制单号');
   copy.type = 'button';
   copy.addEventListener('click', async () => {
@@ -105,7 +106,7 @@ function jobElement(job, onAction, canReconcile) {
     queued: ['cancel', '取消未提交任务'],
     query_failed: ['resume', '恢复查询'],
     archive_failed: ['resume', '重新归档'],
-    submit_unknown: canReconcile && !job.white_model ? ['reconcile', '核对上游单号'] : null,
+    submit_unknown: canReconcile && !job.white_model ? ['reconcile', relay ? '按原请求核对' : '关联方舟单号'] : null,
   }[job.state];
   if (job.state === 'submit_unknown' && !canReconcile) {
     const link = el('a', 'link-btn', '联系管理员核对');
@@ -114,7 +115,7 @@ function jobElement(job, onAction, canReconcile) {
   }
   if (action) {
     const form = el('form', 'run-actions');
-    const input = action[0] === 'reconcile' ? el('input', 'input') : null;
+    const input = action[0] === 'reconcile' && !relay ? el('input', 'input') : null;
     if (input) {
       input.required = true;
       input.maxLength = 124;
@@ -226,8 +227,10 @@ export function mountGeneration(readForm) {
       const quote = await api('/api/account/points-quote?' + new URLSearchParams({ model, duration }));
       if (attempt !== quoteRequest || quoteKey() !== quoteKey(model, duration)) return;
       priceQuote = { ...quote, key: quoteKey(model, duration) };
-      quoteBanner.hidden = !quote.enabled;
-      if (quote.enabled) {
+      quoteBanner.hidden = !quote.enabled && quote.allowed;
+      if (!quote.allowed) {
+        quoteBanner.textContent = quote.blocked_reason;
+      } else if (quote.enabled) {
         quoteBanner.textContent = quote.account_type === 'internal' ? '内部用量 · ' + quote.points + ' 积分'
           : '预计 ' + quote.points + ' 积分 · 可用 ' + quote.available + ' 积分';
       }
@@ -240,10 +243,11 @@ export function mountGeneration(readForm) {
   }
 
   function showConfig() {
-    keyForm.hidden = config.managed || config.generation_ready;
-    tosForm.hidden = config.managed || config.local_video_ready;
-    byId('tosDetails').hidden = Boolean(config.managed);
-    byId('resolveShareBtn').hidden = !config.links_enabled;
+    const relay = config.generation_provider === 'toapis';
+    document.documentElement.dataset.videoProvider = config.generation_provider;
+    keyForm.hidden = relay || config.managed || config.generation_ready;
+    tosForm.hidden = relay || config.managed || config.local_video_ready;
+    byId('tosDetails').hidden = relay || Boolean(config.managed);
     if (config.managed) {
       const model = byId('modelSelect');
       for (const option of model.options) {
@@ -258,6 +262,13 @@ export function mountGeneration(readForm) {
       defaultsApplied = true;
     }
     byId('tosState').textContent = config.local_video_ready ? 'TOS 已启用' : '尚未配置 TOS';
+    byId('characterAssets').hidden = relay;
+    byId('relayCharacter').hidden = !relay;
+    if (relay) {
+      byId('videoUrlInput').placeholder = 'HTTPS 视频文件直链';
+      byId('videoUrlInput').setAttribute('aria-label', '参考视频直链');
+      byId('characterGuide').href = 'https://docs.toapis.cn/docs/zh/api-reference/videos/seedance-2-5/generation';
+    }
     updateButton();
   }
 
@@ -277,7 +288,7 @@ export function mountGeneration(readForm) {
       showConfig();
       void refreshQuote();
       if (!config.generation_ready) {
-        report(config.managed ? '方舟尚未就绪，请联系管理员。' : '火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
+        report(config.managed ? '生成渠道尚未就绪，请联系管理员。' : '火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
       } else if (config.paused) {
         report('管理员已暂停接收新任务。', true);
       } else if (!config.local_video_ready) {
@@ -291,7 +302,7 @@ export function mountGeneration(readForm) {
 
   async function runAction(id, action, taskId) {
     const options = { method: 'POST' };
-    if (taskId) {
+    if (action === 'reconcile') {
       options.headers = { 'Content-Type': 'application/json' };
       options.body = JSON.stringify({ task_id: taskId });
     }
@@ -378,15 +389,23 @@ export function mountGeneration(readForm) {
   }
 
   async function makeRequest() {
-    const { spec, video, garment, scene, sceneId, characterReferences, poseImage, endPoseImage } = readForm();
+    const { spec, video, garment, scene, sceneId, characterReferences, characterUrl, characterGroup, poseImage, endPoseImage } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
+    const relay = config.generation_provider === 'toapis';
     if ((video.file || video.white_job_id) && !config.local_video_ready) {
-      throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
+      throw new Error(relay ? 'ToAPIs 素材上传暂未可用，请联系管理员。' : '本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
+    }
+    if (relay && video.asset_id) throw new Error('请用文件或 HTTPS 直链作为 ToAPIs 参考视频。');
+    if (relay && Boolean(characterUrl) !== Boolean(characterGroup)) {
+      throw new Error('使用 ToAPIs 授权人物时，请同时填写图片直链和认证组 ID。');
+    }
+    if (relay && video.file?.size > config.video_upload_limit) {
+      throw new Error('ToAPIs 本地参考视频不得超过 50 MB。');
     }
     const key = quoteKey(spec.model, spec.duration);
     if (config.managed && (priceQuote?.key !== key || !priceQuote.allowed)) await refreshQuote();
     if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
-    if (config.managed && !priceQuote.allowed) throw new Error('可用积分不足，请查看账户余额。');
+    if (config.managed && !priceQuote.allowed) throw new Error(priceQuote.blocked_reason);
     const pointsRate = config.managed ? { points_rate_revision: priceQuote.rate_revision } : {};
     if (video.share_url && !config.share_links_ready) {
       throw new Error('分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。');
@@ -401,7 +420,8 @@ export function mountGeneration(readForm) {
     if (garment) references.garment = await upload(garment, 'image');
     if (scene) references.scene = await upload(scene, 'image');
     else if (sceneId) references.scene = { upload_id: sceneId };
-    for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
+    if (relay && characterUrl) references.character = { url: characterUrl, real_avatar_group_id: characterGroup };
+    if (!relay) for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
     if (startFile) references.pose = await upload(startFile, 'image');
     if (endFile) references.pose_end = await upload(endFile, 'image');
     return { ...spec, ...pointsRate, references, request_id: crypto.randomUUID() };

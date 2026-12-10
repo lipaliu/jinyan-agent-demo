@@ -418,6 +418,7 @@ export function useTemplate(template) {
 
 function selectedVideo() {
   const sourceInput = document.getElementById('videoUrlInput');
+  const relay = document.documentElement.dataset.videoProvider === 'toapis';
   const address = sourceInput.value.trim();
   if (address && address !== (state.videoReference?.url || state.videoReference?.asset_id || state.videoReference?.share_url)) {
     if (!applyVideoAddress(address)) throw new Error('请粘贴一条支持的分享链接，或使用视频直链、方舟素材 ID。');
@@ -429,16 +430,21 @@ function generationForm() {
   const video = selectedVideo();
   const garment = GARMENTS[state.garmentIdx];
   const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
-  const characterReferences = Object.fromEntries(Object.entries(portraitFields)
+  const relay = document.documentElement.dataset.videoProvider === 'toapis';
+  const characterUrl = relay ? document.getElementById('relayCharacterUrl').value.trim() : '';
+  const characterGroup = relay ? document.getElementById('relayCharacterGroup').value.trim() : '';
+  const characterReferences = relay ? {} : Object.fromEntries(Object.entries(portraitFields)
     .map(([role, id]) => [role, document.getElementById(id).value.trim()]).filter(([, value]) => value));
   if (Object.keys(characterReferences).length && !characterReferences.character) {
     document.getElementById('characterAssets').open = true;
     throw new Error('添加其他视角前，请先填写主要人像素材 ID。');
   }
-  const characterDescription = characterReferences.character ? '' : state.atlasPortrait
+  const characterDescription = characterReferences.character || (characterUrl && characterGroup) ? '' : state.atlasPortrait
     ? document.getElementById('atlasCharacterDescription').value.trim()
     : character.name + '，' + character.hairLocked;
-  if (!characterDescription && !characterReferences.character) throw new Error('请补充人物描述或填写方舟人像素材 ID。');
+  if (!characterDescription && !characterReferences.character && !characterUrl && !characterGroup) {
+    throw new Error(relay ? '请补充人物描述或填写已授权的 ToAPIs 人像。' : '请补充人物描述或填写方舟人像素材 ID。');
+  }
   const scene = state.sceneEnabled ? getScene() : null;
   const poseImage = state.poseMode !== 'none' ? state.poseImages.start : null;
   const endPoseImage = state.poseMode === 'dynamic' ? state.poseImages.end : null;
@@ -474,6 +480,8 @@ function generationForm() {
     scene: scene?.file,
     sceneId: scene?.image_url ? scene.id : null,
     characterReferences,
+    characterUrl,
+    characterGroup,
   };
 }
 
@@ -515,6 +523,7 @@ function applyVideoAddress(value) {
     return true;
   }
   const asset = /^asset:\/\/[a-z0-9][a-z0-9_-]{2,123}$/i.test(value);
+  if (asset && document.documentElement.dataset.videoProvider === 'toapis') return false;
   if (!asset) {
     try {
       const url = new URL(value);
@@ -528,7 +537,7 @@ function applyVideoAddress(value) {
   }
   document.getElementById('videoFileInput').value = '';
   pickVideo(asset ? { asset_id: value } : { url: value },
-    asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时由方舟读取');
+    asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时读取');
   return true;
 }
 
