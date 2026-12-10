@@ -1,5 +1,5 @@
 import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
-import { selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
+import { atlasPoseSelection, selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
@@ -9,10 +9,16 @@ const panels = new Map([...document.querySelectorAll('[data-view]')].map((panel)
 const names = new Map([
   ['/', '爆款复刻'], ['/trending', '爆款库'], ['/atlas', '参考图库'], ['/history', '任务记录'], ['/scenes', '场景库'], ['/people', '我的人物'],
 ]);
-const atlas = mountAtlas((reference) => {
+const atlas = mountAtlas(byId('atlas'), (reference) => {
   const field = selectAtlasReference(reference);
   go('/');
   byId(field).scrollIntoView({ block: 'center' });
+}, { poseSelection: atlasPoseSelection });
+const poseDetails = byId('poseDetails');
+const inlineAtlas = mountAtlas(byId('inlinePoseAtlas'), selectAtlasReference, { pageSize: 12, poseSelection: atlasPoseSelection });
+poseDetails.addEventListener('toggle', () => {
+  if (poseDetails.open) inlineAtlas.open('pose');
+  else inlineAtlas.close();
 });
 let ownedScenes = [];
 let scenesLoading = false;
@@ -58,6 +64,7 @@ function currentPath() {
 
 function openView(path, focus = true) {
   if (path !== '/atlas') atlas.close();
+  if (path !== '/') inlineAtlas.close();
   for (const [route, panel] of panels) panel.hidden = route !== path;
   for (const link of document.querySelectorAll('.nav [data-route]')) {
     const active = link.getAttribute('href') === path;
@@ -75,6 +82,10 @@ function openView(path, focus = true) {
   if (path === '/people') loadPortraits().catch(error => { byId('portraitMessage').textContent = error.message; });
   if (path === '/trending') loadPublishedTemplates().catch(() => {});
   if (path === '/atlas') atlas.open(new URLSearchParams(location.search).get('kind'));
+  if (path === '/') {
+    if (location.hash === '#poseDetails') poseDetails.open = true;
+    if (poseDetails.open) inlineAtlas.open('pose');
+  }
   window.dispatchEvent(new CustomEvent('workspace-view', { detail: path }));
 }
 
@@ -83,6 +94,8 @@ function go(href) {
   if (location.href !== target.href) history.pushState(null, '', target);
   openView(target.pathname);
 }
+
+window.addEventListener('white-model-reference', () => go('/'));
 
 function includesQuery(values, query) {
   return values.some((value) => value?.toLowerCase().includes(query));

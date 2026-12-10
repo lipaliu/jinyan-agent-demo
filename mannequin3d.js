@@ -62,7 +62,7 @@ export function renderMiniPoseSvg(pose) {
 }
 
 export class ParametricMannequinRenderer {
-  constructor(canvas, onTimelineUpdate = null) {
+  constructor(canvas, onTimelineUpdate = null, { manual = false } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onTimelineUpdate = onTimelineUpdate;
@@ -111,8 +111,10 @@ export class ParametricMannequinRenderer {
       name: 'Prada 修身双板雪服'
     };
 
-    this.bindEvents();
-    this.startLoop();
+    if (!manual) {
+      this.bindEvents();
+      this.startLoop();
+    }
   }
 
   bindEvents() {
@@ -225,29 +227,8 @@ export class ParametricMannequinRenderer {
         }
       }
 
-      const e = this.easeInOutCubic(this.timelineT);
-      const breath = Math.sin(now * 0.003) * 0.015;
-      this.targetPose = {
-        torsoTilt: this.lerp(this.startPose.torsoTilt, this.endPose.torsoTilt, e) + breath,
-        hipShift: this.lerp(this.startPose.hipShift, this.endPose.hipShift, e),
-        leftArm: [
-          this.lerp(this.startPose.leftArm[0], this.endPose.leftArm[0], e),
-          this.lerp(this.startPose.leftArm[1], this.endPose.leftArm[1], e)
-        ],
-        rightArm: [
-          this.lerp(this.startPose.rightArm[0], this.endPose.rightArm[0], e),
-          this.lerp(this.startPose.rightArm[1], this.endPose.rightArm[1], e)
-        ],
-        leftLeg: [
-          this.lerp(this.startPose.leftLeg[0], this.endPose.leftLeg[0], e),
-          this.lerp(this.startPose.leftLeg[1], this.endPose.leftLeg[1], e)
-        ],
-        rightLeg: [
-          this.lerp(this.startPose.rightLeg[0], this.endPose.rightLeg[0], e),
-          this.lerp(this.startPose.rightLeg[1], this.endPose.rightLeg[1], e)
-        ],
-        yawOffset: this.lerp(this.startPose.yawOffset ?? 0, this.endPose.yawOffset ?? 0, e)
-      };
+      this.targetPose = this.poseAt(this.timelineT);
+      this.targetPose.torsoTilt += Math.sin(now * 0.003) * 0.015;
 
       if (!this.dragging) {
         this.targetYaw = this.targetPose.yawOffset;
@@ -267,6 +248,26 @@ export class ParametricMannequinRenderer {
       this.currentPose.leftLeg[i] = this.lerp(this.currentPose.leftLeg[i], this.targetPose.leftLeg[i], t);
       this.currentPose.rightLeg[i] = this.lerp(this.currentPose.rightLeg[i], this.targetPose.rightLeg[i], t);
     }
+  }
+
+  poseAt(progress) {
+    const { startPose: start, endPose: end } = this;
+    const t = this.easeInOutCubic(progress);
+    const limb = (key) => start[key].map((value, index) => this.lerp(value, end[key][index], t));
+    return {
+      torsoTilt: this.lerp(start.torsoTilt, end.torsoTilt, t),
+      hipShift: this.lerp(start.hipShift, end.hipShift, t),
+      leftArm: limb('leftArm'), rightArm: limb('rightArm'),
+      leftLeg: limb('leftLeg'), rightLeg: limb('rightLeg'),
+      yawOffset: this.lerp(start.yawOffset ?? 0, end.yawOffset ?? 0, t),
+    };
+  }
+
+  renderExportFrame(progress) {
+    this.currentBody = { ...this.targetBody };
+    this.currentPose = this.poseAt(progress);
+    this.yaw = this.currentPose.yawOffset;
+    this.render(true);
   }
 
   project(x, y, z, cx, cy, scale) {
@@ -334,8 +335,8 @@ export class ParametricMannequinRenderer {
     }
   }
 
-  render() {
-    const dpr = window.devicePixelRatio || 1;
+  render(exportFrame = false) {
+    const dpr = exportFrame ? 1 : window.devicePixelRatio || 1;
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(80, Math.floor(rect.width || this.canvas.width || 120));
     const h = Math.max(120, Math.floor(rect.height || this.canvas.height || 160));
@@ -349,6 +350,10 @@ export class ParametricMannequinRenderer {
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
+    if (exportFrame) {
+      ctx.fillStyle = '#20242c';
+      ctx.fillRect(0, 0, w, h);
+    }
 
     const b = this.currentBody;
     const p = this.currentPose;
@@ -631,7 +636,7 @@ export class ParametricMannequinRenderer {
     }
 
     // Bottom drag hint (only when wide enough)
-    if (w >= 165) {
+    if (!exportFrame && w >= 165) {
       ctx.font = '10px -apple-system, sans-serif';
       ctx.fillStyle = 'rgba(81, 67, 94, 0.55)';
       ctx.fillText('拖拽 360° 旋转预览', 12, h - 10);

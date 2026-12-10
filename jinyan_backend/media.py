@@ -1,6 +1,7 @@
 """Validate local media and stage video in a private TOS bucket."""
 import base64
 from fractions import Fraction
+from io import BytesIO
 import json
 import math
 import os
@@ -133,6 +134,14 @@ def save_upload(store, kind, upload, *, scene=False, owner=None):
 def image_reference(path, mime):
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{data}"
+
+
+def uploaded_image_reference(upload):
+    encoded = upload.stream.read(IMAGE_LIMIT + 1)
+    if len(encoded) > IMAGE_LIMIT:
+        raise MediaError("参考图超过 8 MiB。")
+    _, mime, _ = inspect_image(BytesIO(encoded))
+    return f"data:{mime};base64,{base64.b64encode(encoded).decode('ascii')}"
 
 
 class TosStorage:

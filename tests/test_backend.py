@@ -1,6 +1,7 @@
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,7 +13,9 @@ import requests
 from PIL import Image
 
 from jinyan_backend.api import create_app
+from jinyan_backend.links import ShareResolver, resolve, share_address
 from jinyan_backend.media import MIB, MediaError, TosStorage
+from jinyan_backend.runninghub import RunningHub, WHITE_MODEL
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
 from jinyan_backend.worker import Worker
@@ -83,6 +86,171 @@ class BackendTests(unittest.TestCase):
 
     def upload(self, kind, data, name):
         return self.client.post("/api/assets", data={"kind": kind, "file": (BytesIO(data), name)})
+
+    def test_share_preview_and_job_use_same_resolved_media(self):
+        self.worker.share_resolver = ShareResolver("fixture-key")
+        share = "https://v.douyin.com/work/"
+        media = "https://example.douyinvod.com/reference.mp4"
+        with patch("jinyan_backend.links.resolve", return_value=media) as resolve:
+            parsed = self.client.post("/api/links/resolve", json={"url": f"打开抖音 {share}，看看视频。"})
+            self.assertEqual(parsed.json, {"share_url": share, "url": media})
+            self.spec["references"]["video"] = {"share_url": share}
+            job = self.submit()
+            self.worker.tick()
+            self.assertEqual(self.store.get(job)["state"], "provider_queued")
+            self.assertEqual(self.ark.receipts[0]["content"][1]["video_url"]["url"], media)
+            resolve.assert_called_once_with(share, "fixture-key")
+
+    def test_missing_or_failed_link_provider_does_not_submit_to_ark(self):
+        self.worker.share_resolver = ShareResolver("")
+        share = "https://xhslink.cn/o/abc"
+        self.spec["references"]["video"] = {"share_url": share}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 503)
+        self.assertEqual(self.client.post("/api/links/resolve", json={"url": "https://example.org/video"}).status_code, 400)
+        self.worker.share_resolver = ShareResolver("fixture-key")
+        job = self.submit()
+        with patch("jinyan_backend.links.resolve", side_effect=ValueError("解析失败")):
+            self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "failed")
+        self.assertIn("本地上传", self.store.get(job)["error"])
+        self.assertEqual(self.ark.receipts, [])
+
+    def test_douyin_parser_accepts_the_observed_mp4_cdn(self):
+        share = "https://www.iesdouyin.com/share/video/12345/"
+        media = "https://v5-dy-ov-experiment.zjcdn.com/media/file.mp4"
+        result = {"code": 200, "data": {"aweme_detail": {"video": {"play_addr_h264": {"url_list": [media]}}}}}
+        with patch("jinyan_backend.links.requests.Session") as session:
+            http = session.return_value.__enter__.return_value
+            response = http.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [json.dumps(result).encode()]
+            self.assertEqual(resolve(share, "fixture-key"), media)
+            self.assertEqual(http.get.call_args.kwargs["params"], {"share_url": share})
+
+    def test_existing_http_share_text_keeps_query_on_https(self):
+        self.assertEqual(share_address("打开 http://xhslink.cn/o/abc?from=app#tip，看看视频"),
+                         "https://xhslink.cn/o/abc?from=app")
+        with self.assertRaises(ValueError):
+            share_address("http://example.org/unknown")
+
+    def test_three_character_views_are_the_same_identity_in_payload(self):
+        refs = self.spec["references"]
+        refs.update(garment={"url": "https://media.example.org/garment.png"},
+                    character_side={"asset_id": "asset-side"})
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        refs["character"] = {"asset_id": "asset://asset-front"}
+        refs["character_three_quarter"] = {"asset_id": "asset-side"}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        refs["character_three_quarter"] = {"asset_id": "asset-angle"}
+        job = self.submit()
+        self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
+        content = self.ark.receipts[0]["content"]
+        self.assertIn("图片2、图片3、图片4均为同一位目标人物", content[0]["text"])
+        self.assertEqual([item["image_url"]["url"] for item in content[3:]],
+                         ["asset://asset-front", "asset://asset-side", "asset://asset-angle"])
+
+    def test_runninghub_white_model_archives_and_feeds_seedance_after_restart(self):
+        self.ark.ready = False
+        runninghub = Mock(spec=RunningHub, ready=True)
+        runninghub.upload_video.return_value = 'uploaded.mp4'
+        runninghub.create.return_value = '2100619095136890882'
+        runninghub.query.return_value = {'status': 'succeeded', 'content': {'video_url': 'https://cdn.runninghub.cn/model.mp4'}}
+        runninghub.download.side_effect = lambda _, destination: destination.write_bytes(self.clip)
+        self.worker.runninghub = runninghub
+        video = self.upload('video', self.clip, '源视频.mp4').json
+        payload = {'video': {'upload_id': video['id']}, 'request_id': str(uuid4()), 'title': '源视频转白模'}
+        white_url = '/api/white-model/jobs'
+        response = self.client.post(white_url, json=payload)
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertTrue(response.json['white_model'])
+        ident = response.json['id']
+        self.assertEqual(self.client.post(white_url, json=payload).json['id'], ident)
+        self.assertFalse(self.worker.tick('seedance'))
+        self.assertTrue(self.worker.tick(WHITE_MODEL))
+        runninghub.create.assert_called_once_with('uploaded.mp4')
+        restored = Worker(self.store, self.ark, None, poll_seconds=0, runninghub=runninghub)
+        restored.recover()
+        restored.tick(WHITE_MODEL)
+        restored.tick(WHITE_MODEL)
+        after = self.client.get(f'/api/jobs/{ident}').json
+        self.assertEqual(after['state'], 'succeeded')
+        self.assertEqual(after['task_id'], '2100619095136890882')
+        with self.client.get(after['download_url']) as download:
+            self.assertEqual(download.data, self.clip)
+        self.ark.ready = True
+        self.worker.storage = Mock()
+        self.worker.storage.stage.return_value = 'https://media.example.org/model.mp4'
+        self.spec['references']['video'] = {'white_job_id': ident}
+        seedance_job = self.submit()
+        self.assertFalse(self.worker.tick(WHITE_MODEL))
+        self.worker.tick('seedance')
+        self.worker.storage.stage.assert_called_once_with(self.store.output(ident), 'video/mp4')
+        self.assertEqual(self.store.get(seedance_job)['state'], 'provider_queued')
+
+    def test_runninghub_ambiguous_submission_is_not_replayed(self):
+        self.worker.runninghub = Mock(spec=RunningHub, ready=True)
+        self.worker.runninghub.create.side_effect = ArkError('连接超时', uncertain=True)
+        uploaded = self.upload('video', self.clip, '源视频.mp4').json
+        payload = {'video': {'upload_id': uploaded['id']}, 'request_id': str(uuid4())}
+        job = self.client.post('/api/white-model/jobs', json=payload).json
+        self.assertTrue(self.worker.tick(WHITE_MODEL))
+        self.assertEqual(self.store.get(job['id'])['state'], 'submit_unknown')
+        self.worker.recover()
+        self.assertFalse(self.worker.tick(WHITE_MODEL))
+        self.worker.runninghub.create.assert_called_once()
+        invalid = self.client.post('/api/white-model/jobs', json={**payload, 'video': {'url': 'https://media.example.org/a.mp4'}})
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_runninghub_wire_uses_existing_mira_application_and_input_field(self):
+        http = Mock()
+        with patch.dict('os.environ', {'JINYAN_RUNNINGHUB_WHITE_APP_ID': '2100619095136890881',
+                                      'JINYAN_RUNNINGHUB_WHITE_NODE_ID': '85', 'JINYAN_RUNNINGHUB_WHITE_VIDEO_FIELD': 'file'}):
+            client = RunningHub('fixture-key', http=http)
+        response = http.post.return_value
+        response.status_code = 200
+        response.json.side_effect = [
+            {'code': 0, 'data': {'fileName': 'runninghub/input.mp4'}},
+            {'taskId': '2100619095136890882'},
+            {'taskId': '2100619095136890882', 'status': 'SUCCESS', 'results': [
+                {'url': 'https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/poster.png'},
+                {'url': 'https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/white.mp4'}]},
+        ]
+        path = Path(self.temp.name) / 'fixture.mp4'
+        path.write_bytes(self.clip)
+        uploaded = client.upload_video(path, 'video/mp4')
+        self.assertTrue(http.post.call_args.args[0].endswith('/media/upload/binary'))
+        self.assertIn(b'name="file"', b''.join(http.post.call_args.kwargs['data']))
+        task_id = client.create(uploaded)
+        self.assertTrue(http.post.call_args.args[0].endswith('/run/ai-app/2100619095136890881'))
+        self.assertEqual(http.post.call_args.kwargs['json']['nodeInfoList'], [
+            {'nodeId': '85', 'fieldName': 'file', 'fieldValue': 'runninghub/input.mp4', 'description': 'file'}])
+        result = client.query(task_id)
+        self.assertTrue(http.post.call_args.args[0].endswith('/query'))
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertTrue(result['content']['video_url'].endswith('/white.mp4'))
+
+    def test_image_preparation_sends_correct_inputs_and_returns_image(self):
+        self.ark.key = "fixture-key"
+        with patch.dict("os.environ", {"JINYAN_SEEDREAM_MODEL": "fixture-seedream"}):
+            client = create_app(self.worker).test_client()
+        provider_reply = {"data": [{"b64_json": b64encode(self.image).decode()}]}
+        with patch.object(Ark, "request", return_value=provider_reply) as send:
+            for action in ("flat-lay", "try-on", "scene-cleanup"):
+                form = {"file": (BytesIO(self.image), "reference.png")}
+                if action == "try-on":
+                    form.update(body=(BytesIO(self.image), "body.png"), height="170", weight="54")
+                reply = client.post(f"/api/images/prepare/{action}", data=form)
+                self.assertEqual(reply.status_code, 200, reply.json)
+                self.assertEqual(Image.open(BytesIO(reply.data)).format, "JPEG")
+                method, route, payload = send.call_args.args
+                self.assertEqual((method, route, payload["model"]), ("POST", "/images/generations", "fixture-seedream"))
+                if action == "try-on":
+                    self.assertEqual(len(payload["image"]), 2)
+                    self.assertIn("170 cm、体重 54 kg", payload["prompt"])
+                else:
+                    self.assertTrue(payload["image"].startswith("data:image/png;base64,"))
+            self.assertEqual(send.call_count, 3)
 
     def test_workspace_routes_and_filtered_history(self):
         for url in ("/", "/trending", "/atlas", "/history", "/scenes", "/people"):
@@ -215,41 +383,82 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(header, "data:image/png;base64")
         self.assertEqual(b64decode(encoded), self.image)
 
-    def test_pose_requires_an_uploaded_image(self):
-        video = self.upload("video", self.clip, "不是图片.mp4")
-        self.assertEqual(video.status_code, 201, video.json)
-        for ref, error in (
-            ({"url": "https://media.example.org/pose.png"}, "请上传图片"),
-            ({"upload_id": video.json["id"]}, "类型不匹配"),
-        ):
-            with self.subTest(ref=ref):
-                self.spec["references"]["pose"] = ref
-                response = self.client.post("/api/jobs", json=self.spec)
-                self.assertEqual(response.status_code, 400, response.json)
-                self.assertIn(error, response.json["error"])
-        self.assertFalse(self.ark.receipts)
-
-    def test_atlas_portrait_reaches_provider_using_the_original_image(self):
-        self.spec["character"] = ""
-        self.spec["references"]["portrait"] = {"atlas_id": "f71f980dde3"}
+    def test_dynamic_start_and_end_images_keep_the_reference_video(self):
+        end = BytesIO()
+        Image.new("RGB", (320, 400), "blue").save(end, "PNG")
+        start_upload = self.upload("image", self.image, "起始.png")
+        end_upload = self.upload("image", end.getvalue(), "结束.png")
+        self.spec["pose"] = ""
+        self.spec["references"].update({
+            "pose": {"upload_id": start_upload.json["id"]},
+            "pose_end": {"upload_id": end_upload.json["id"]},
+        })
         job = self.submit()
         self.worker.tick()
         content = self.ark.receipts[0]["content"]
         self.assertEqual(self.store.get(job)["state"], "provider_queued")
-        self.assertIn("图片1仅参考虚构人物的面部特征和发型", content[0]["text"])
-        self.assertEqual(content[-1]["role"], "reference_image")
-        self.assertEqual(content[-1]["image_url"]["url"],
-                         "https://ai-portrait-gallery.pages.dev/img/full/f71f980dde3.png")
+        self.assertEqual([item["role"] for item in content[1:]], ["reference_video", "reference_image", "reference_image"])
+        self.assertIn("图片1仅用于开场", content[0]["text"])
+        self.assertIn("图片2仅用于结束", content[0]["text"])
+        images = [b64decode(item["image_url"]["url"].split(",", 1)[1]) for item in content[2:]]
+        self.assertEqual(images, [self.image, end.getvalue()])
 
-    def test_atlas_portrait_rejects_untrusted_sources_and_mixed_character_inputs(self):
-        refs = self.spec["references"]
-        for reference in ({"url": "https://media.example.org/person.png"}, {"atlas_id": "../portrait"}):
-            refs["portrait"] = reference
-            with self.subTest(reference=reference):
-                self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
-        refs["portrait"] = {"atlas_id": "f71f980dde3"}
-        refs["character"] = {"asset_id": "asset-portrait001"}
-        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+    def test_end_pose_image_can_use_a_builtin_opening_description(self):
+        end = self.upload("image", self.image, "结束.png")
+        self.spec["pose"] = "起始姿势为转身"
+        self.spec["references"]["pose_end"] = {"upload_id": end.json["id"]}
+        self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertIn("起始姿势为转身", content[0]["text"])
+        self.assertIn("图片1仅用于结束", content[0]["text"])
+        self.assertEqual(content[-1]["role"], "reference_image")
+
+    def test_pose_requires_an_uploaded_image(self):
+        video = self.upload("video", self.clip, "不是图片.mp4")
+        self.assertEqual(video.status_code, 201, video.json)
+        cases = (
+            ({"url": "https://media.example.org/pose.png"}, "请上传图片"),
+            ({"upload_id": video.json["id"]}, "类型不匹配"),
+        )
+        for field in ("pose", "pose_end"):
+            for ref, error in cases:
+                with self.subTest(field=field, ref=ref):
+                    self.spec["references"][field] = ref
+                    response = self.client.post("/api/jobs", json=self.spec)
+                    self.assertEqual(response.status_code, 400, response.json)
+                    self.assertIn(error, response.json["error"])
+            del self.spec["references"][field]
+        self.assertFalse(self.ark.receipts)
+
+    def test_atlas_portrait_description_reaches_provider_as_text(self):
+        self.spec["character"] = "短发，自然妆感"
+        job = self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
+        self.assertIn("短发，自然妆感", content[0]["text"])
+        self.assertEqual([item["type"] for item in content], ["text", "video_url"])
+
+    def test_atlas_portrait_image_requires_description_or_ark_asset(self):
+        self.spec["references"]["portrait"] = {"atlas_id": "f71f980dde3"}
+        response = self.client.post("/api/jobs", json=self.spec)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("图鉴人像请使用人物描述", response.json["error"])
+        self.assertFalse(self.ark.receipts)
+
+    def test_legacy_unsubmitted_atlas_portrait_is_not_sent_to_ark(self):
+        job = self.store.create("legacy-test", {
+            **self.spec, "character": "",
+            "references": {
+                **self.spec["references"],
+                "portrait": {"url": "https://ai-portrait-gallery.pages.dev/img/full/f71f980dde3.png"},
+            },
+        })
+        self.worker.tick()
+        updated = self.store.get(job["id"])
+        self.assertEqual(updated["state"], "failed")
+        self.assertIn("旧版图鉴人像图片", updated["error"])
         self.assertFalse(self.ark.receipts)
 
     def test_real_lifecycle_archive_and_restart(self):
@@ -463,6 +672,15 @@ class BackendTests(unittest.TestCase):
 
 
 class ArkTests(unittest.TestCase):
+    def test_privacy_rejection_explains_the_available_portrait_asset_path(self):
+        http = Mock()
+        http.request.return_value.status_code = 400
+        http.request.return_value.json.return_value = {"error": {"code": "InputImageSensitiveContentDetected.PrivacyInformation"}}
+        with self.assertRaises(ArkError) as error:
+            Ark("dummy-test-only", http=http).create({})
+        self.assertIn("方舟可信或已授权的素材 ID", str(error.exception))
+        self.assertFalse(error.exception.uncertain)
+
     def test_ark_http_status_classification_and_key_isolation(self):
         http = Mock()
         ark = Ark("dummy-test-only", http=http)

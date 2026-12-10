@@ -24,12 +24,33 @@ export async function api(path, options) {
   return data;
 }
 
-async function upload(file, kind) {
+export async function upload(file, kind) {
   const data = new FormData();
   data.append('kind', kind);
   data.append('file', file);
   const asset = await api('/api/assets', { method: 'POST', body: data });
   return { upload_id: asset.id };
+}
+
+export async function fetchAtlasImage(url, signal) {
+  const timeout = AbortSignal.timeout(20000);
+  const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  if (!response.ok) throw new Error('原图暂时无法读取，请重试。');
+  const blob = await response.blob();
+  if (!blob.size || blob.size > 8 * 1024 * 1024 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) {
+    throw new Error('原图格式或大小超出了参考图限制。');
+  }
+  return new File([blob], new URL(url).pathname.split('/').at(-1), { type: blob.type });
+}
+
+async function preparePoseImage(reference, label) {
+  if (!reference || reference.file) return reference?.file;
+  try {
+    return await fetchAtlasImage(reference.full);
+  } catch (error) {
+    const reason = error instanceof TypeError || error.name === 'TimeoutError' ? '原图加载失败，请检查网络后重试。' : error.message;
+    throw new Error(label + '：' + reason);
+  }
 }
 
 export function el(tag, className, text) {
@@ -44,7 +65,8 @@ function jobElement(job, onAction, canReconcile) {
   const header = el('div', 'run-heading');
   header.append(
     el('strong', '', job.title),
-    el('span', 'field-hint', job.model.replace('seedance-', 'Seedance ') + ' · ' + job.duration + ' 秒'),
+    el('span', 'field-hint', [job.white_model ? 'RunningHub 白模' : job.model.replace('seedance-', 'Seedance '),
+      job.duration == null ? '' : job.duration + ' 秒'].filter(Boolean).join(' · ')),
     el('span', 'job-status status-' + job.group, job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
   );
   item.append(header);
@@ -65,7 +87,7 @@ function jobElement(job, onAction, canReconcile) {
   const stamp = new Date(job.created_at * 1000).toLocaleString('zh-CN', { hour12: false });
   taskInfo.append(el('time', 'field-hint', stamp));
   const taskId = job.task_id || job.id;
-  taskInfo.append(el('small', 'field-hint', (job.task_id ? '方舟单号 ' : '本地单号 ') + taskId));
+  taskInfo.append(el('small', 'field-hint', (job.task_id ? (job.white_model ? 'RunningHub 单号 ' : '方舟单号 ') : '本地单号 ') + taskId));
   const copy = el('button', 'link-btn', '复制单号');
   copy.type = 'button';
   copy.addEventListener('click', async () => {
@@ -83,7 +105,7 @@ function jobElement(job, onAction, canReconcile) {
     queued: ['cancel', '取消未提交任务'],
     query_failed: ['resume', '恢复查询'],
     archive_failed: ['resume', '重新归档'],
-    submit_unknown: canReconcile ? ['reconcile', '关联方舟单号'] : null,
+    submit_unknown: canReconcile && !job.white_model ? ['reconcile', '核对上游单号'] : null,
   }[job.state];
   if (job.state === 'submit_unknown' && !canReconcile) {
     const link = el('a', 'link-btn', '联系管理员核对');
@@ -133,6 +155,12 @@ function jobElement(job, onAction, canReconcile) {
     const link = el('a', 'link-btn', '下载 MP4');
     link.href = job.download_url;
     actions.append(preview, link);
+    if (job.white_model) {
+      const use = el('button', 'btn-secondary', '用作参考视频');
+      use.type = 'button';
+      use.addEventListener('click', () => window.dispatchEvent(new CustomEvent('white-model-reference', { detail: job })));
+      actions.append(use);
+    }
     item.append(actions);
   }
   return item;
@@ -350,9 +378,9 @@ export function mountGeneration(readForm) {
   }
 
   async function makeRequest() {
-    const { spec, video, garment, scene, sceneId, characterId, portraitId, poseImage } = readForm();
+    const { spec, video, garment, scene, sceneId, characterReferences, poseImage, endPoseImage } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
-    if (video.file && !config.local_video_ready) {
+    if ((video.file || video.white_job_id) && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
     }
     const key = quoteKey(spec.model, spec.duration);
@@ -360,15 +388,22 @@ export function mountGeneration(readForm) {
     if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
     if (config.managed && !priceQuote.allowed) throw new Error('可用积分不足，请查看账户余额。');
     const pointsRate = config.managed ? { points_rate_revision: priceQuote.rate_revision } : {};
+    if (video.share_url && !config.share_links_ready) {
+      throw new Error('分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。');
+    }
+    const [startFile, endFile] = await Promise.all([
+      preparePoseImage(poseImage, '起始姿势图'),
+      preparePoseImage(endPoseImage, '结束姿势图'),
+    ]);
     const references = {
       video: video.file ? await upload(video.file, 'video') : video,
     };
     if (garment) references.garment = await upload(garment, 'image');
     if (scene) references.scene = await upload(scene, 'image');
     else if (sceneId) references.scene = { upload_id: sceneId };
-    if (characterId) references.character = { asset_id: characterId };
-    else if (portraitId) references.portrait = { atlas_id: portraitId };
-    if (poseImage) references.pose = await upload(poseImage, 'image');
+    for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
+    if (startFile) references.pose = await upload(startFile, 'image');
+    if (endFile) references.pose_end = await upload(endFile, 'image');
     return { ...spec, ...pointsRate, references, request_id: crypto.randomUUID() };
   }
 

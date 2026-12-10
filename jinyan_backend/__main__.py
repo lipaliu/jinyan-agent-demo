@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from threading import Event, Thread
+from time import monotonic
 
 from waitress import create_server
 from werkzeug.serving import make_server
@@ -17,6 +18,7 @@ from .api import create_app
 from .console import restore_connections
 from .database import DB_FILENAME, backup_database, check_database, restore_database
 from .media import TosStorage
+from .runninghub import WHITE_MODEL
 from .seedance import Ark, ArkError
 from .store import Store
 from .worker import Worker
@@ -100,10 +102,11 @@ def main():
         except sqlite3.OperationalError:
             parser.error("该数据目录已有金颜后端在使用。")
         stop = Event()
-        thread = Thread(target=worker.run, args=(stop,), name="jinyan-worker", daemon=True)
+        threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": channel},
+                          name=f"jinyan-{channel}", daemon=True) for channel in ("seedance", WHITE_MODEL)]
         if not args.local_demo:
             restore_connections(worker)
-        app = create_app(worker, worker_alive=thread.is_alive, accounts=not args.local_demo,
+        app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads), accounts=not args.local_demo,
                          secure_cookie=args.secure_session)
         if args.production:
             server = create_server(
@@ -120,7 +123,8 @@ def main():
 
         signal.signal(signal.SIGTERM, shutdown)
         worker.recover()
-        thread.start()
+        for thread in threads:
+            thread.start()
         print(f"金颜 Agent 已运行在 http://127.0.0.1:{args.port}/", flush=True)
         try:
             serve()
@@ -129,7 +133,9 @@ def main():
         finally:
             stop.set()
             close()
-            thread.join(timeout=38)
+            deadline = monotonic() + 38
+            for thread in threads:
+                thread.join(timeout=max(0, deadline - monotonic()))
     return 0
 
 

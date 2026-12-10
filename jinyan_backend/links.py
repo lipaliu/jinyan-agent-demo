@@ -1,6 +1,9 @@
 """Resolve supported public share links through the configured provider."""
 import json
 import re
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
 from urllib.parse import urlsplit
 import requests
 
@@ -8,17 +11,18 @@ from .seedance import public_https
 
 
 SOURCES = {
-    "douyin": (("douyin.com",), "/api/v1/douyin/app/v3/fetch_one_video_by_share_url", "share_url"),
-    "xiaohongshu": (("xiaohongshu.com", "xhslink.com"), "/api/v1/xiaohongshu/app_v2/get_video_note_detail", "share_text"),
+    "douyin": (("douyin.com", "iesdouyin.com"), "/api/v1/douyin/app/v3/fetch_one_video_by_share_url", "share_url"),
+    "xiaohongshu": (("xiaohongshu.com", "xhslink.com", "xhslink.cn"), "/api/v1/xiaohongshu/app_v2/get_video_note_detail", "share_text"),
     "kuaishou": (("kuaishou.com", "gifshow.com"), "/api/v1/kuaishou/web/fetch_one_video_by_url", "url"),
 }
-MEDIA_HOSTS = ("douyinvod.com", "bytecdn.cn", "bytecdn.com", "volccdn.com", "pstatp.com",
-               "xhscdn.com", "kwimgs.com", "kwaicdn.com", "ksapisrv.com", "yximgs.com")
-VIDEO_KEYS = ("play_addr", "playAddr", "play_addr_h264", "play_url", "playUrl", "masterUrl", "backupUrls",
-              "download_addr", "videoUrl", "video_url", "videoPlayUrl", "main_url", "master_url", "photoUrl", "mp4Url")
-WRAPPERS = ("data", "result", "aweme_detail", "aweme_details", "item_detail", "item", "note", "note_info",
-            "note_card", "noteCard", "note_detail", "data_list", "note_list", "photo", "video", "video_info",
-            "video_info_v2", "videoInfo", "stream", "media", "h264", "h265", "main")
+MEDIA_HOSTS = ("douyinvod.com", "douyin.com", "zjcdn.com", "bytecdn.cn", "bytecdn.com", "volccdn.com", "pstatp.com",
+               "xhscdn.com", "xiaohongshu.com", "kwimgs.com", "kwaicdn.com", "gifshow.com", "ksapisrv.com")
+VIDEO_KEYS = ("play_addr_h264", "play_addr", "play_url", "playUrl", "master_url", "masterUrl", "mp4Url", "backupUrls",
+              "download_addr", "videoUrl", "video_url", "videoPlayUrl", "main_url")
+
+
+class LinkError(ValueError):
+    pass
 
 
 def under(host, domains):
@@ -31,6 +35,53 @@ def source(url):
         if under(host, domains):
             return route, param
     raise ValueError("当前支持抖音、小红书和快手的公开作品分享链接。其他平台请使用视频文件。")
+
+
+def share_address(text):
+    """Extract one supported HTTPS URL from a platform share message."""
+    addresses = set()
+    for value in re.findall(r'https?://[^\s<>"，。！？【】（）]+', text):
+        value = value.rstrip('),.!?，。】）').split('#', 1)[0]
+        if value.startswith('http://'):
+            value = 'https://' + value[7:]
+        try:
+            source(value)
+        except ValueError:
+            continue
+        addresses.add(value)
+    if len(addresses) != 1:
+        raise ValueError("请粘贴一条抖音、小红书或快手的公开作品分享链接。")
+    return addresses.pop()
+
+
+class ShareResolver:
+    def __init__(self, key):
+        self._key = key
+        self._cache = OrderedDict()
+        self._lock = Lock()
+
+    @property
+    def ready(self):
+        return bool(self._key)
+
+    def __call__(self, url):
+        if not self.ready:
+            raise LinkError("分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。")
+        with self._lock:
+            cached = self._cache.get(url)
+            if cached and monotonic() < cached[0]:
+                self._cache.move_to_end(url)
+                return cached[1]
+        try:
+            media = resolve(url, self._key)
+        except ValueError as error:
+            raise LinkError(str(error) + " 可改用本地上传。") from None
+        with self._lock:
+            self._cache[url] = (monotonic() + 60, media)
+            self._cache.move_to_end(url)
+            if len(self._cache) > 64:
+                self._cache.popitem(last=False)
+        return media
 
 
 def values(value):
@@ -50,8 +101,9 @@ def candidate_urls(value, depth=0):
     if isinstance(value, dict):
         for field in VIDEO_KEYS:
             yield from values(value.get(field))
-        for field in WRAPPERS:
-            yield from candidate_urls(value.get(field), depth + 1)
+        for field, child in value.items():
+            if field not in VIDEO_KEYS:
+                yield from candidate_urls(child, depth + 1)
     elif isinstance(value, list):
         for child in value[:40]:
             yield from candidate_urls(child, depth + 1)
@@ -79,15 +131,9 @@ def resolve(url, api_key):
         raise ValueError("链接解析服务暂不可用，请稍后重试。") from None
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError("链接解析服务返回了无法识别的数据。") from None
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(payload, dict) or str(payload.get("code", 200)) not in ("0", "200"):
-        raise ValueError("平台未返回公开的作品数据，请核对分享链接。")
-    if "/douyin/" in path and isinstance(data, dict) and isinstance(data.get("aweme_detail"), dict):
-        post = data["aweme_detail"]
-        match = re.search(r"/video/([0-9]+)", urlsplit(url).path)
-        if match and str(post.get("aweme_id") or post.get("item_id") or "") != match[1]:
-            raise ValueError("返回的抖音作品与分享链接不匹配。")
-        data = post.get("video")
+    if not isinstance(payload, dict) or str(payload.get("code")) not in {"0", "200"}:
+        raise ValueError("TikHub 未返回可用的作品数据，请检查链接和作品状态。")
+    data = payload.get("data")
     for candidate in candidate_urls(data):
         try:
             host = public_https(candidate).hostname.lower()

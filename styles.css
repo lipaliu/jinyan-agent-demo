@@ -430,6 +430,14 @@ details.mira-details > summary:hover {
   color: #82718f;
 }
 
+#poseStateText {
+  min-width: 0;
+  max-width: 70%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .details-body {
   padding: 14px 16px 16px;
   border-top: 1px solid #f0ecf4;
@@ -591,10 +599,75 @@ details.mira-details > summary:hover {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
-.pose-image-reference {
+.pose-endpoints {
   display: grid;
-  gap: 8px;
-  margin-bottom: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 10px;
+}
+
+.pose-endpoint {
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  min-width: 0;
+}
+
+.pose-endpoint:has(.pose-target[aria-pressed="true"]) {
+  border-color: #9a83ab;
+  background: #f8f4fb;
+}
+
+.pose-target {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pose-target-preview,
+.pose-target-preview img,
+.pose-target-sketch svg {
+  display: block;
+  width: 54px;
+  height: 66px;
+}
+
+.pose-target-preview {
+  border-radius: 7px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.pose-target-preview img {
+  object-fit: contain;
+}
+
+.pose-target-sketch svg {
+  padding: 8px;
+}
+
+.pose-target-name {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pose-clear {
+  flex-shrink: 0;
+  margin-inline: 6px;
 }
 
 .pose-image-actions {
@@ -602,24 +675,29 @@ details.mira-details > summary:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  margin-top: 8px;
 }
 
-.pose-image-actions a {
-  text-decoration: none;
-}
-
-.pose-image-reference p {
+.pose-image-actions p {
   margin: 0;
-  overflow-wrap: anywhere;
 }
 
-#poseImagePreview {
-  justify-self: start;
-  max-width: 100%;
-  max-height: 230px;
-  border: 1px solid #e6dfed;
-  border-radius: 12px;
-  object-fit: contain;
+.pose-image-actions p:empty {
+  display: none;
+}
+
+.builtin-pose-picker {
+  margin-top: 14px;
+}
+
+.builtin-pose-picker > summary {
+  cursor: pointer;
+}
+
+#timelineSlider {
+  flex: 1;
+  min-width: 110px;
+  accent-color: #8e789f;
 }
 
 .pose-layout {
@@ -627,6 +705,10 @@ details.mira-details > summary:hover {
   grid-template-columns: 180px minmax(0, 1fr);
   gap: 14px;
   align-items: start;
+}
+
+.pose-layout:has(canvas[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 #posePreviewCanvas {
@@ -967,8 +1049,7 @@ details.mira-details > summary:hover {
 .atlas-switch,
 .atlas-filters,
 .atlas-info,
-.atlas-pagination,
-.atlas-angles {
+.atlas-pagination {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -989,7 +1070,7 @@ details.mira-details > summary:hover {
 }
 
 .atlas-switch a[aria-current],
-.atlas-angles button[aria-pressed="true"] {
+.atlas-pose-actions button[aria-pressed="true"] {
   color: #fff;
   background: #685377;
   border-color: #685377;
@@ -1008,7 +1089,7 @@ details.mira-details > summary:hover {
   flex: 1 1 88px;
 }
 
-.atlas-toolbar .atlas-flat {
+.workspace-toolbar.atlas-toolbar .atlas-flat {
   display: flex;
   align-items: center;
   min-height: 32px;
@@ -1028,6 +1109,19 @@ details.mira-details > summary:hover {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 146px), 1fr));
   gap: 14px;
   scroll-margin-top: 70px;
+}
+
+.atlas-inline {
+  margin-top: 14px;
+}
+
+.atlas-inline .atlas-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 116px), 1fr));
+  gap: 8px;
+}
+
+.atlas-inline .atlas-card img {
+  aspect-ratio: 1;
 }
 
 .atlas-card {
@@ -1055,6 +1149,51 @@ details.mira-details > summary:hover {
   aspect-ratio: 3 / 4;
   object-fit: contain;
   background: #f4f0f6;
+}
+
+.atlas-pose-card {
+  cursor: default;
+}
+
+.atlas-pose-thumbnail {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.atlas-pose-thumbnail:focus-visible {
+  outline-offset: -3px;
+}
+
+.atlas-pose-card strong {
+  font-size: 12px;
+}
+
+.atlas-pose-card .atlas-pose-angle,
+.atlas-pose-actions {
+  width: calc(100% - 16px);
+  margin-inline: 8px;
+}
+
+.atlas-pose-angle {
+  margin-top: auto;
+  padding: 3px 4px;
+  font-size: 11px;
+}
+
+.atlas-pose-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.atlas-pose-actions button {
+  padding: 4px 1px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .atlas-grid[data-kind="costume"] img {
@@ -1299,4 +1438,36 @@ img.lib-swatch {
   .pose-layout {
     grid-template-columns: 1fr;
   }
+}
+.portrait-fields {
+  display: grid;
+  gap: 8px;
+}
+
+.portrait-fields label {
+  display: grid;
+  gap: 4px;
+}
+
+.white-model-controls {
+  margin: 8px 0;
+}
+
+.white-model-controls video {
+  display: block;
+  max-width: 180px;
+  margin-bottom: 8px;
+}
+
+.image-preparation-body {
+  width: min(540px, 82vw);
+  padding: 18px;
+}
+
+#imagePreparationPreview {
+  max-width: 100%;
+  max-height: 56vh;
+  margin: 8px auto;
+  display: block;
+  object-fit: contain;
 }
