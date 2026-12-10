@@ -29,6 +29,20 @@ jobs:
       - name: Check browser modules
         run: |
           for file in *.js; do node --input-type=module --check < "$file"; done
+      - name: Exercise the workbench in Chromium
+        run: |
+          npm install --global @playwright/cli@0.1.24
+          playwright-cli install-browser chromium
+          python tools/smoke_server.py --port 18857 --data-dir "${RUNNER_TEMP}/jinyan-smoke" &
+          server=$!
+          trap 'playwright-cli -s=ci close || true; kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:18857/api/ready >/dev/null; then break; fi
+            sleep 1
+          done
+          python tools/release.py smoke http://127.0.0.1:18857
+          playwright-cli -s=ci open http://127.0.0.1:18857/login --browser=chromium
+          playwright-cli -s=ci run-code --filename tools/browser-smoke.js
       - name: Package the verified candidate
         run: python tools/release.py build "${RUNNER_TEMP}/jinyan-release.zip"
       - uses: actions/upload-artifact@v4

@@ -122,6 +122,48 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.creator.post(f"/api/jobs/{job_id}/reconcile", json={}).status_code, 403)
         self.assertEqual(self.admin.get("/api/admin/jobs").json["items"][0]["owner"], "creator-one")
         self.assertEqual(self.admin.get("/api/jobs").json["jobs"], [])
+
+    def test_receipt_and_batch_status_are_scoped_to_the_request_owner(self):
+        spec = self.spec()
+        job = self.creator.post("/api/jobs", json=spec).json
+        receipt = "/api/jobs/receipts/" + spec["request_id"]
+        status = "/api/jobs/status?id=" + job["id"]
+        self.assertEqual(self.creator.get(receipt).json["id"], job["id"])
+        self.assertEqual(self.creator.get(status).json["jobs"][0]["id"], job["id"])
+        self.assertEqual(self.second.get(receipt).status_code, 404)
+        self.assertEqual(self.second.get(status).json["jobs"], [])
+        self.assertEqual(self.admin.get(receipt).status_code, 404)
+        self.assertEqual(self.creator.get("/api/jobs/status?id=bad").status_code, 400)
+
+    def test_scene_pagination_and_folder_archive_respect_ownership_and_revisions(self):
+        route = "/api/scenes/folders"
+        parent = self.creator.post(route, json={"name": "外景"}).json
+        child = self.creator.post(route, json={"name": "棚拍", "parent_id": parent["id"]}).json
+        path = f"{route}/{parent['id']}"
+        changes = {"name": "外景拍摄", "revision": 0, "parent_id": None, "archived": False}
+        self.assertEqual(self.creator.put(path, json={**changes, "parent_id": child["id"]}).status_code, 400)
+        self.assertEqual(self.creator.put(path, json={**changes, "archived": True}).status_code, 400)
+        self.assertEqual(self.second.put(path, json=changes).status_code, 404)
+        self.assertEqual(self.creator.put(path, json=changes).json["revision"], 1)
+        self.assertEqual(self.creator.put(path, json=changes).status_code, 409)
+        for amount in range(41):
+            self.store.add_asset({
+                "id": uuid4().hex, "kind": "image", "name": f"布景 {amount:02}.png",
+                "filename": f"scene-{amount}.png", "mime": "image/png", "size": 1, "metadata": {},
+            }, scene=True, owner=self.user["id"], scene_folder=child["id"])
+        page = f"/api/scenes?view=page&folder={child['id']}&q=布景"
+        actual = self.creator.get(page).json
+        self.assertEqual(len(actual["items"]), 40)
+        self.assertEqual(actual["next_offset"], 40)
+        self.assertEqual(len(self.creator.get(page + "&offset=40").json["items"]), 1)
+        self.assertEqual(self.second.get(page).status_code, 404)
+        leaf = self.creator.post(route, json={"name": "待归档"}).json
+        leaf_route = f"{route}/{leaf['id']}"
+        archived = self.creator.put(leaf_route, json={**leaf, "archived": True}).json
+        self.assertTrue(archived["archived"])
+        self.assertNotIn(leaf["id"], [folder["id"] for folder in self.creator.get("/api/scenes").json["folders"]])
+        restored = self.creator.put(leaf_route, json={**archived, "archived": False}).json
+        self.assertFalse(restored["archived"])
         actor = self.admin.get("/api/account/session").json["user"]["id"]
         response = self.admin.patch("/api/admin/users/" + actor, json={"role": "user", "enabled": True})
         self.assertEqual(response.status_code, 409)

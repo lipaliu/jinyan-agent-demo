@@ -11,6 +11,7 @@ export function mountSceneLibrary(onUse) {
   const search = byId('sceneSearch');
   const searchScope = byId('sceneSearchScope');
   const sort = byId('sceneSort');
+  const more = byId('sceneMore');
   const message = byId('sceneMessage');
   const preview = byId('scenePreviewDialog');
   const previewImage = byId('scenePreviewImage');
@@ -25,17 +26,26 @@ export function mountSceneLibrary(onUse) {
   const layoutButtons = [...document.querySelectorAll('[data-scene-layout]')];
   let items = [];
   let folders = new Map();
+  let archived = [];
   let scope = 'owned';
   let folderId = null;
   let activeScene = null;
   let loading = false;
   let loaded = false;
+  let offset = null;
+  let version = 0;
+  let searchTimer;
+  let folderMode = 'create';
   let layout = 'grid';
   try { if (localStorage.getItem(layoutKey) === 'list') layout = 'list'; } catch { /* Storage can be unavailable. */ }
 
   function pathTo(id) {
     const path = [];
-    for (let folder = folders.get(id); folder; folder = folders.get(folder.parent_id)) path.unshift(folder);
+    const seen = new Set();
+    for (let folder = folders.get(id); folder && !seen.has(folder.id); folder = folders.get(folder.parent_id)) {
+      seen.add(folder.id);
+      path.unshift(folder);
+    }
     return path;
   }
 
@@ -51,7 +61,7 @@ export function mountSceneLibrary(onUse) {
   function enterFolder(id) {
     folderId = id;
     search.value = '';
-    render();
+    void open();
   }
 
   function renderBreadcrumb() {
@@ -121,9 +131,7 @@ export function mountSceneLibrary(onUse) {
     const matches = (...fields) => !query || fields.some((value) => value?.toLowerCase().includes(query));
     const activeFolders = presetsOnly ? [] : [...folders.values()].filter((folder) =>
       (acrossFolders || folder.parent_id === folderId) && matches(folder.name));
-    const available = presetsOnly ? [] : items.filter((item) =>
-      (scope !== 'owned' || item.editable) &&
-      (acrossFolders || item.folder_id === folderId) && matches(item.name, item.description));
+    const available = presetsOnly ? [] : items;
     const presets = (presetsOnly || (scope === 'all' && (!folderId || acrossFolders)))
       ? INITIAL_SCENES.filter((item) => matches(item.name, item.lighting)) : [];
     activeFolders.sort((a, b) => compareName(a.name, b.name));
@@ -133,10 +141,12 @@ export function mountSceneLibrary(onUse) {
     scopeButtons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.sceneScope === scope)));
     layoutButtons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.sceneLayout === layout)));
     byId('sceneLibraryActions').hidden = presetsOnly;
+    byId('sceneManageFolder').hidden = !folderId;
+    byId('sceneArchivedFolders').hidden = !archived.length;
     searchScope.disabled = presetsOnly;
     renderBreadcrumb();
     const count = byId('sceneCount');
-    count.textContent = loading && !loaded ? '' : (activeFolders.length ? activeFolders.length + ' 个文件夹 · ' : '') + scenes.length + ' 项场景';
+    count.textContent = loading && !loaded ? '' : (activeFolders.length ? activeFolders.length + ' 个文件夹 · ' : '') + '已显示 ' + scenes.length + ' 项场景';
     grid.dataset.layout = layout;
     const cards = [...activeFolders.map(folderCard), ...scenes.map((item) => sceneCard(item, acrossFolders))];
     const empty = loading && !loaded ? '正在加载场景库…' : query ? '没有匹配的场景或文件夹。' : '这个目录还没有场景图。';
@@ -151,23 +161,53 @@ export function mountSceneLibrary(onUse) {
       placeholder.append(browse, upload);
     }
     grid.replaceChildren(...(cards.length ? cards : [placeholder]));
+    more.hidden = presetsOnly || offset === null;
+    more.disabled = loading;
   }
 
-  async function open() {
-    if (loading) return;
+  async function open(append = false) {
+    clearTimeout(searchTimer);
+    if (append && (loading || offset === null)) return;
+    const requestVersion = ++version;
+    if (!append) {
+      items = [];
+      offset = null;
+      loaded = false;
+    }
+    if (scope === 'preset') {
+      loading = false;
+      loaded = true;
+      render();
+      return;
+    }
     loading = true;
     render();
     try {
-      const data = await api('/api/scenes');
-      items = data.items;
-      folders = new Map(data.folders.map((folder) => [folder.id, folder]));
+      const query = search.value.trim();
+      const params = new URLSearchParams({
+        view: 'page', scope, q: query, sort: sort.value,
+        all_folders: query && searchScope.value === 'all' ? '1' : '0',
+      });
+      if (folderId) params.set('folder', folderId);
+      if (append) params.set('offset', offset);
+      const data = await api('/api/scenes?' + params);
+      if (requestVersion !== version) return;
+      items = append ? [...new Map([...items, ...data.items].map(item => [item.id, item])).values()] : data.items;
+      offset = data.next_offset;
+      folders = new Map(data.folders.filter(folder => !folder.archived).map(folder => [folder.id, folder]));
+      archived = data.folders.filter(folder => folder.archived);
       loaded = true;
       if (message.classList.contains('warn')) notice('');
     } catch (error) {
-      notice(error.message, true);
+      if (requestVersion === version) {
+        if (error.status === 404 && folderId) enterFolder(null);
+        else notice(error.message, true);
+      }
     } finally {
-      loading = false;
-      render();
+      if (requestVersion === version) {
+        loading = false;
+        render();
+      }
     }
   }
 
@@ -239,8 +279,7 @@ export function mountSceneLibrary(onUse) {
         folder_id: byId('sceneEditFolder').value || null,
         revision: scene.revision,
       });
-      items = items.map((item) => item.id === updated.id ? updated : item);
-      render();
+      void open();
       if (preview.open && activeScene?.id === updated.id) showScene(updated);
     } catch (error) {
       byId('sceneEditMessage').textContent = error.message;
@@ -249,30 +288,64 @@ export function mountSceneLibrary(onUse) {
     }
   });
 
-  byId('sceneNewFolder').addEventListener('click', () => {
+  const parentPicker = byId('sceneFolderParent');
+  const restorePicker = byId('sceneFolderRestore');
+  const archiveButton = byId('sceneArchiveFolder');
+  function parentOptions(folder) {
+    const options = [...folders.keys()].filter(id => !pathTo(id).some(entry => entry.id === folder?.id))
+      .map(id => new Option(folderName(id), id));
+    parentPicker.replaceChildren(new Option('根目录', ''), ...options);
+    parentPicker.value = folders.has(folder?.parent_id) ? folder.parent_id : '';
+    byId('sceneFolderName').value = folder?.name || '';
+  }
+  function openFolderDialog(mode) {
+    folderMode = mode;
     folderForm.reset();
+    byId('sceneFolderTitle').textContent = { create: '新建文件夹', edit: '管理文件夹', restore: '恢复归档文件夹' }[mode];
+    createFolder.textContent = { create: '创建', edit: '保存', restore: '恢复' }[mode];
+    byId('sceneFolderParentLabel').hidden = mode === 'create';
+    byId('sceneFolderRestoreLabel').hidden = mode !== 'restore';
+    archiveButton.hidden = mode !== 'edit';
+    if (mode === 'restore') {
+      restorePicker.replaceChildren(...archived.map(folder => new Option(folder.name, folder.id)));
+    }
+    parentOptions(mode === 'edit' ? folders.get(folderId) : mode === 'restore' ? archived[0] : null);
     byId('sceneFolderMessage').textContent = '';
     folderDialog.showModal();
-  });
+  }
+  byId('sceneNewFolder').addEventListener('click', () => openFolderDialog('create'));
+  byId('sceneManageFolder').addEventListener('click', () => openFolderDialog('edit'));
+  byId('sceneArchivedFolders').addEventListener('click', () => openFolderDialog('restore'));
+  restorePicker.addEventListener('change', () => parentOptions(archived.find(folder => folder.id === restorePicker.value)));
   byId('sceneCancelFolder').addEventListener('click', () => folderDialog.close());
-  folderForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
+  async function saveFolder(archive = false) {
     if (createFolder.disabled) return;
     createFolder.disabled = true;
+    archiveButton.disabled = true;
     byId('sceneFolderMessage').textContent = '';
     try {
-      const folder = await requestJSON('/api/scenes/folders', 'POST', {
-        name: byId('sceneFolderName').value, parent_id: folderId,
-      });
+      const name = byId('sceneFolderName').value;
+      const current = folderMode === 'edit' ? folders.get(folderId) : archived.find(folder => folder.id === restorePicker.value);
+      const folder = folderMode === 'create'
+        ? await requestJSON('/api/scenes/folders', 'POST', { name, parent_id: folderId })
+        : await requestJSON('/api/scenes/folders/' + current.id, 'PUT', {
+          name, parent_id: parentPicker.value || null, revision: current.revision, archived: archive,
+        });
       folders.set(folder.id, folder);
       folderDialog.close();
-      enterFolder(folder.id);
+      enterFolder(archive ? folder.parent_id : folder.id);
     } catch (error) {
       byId('sceneFolderMessage').textContent = error.message;
     } finally {
       createFolder.disabled = false;
+      archiveButton.disabled = false;
     }
+  }
+  folderForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void saveFolder();
   });
+  archiveButton.addEventListener('click', () => void saveFolder(true));
 
   byId('librarySceneFile').addEventListener('change', async (event) => {
     const picker = event.currentTarget;
@@ -300,8 +373,8 @@ export function mountSceneLibrary(onUse) {
     }
     picker.value = '';
     picker.disabled = false;
-    items = [...uploaded.reverse(), ...items.filter((item) => uploaded.every((asset) => asset.id !== item.id))];
     if (destination === folderId) search.value = '';
+    await open();
     notice('已保存 ' + uploaded.length + ' 张。' + (failures.length ? '上传失败：' + failures.join('、') : ''), Boolean(failures.length));
     render();
   });
@@ -315,9 +388,13 @@ export function mountSceneLibrary(onUse) {
     try { localStorage.setItem(layoutKey, layout); } catch { /* Keep the choice for this page. */ }
     render();
   }));
-  search.addEventListener('input', render);
-  searchScope.addEventListener('change', render);
-  sort.addEventListener('change', render);
+  search.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(open, 200);
+  });
+  searchScope.addEventListener('change', () => open());
+  sort.addEventListener('change', () => open());
+  more.addEventListener('click', () => open(true));
 
   return { open, close: () => {
     if (preview.open) preview.close();

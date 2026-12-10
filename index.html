@@ -496,6 +496,8 @@
             <h1>场景库</h1>
             <div class="scene-actions" id="sceneLibraryActions">
               <button class="btn-secondary" type="button" id="sceneNewFolder">新建文件夹</button>
+              <button class="btn-secondary" type="button" id="sceneManageFolder" hidden>管理当前文件夹</button>
+              <button class="btn-secondary" type="button" id="sceneArchivedFolders" hidden>已归档文件夹</button>
               <label class="btn-submit scene-upload">上传场景图<input id="librarySceneFile" class="visually-hidden" type="file" multiple accept="image/png,image/jpeg,image/webp" /></label>
             </div>
           </div>
@@ -521,6 +523,7 @@
           </div>
           <p class="field-hint scene-message" id="sceneMessage" role="status"></p>
           <div class="scene-grid" id="sceneGrid"></div>
+          <button class="btn-secondary history-more" type="button" id="sceneMore" hidden>更多场景</button>
 
           <dialog class="atlas-dialog scene-preview-dialog" id="scenePreviewDialog" aria-labelledby="scenePreviewTitle">
             <div class="atlas-dialog-header">
@@ -554,7 +557,10 @@
             <div class="atlas-dialog-header"><h2 id="sceneFolderTitle">新建文件夹</h2></div>
             <form class="scene-editor" id="sceneFolderForm">
               <label>文件夹名称<input class="input" id="sceneFolderName" maxlength="80" required autofocus /></label>
+              <label id="sceneFolderParentLabel" hidden>所在目录<select class="select" id="sceneFolderParent"></select></label>
+              <label id="sceneFolderRestoreLabel" hidden>选择归档<select class="select" id="sceneFolderRestore"></select></label>
               <p class="field-hint warn scene-message" id="sceneFolderMessage" role="status"></p>
+              <button type="button" class="link-btn" id="sceneArchiveFolder" hidden>归档空文件夹</button>
               <div class="scene-actions">
                 <button class="btn-secondary" type="button" id="sceneCancelFolder">取消</button>
                 <button class="btn-submit" type="submit">创建</button>

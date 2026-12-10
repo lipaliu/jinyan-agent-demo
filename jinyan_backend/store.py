@@ -9,7 +9,10 @@ from uuid import uuid4
 from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
-from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_routing, upgrade_scenes, upgrade_wallet
+from .database import (
+    DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_routing, upgrade_scene_directory,
+    upgrade_scenes, upgrade_wallet,
+)
 from .seedance import MODELS
 
 
@@ -97,6 +100,8 @@ class Store:
             if version < 7:
                 db.execute("ALTER TABLE templates ADD COLUMN resolution TEXT")
                 db.execute("ALTER TABLE templates ADD COLUMN ratio TEXT")
+            if version < 8:
+                upgrade_scene_directory(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
@@ -296,6 +301,7 @@ class Store:
         with self.connection() as db:
             db.execute("INSERT INTO assets(id,kind,name,filename,mime,size,metadata,owner_id) VALUES (?,?,?,?,?,?,?,?)", values)
             if scene:
+                self.check_scene_folder(db, scene_folder, owner)
                 db.execute("INSERT INTO scenes (asset_id, created_at) VALUES (?, ?)", (asset["id"], time.time()))
                 if scene_folder is not None:
                     db.execute("INSERT INTO scene_details (asset_id, folder_id) VALUES (?, ?)", (asset["id"], scene_folder))
@@ -313,23 +319,35 @@ class Store:
                    ORDER BY scenes.created_at DESC, assets.id DESC""", (key, key, owner, owner)
             )]
 
-    def scene_folders(self, owner):
+    def scene_folders(self, owner, *, include_archived=False):
         with self.connection() as db:
-            return [dict(row) for row in db.execute("SELECT id,parent_id,name FROM scene_folders WHERE owner_id IS ? ORDER BY name,id", (owner,))]
+            return [dict(row) for row in db.execute(
+                """SELECT id,parent_id,name,revision,archived FROM scene_folders
+                   WHERE owner_id IS ? AND (? OR archived=0) ORDER BY name,id""", (owner, include_archived),
+            )]
 
     def scene_folder_exists(self, folder_id, owner):
         with self.connection() as db:
-            return db.execute("SELECT 1 FROM scene_folders WHERE id=? AND owner_id IS ?", (folder_id, owner)).fetchone() is not None
+            return db.execute("SELECT 1 FROM scene_folders WHERE id=? AND owner_id IS ? AND archived=0", (folder_id, owner)).fetchone() is not None
 
     def add_scene_folder(self, name, parent_id, owner):
-        folder = {"id": uuid4().hex, "parent_id": parent_id, "name": name}
+        folder = {"id": uuid4().hex, "parent_id": parent_id, "name": name, "revision": 0, "archived": False}
         try:
             with self.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.check_scene_folder(db, parent_id, owner)
                 db.execute("INSERT INTO scene_folders(id,parent_id,name,owner_id) VALUES (?,?,?,?)",
                            (folder["id"], parent_id, name, owner))
         except sqlite3.IntegrityError:
             raise RequestConflict from None
         return folder
+
+    @staticmethod
+    def check_scene_folder(db, folder_id, owner):
+        if folder_id is not None and not db.execute(
+            "SELECT 1 FROM scene_folders WHERE id=? AND owner_id IS ? AND archived=0", (folder_id, owner)
+        ).fetchone():
+            raise ValueError("目标目录不存在或已归档。")
 
     def update_scene_details(self, asset_id, *, name, description, folder_id, revision, owner):
         with self.connection() as db:
@@ -343,6 +361,7 @@ class Store:
                 return False
             if row[0] != revision:
                 raise RequestConflict
+            self.check_scene_folder(db, folder_id, owner)
             db.execute(
                 """INSERT INTO scene_details (asset_id, folder_id, name, description, revision)
                    VALUES (?, ?, ?, ?, ?)

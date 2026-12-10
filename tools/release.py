@@ -7,11 +7,13 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +48,7 @@ def bundle(revision, target):
 
 def read_manifest(raw, expected):
     manifest = json.loads(raw)
-    if manifest.get("format") != 1 or not FULL_REVISION.fullmatch(str(manifest.get("revision"))):
+    if not isinstance(manifest, dict) or manifest.get("format") != 1 or not FULL_REVISION.fullmatch(str(manifest.get("revision"))):
         raise ValueError("发布清单格式或版本无效。")
     if expected and manifest["revision"] != expected:
         raise ValueError("发布清单与指定提交不一致。")
@@ -121,6 +123,27 @@ def smoke(url, *, expected=None, white_model=False):
     return observations
 
 
+def check_host(install, data, backup, expected):
+    sys.path.insert(0, str(ROOT))
+    from jinyan_backend.database import DB_FILENAME, check_database, verify_backup
+
+    release = verify_install(install, expected)
+    database = check_database(data / DB_FILENAME)
+    if database["status"] != "ok":
+        raise ValueError("数据库版本需要升级。")
+    disks = {}
+    for name, directory in (("install", install), ("data", data)):
+        total, used, free = shutil.disk_usage(directory)
+        if free < max(5 * 2**30, total // 10):
+            raise ValueError(f"{name} 的剩余磁盘空间低于发布阈值。")
+        disks[name] = {"free": free, "total": total, "used_percent": round(100 * used / total, 2)}
+    report = {"release": release, "database": database, "disks": disks}
+    if backup:
+        snapshot, _ = verify_backup(backup, with_media=True)
+        report["verified_backup"] = snapshot
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -135,16 +158,22 @@ def main():
     check.add_argument("url")
     check.add_argument("--revision")
     check.add_argument("--white-model", action="store_true")
+    host = modes.add_parser("check-host")
+    host.add_argument("install", type=Path)
+    host.add_argument("data", type=Path)
+    host.add_argument("--backup", type=Path)
+    host.add_argument("--revision")
     args = parser.parse_args()
     commands = {
         "build": lambda: bundle(args.revision, args.target),
         "verify-bundle": lambda: verify_bundle(args.target, args.revision),
         "verify-install": lambda: verify_install(args.target, args.revision),
         "smoke": lambda: smoke(args.url, expected=args.revision, white_model=args.white_model),
+        "check-host": lambda: check_host(args.install, args.data, args.backup, args.revision),
     }
     try:
         print(encoded(commands[args.mode]()).decode(), end="")
-    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, KeyError, BadZipFile, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
 

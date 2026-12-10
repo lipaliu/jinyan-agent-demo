@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -85,6 +85,15 @@ def upgrade_account_directory(db):
                   WHERE id IN (SELECT actor FROM operations WHERE action='login')""")
     db.execute("CREATE INDEX IF NOT EXISTS sessions_user_expiry ON sessions(user_id, expires_at)")
     db.execute("CREATE INDEX IF NOT EXISTS operations_account ON operations(target,id DESC)")
+
+
+def upgrade_scene_directory(db):
+    db.execute("ALTER TABLE scene_folders ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE scene_folders ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1))")
+    db.execute("DROP INDEX scene_folder_names_by_owner")
+    db.execute("""CREATE UNIQUE INDEX scene_folder_names_by_owner
+                  ON scene_folders(COALESCE(owner_id,''), COALESCE(parent_id,''), name COLLATE NOCASE) WHERE archived=0""")
+    db.execute("CREATE INDEX scene_details_folder ON scene_details(folder_id)")
 
 
 def open_readonly(path):

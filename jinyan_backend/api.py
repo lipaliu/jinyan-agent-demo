@@ -12,6 +12,7 @@ from flask import Flask, abort, g, jsonify, redirect, request, send_file, send_f
 from werkzeug.exceptions import HTTPException
 
 from .body_profile import describe_body, read_body_profile
+from . import scenes as scene_library
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
     DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, MediaError, TosStorage,
@@ -493,8 +494,30 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     @app.get("/api/scenes")
     def scenes():
         owner = g.user["id"] if g.user else None
+        if request.args.get("view") == "page":
+            folder = scene_folder(request.args.get("folder"))
+            scope = request.args.get("scope", "owned")
+            sort = request.args.get("sort", "recent")
+            if scope not in ("owned", "all") or sort not in ("recent", "name"):
+                abort(400, "无效的场景筛选或排序方式。")
+            query = read_text(request.args.get("q", ""), 160, "场景搜索")
+            offset = request.args.get("offset", 0, type=int)
+            if not 0 <= offset < 2**31:
+                abort(400, "场景分页位置无效。")
+            items, next_offset = scene_library.page(
+                store, owner, folder=folder, all_folders=request.args.get("all_folders") == "1",
+                owned=scope == "owned", query=query, sort=sort, offset=offset,
+            )
+            return jsonify(items=[scene_view(item) for item in items], next_offset=next_offset,
+                           folders=store.scene_folders(owner, include_archived=True))
         return jsonify(items=[scene_view(item) for item in store.scene_assets(owner=owner)],
                        folders=store.scene_folders(owner))
+
+    def folder_name(value):
+        name = read_text(value, 80, "文件夹名称", required=True)
+        if any(char in name for char in "/\\") or name in (".", ".."):
+            abort(400, "文件夹名称请使用普通文字。")
+        return name
 
     @app.post("/api/scenes/folders")
     def create_scene_folder():
@@ -502,15 +525,31 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         data = request.get_json()
         if not isinstance(data, dict):
             abort(400, "请填写文件夹名称。")
-        name = read_text(data.get("name"), 80, "文件夹名称", required=True)
-        if any(char in name for char in "/\\") or name in (".", ".."):
-            abort(400, "文件夹名称请使用普通文字。")
+        name = folder_name(data.get("name"))
         parent = scene_folder(data.get("parent_id"))
         try:
             folder = store.add_scene_folder(name, parent, g.user["id"] if g.user else None)
         except RequestConflict:
             abort(409, "当前目录已有同名文件夹。")
         return jsonify(folder), 201
+
+    @app.put("/api/scenes/folders/<ident>")
+    def update_scene_folder(ident):
+        request.max_content_length = 2 * 1024
+        data = request.get_json()
+        if not isinstance(data, dict) or type(data.get("archived")) is not bool or type(data.get("revision")) is not int:
+            abort(400, "请提交有效的文件夹资料。")
+        parent = scene_folder(data.get("parent_id"))
+        try:
+            folder = scene_library.update_folder(
+                store, g.user["id"] if g.user else None, ident, name=folder_name(data.get("name")),
+                parent=parent, revision=data["revision"], archived=data["archived"],
+            )
+        except RequestConflict as error:
+            abort(409, str(error))
+        if folder is None:
+            abort(404, "未找到场景文件夹。")
+        return jsonify(folder)
 
     @app.post("/api/scenes")
     def add_scene():
