@@ -11,7 +11,7 @@ import time
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -82,6 +82,39 @@ def upgrade_queue_fairness(db):
         CREATE TABLE capacity_tracking (id INTEGER PRIMARY KEY CHECK(id=1), started_at REAL NOT NULL);
     """)
     db.execute("INSERT INTO capacity_tracking VALUES (1,?)", (time.time(),))
+
+
+def upgrade_observability(db):
+    spec = "CASE WHEN json_valid(spec) THEN spec ELSE '{}' END"
+    model = f"json_extract({spec},'$.model')"
+    resolution = f"json_extract({spec},'$.resolution')"
+    db.execute(f"""ALTER TABLE jobs ADD COLUMN capacity_model TEXT GENERATED ALWAYS AS (
+                    CASE WHEN {model} IN ('seedance-2.0','seedance-2.5','runninghub-video-white-model')
+                    THEN {model} ELSE 'unknown' END) VIRTUAL""")
+    db.execute(f"""ALTER TABLE jobs ADD COLUMN capacity_resolution TEXT GENERATED ALWAYS AS (
+                    CASE WHEN capacity_model='runninghub-video-white-model' THEN 'source'
+                         WHEN capacity_model='unknown' THEN 'unknown'
+                         WHEN {resolution} IS NULL THEN '720p'
+                         WHEN {resolution} IN ('480p','720p','1080p','4k') THEN {resolution}
+                         ELSE 'unknown' END) VIRTUAL""")
+    db.execute("ALTER TABLE video_previews ADD COLUMN source_sha256 TEXT")
+    db.execute("ALTER TABLE video_previews ADD COLUMN source_stamp TEXT")
+    db.execute("ALTER TABLE video_previews ADD COLUMN encoding_version TEXT")
+    db.execute("ALTER TABLE video_previews ADD COLUMN artifact_stamp TEXT")
+    apply_schema(db, """
+        CREATE INDEX jobs_capacity_group ON jobs(provider,capacity_model,capacity_resolution,updated_at DESC)
+            WHERE state='succeeded';
+        CREATE TABLE background_queue_history (
+            queue TEXT NOT NULL CHECK(queue IN ('preflight','preview')), bucket INTEGER NOT NULL,
+            queued INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL DEFAULT 0,
+            succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, timed_out INTEGER NOT NULL DEFAULT 0,
+            wait_ms INTEGER NOT NULL DEFAULT 0, run_ms INTEGER NOT NULL DEFAULT 0,
+            run_samples INTEGER NOT NULL DEFAULT 0, peak_queued INTEGER NOT NULL DEFAULT 0,
+            peak_running INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(queue,bucket)
+        );
+        CREATE INDEX background_queue_history_age ON background_queue_history(bucket);
+    """)
 
 
 def upgrade_wallet(db, schema):
@@ -228,7 +261,7 @@ def check_database(path):
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
             "provider_submit_gates", "image_jobs", "video_previews", "worker_status", "hold_assignments", "reference_checks",
-            "reference_preflights", "provider_rate_limits", "provider_incidents", "capacity_tracking",
+            "reference_preflights", "provider_rate_limits", "provider_incidents", "capacity_tracking", "background_queue_history",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -253,10 +286,16 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(point_orders)")
         }:
             raise ValueError("当前版本的数据库缺少积分订单冲正字段。")
-        if version == SCHEMA_VERSION and not {"queued_at", "accessed_at"} <= {
+        if version == SCHEMA_VERSION and not {
+            "queued_at", "accessed_at", "source_sha256", "source_stamp", "encoding_version", "artifact_stamp",
+        } <= {
             column[1] for column in db.execute("PRAGMA table_info(video_previews)")
         }:
             raise ValueError("当前版本的数据库缺少兼容预览队列字段。")
+        if version == SCHEMA_VERSION and not {"capacity_model", "capacity_resolution"} <= {
+            column[1] for column in db.execute("PRAGMA table_xinfo(jobs)")
+        }:
+            raise ValueError("当前版本的数据库缺少容量样本字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,

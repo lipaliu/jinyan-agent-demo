@@ -11,8 +11,8 @@ from flask import Blueprint, Response, abort, g, jsonify, request
 from . import links, wallet
 from .toapis import ToApis
 from .billing_routes import register_billing
-from .background import QUEUE_ALERT_LABELS
-from .capacity import PROVIDERS, capacity_report
+from .background import HISTORY_RANGES, QUEUE_ALERT_LABELS, queue_history
+from .capacity import PROVIDERS, capacity_cohorts, capacity_report
 from .console_fields import data, field, flag
 from .control import SettingsConflict, record_operation, safe_user
 from .database import DB_FILENAME, SCHEMA_VERSION, check_database
@@ -191,8 +191,18 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         settings = control.settings()
         with store.connection() as db:
             db.execute("BEGIN")
-            report = capacity_report(db, settings)
-        return jsonify(revision=settings["revision"], providers=report)
+            now = time.time()
+            report = capacity_report(db, settings, now)
+            cohorts = capacity_cohorts(db, now)
+        return jsonify(revision=settings["revision"], providers=report, cohorts=cohorts)
+
+    @console.get("/api/admin/background-queues/history")
+    def background_queue_history():
+        period = request.args.get("period", "24h")
+        if period not in HISTORY_RANGES:
+            abort(400, "请选择受支持的队列历史范围。")
+        with store.connection() as db:
+            return jsonify(queue_history(db, period, time.time()))
 
     @console.get("/api/admin/preview-cache")
     def preview_capacity():

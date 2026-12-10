@@ -25,6 +25,12 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('#runsStrip video')?.src.endsWith('/preview/video'));
   verify((await page.request.get(new URL(await video.getAttribute('src'), origin).href, { headers: { Range: 'bytes=0-255' } })).status() === 206,
     '兼容预览缺少 Range 服务');
+  await item.getByText('预览成片', { exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('#runsStrip video')?.getAttribute('src'));
+  const refresh = page.waitForResponse(response => response.url().includes('/preview?compat=1')
+    && response.request().method() === 'POST');
+  await item.getByText('预览成片', { exact: true }).click();
+  verify((await refresh).ok(), '重新打开时未向服务端验证预览');
   passed.push('compatible-preview');
   await item.getByText('任务详情', { exact: true }).click();
   const original = await item.locator('.run-heading strong').textContent();

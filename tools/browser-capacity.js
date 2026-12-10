@@ -23,6 +23,12 @@ async (page) => {
   await page.getByRole('heading', { name: '预检与转码队列', exact: true }).waitFor();
   await page.getByRole('row', { name: /^直链预检/ }).waitFor();
   await page.getByRole('row', { name: /^兼容预览转码/ }).waitFor();
+  await page.getByText('队列历史趋势', { exact: true }).click();
+  await page.getByText(/按 5 分钟 汇总/).waitFor();
+  await page.getByLabel('时间范围', { exact: true }).selectOption('7d');
+  await page.getByText(/按 1 小时 汇总/).waitFor();
+  await page.getByLabel('处理队列', { exact: true }).selectOption('preview');
+  await page.getByRole('columnheader', { name: '平均执行（秒）', exact: true }).waitFor();
   await page.getByRole('button', { name: '生成配置', exact: true }).click();
   await page.getByRole('heading', { name: '供应商实测与调度', exact: true }).waitFor();
   const quota = page.getByLabel('兼容预览存储配额（MiB）', { exact: true });
@@ -40,6 +46,8 @@ async (page) => {
   await relay.locator('summary').click();
   await relay.getByText('完整时序样本不足 10 单，保留现有策略。', { exact: true }).waitFor();
   await relay.getByText(/失败 0 单 · 超时 0 单/).waitFor();
+  await relay.getByRole('heading', { name: '按模型和清晰度拆分的样本', exact: true }).waitFor();
+  await relay.getByRole('row').filter({ hasText: 'Seedance 2.5' }).filter({ hasText: '480p' }).waitFor();
   await relay.getByLabel('渠道在途上限').fill('2');
   const limit = page.waitForResponse(response => response.url().endsWith('/api/admin/provider-capacity/toapis')
     && response.request().method() === 'PUT');
@@ -48,5 +56,6 @@ async (page) => {
   await page.getByText(/^ToAPIs · 生效并发 2 ·/).waitFor();
   assert(!errors.length, errors.join('; '));
   return { passed: ['queued-direct-video', 'responsive-http', 'preview-storage-quota', 'provider-policy-ui',
-    'owner-soft-quota-ui', 'background-queue-alert-settings', 'provider-failure-telemetry-ui'] };
+    'owner-soft-quota-ui', 'background-queue-alert-settings', 'provider-failure-telemetry-ui',
+    'queue-history-range', 'model-resolution-capacity-cohorts'] };
 }

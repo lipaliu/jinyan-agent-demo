@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
 import tempfile
@@ -14,7 +15,7 @@ from urllib3.exceptions import ReadTimeoutError
 from jinyan_backend.api import create_app
 from jinyan_backend.capacity import record_incident, record_rate_limit
 from jinyan_backend.database import KEY_FILENAME, backup_database, verify_backup
-from jinyan_backend.preview import VideoPreviews
+from jinyan_backend.preview import ENCODING_VERSION, VideoPreviews
 from jinyan_backend.seedance import Ark, transport_incident
 from jinyan_backend.store import Store
 from jinyan_backend.worker import Worker
@@ -59,8 +60,11 @@ class CapacityTests(unittest.TestCase):
         ignored = previews.root / "unrelated.txt"
         ignored.write_bytes(b"x")
         with self.store.connection() as db:
-            db.executemany("""INSERT INTO video_previews(job_id,state,updated_at,accessed_at) VALUES (?,'ready',?,?)""",
-                           [(old, now, now - 60), (served, now, now - 90), (middle, now, now - 30)])
+            db.executemany("""INSERT INTO video_previews(job_id,state,updated_at,accessed_at,source_sha256,source_stamp,
+                              encoding_version,artifact_stamp) VALUES (?,'ready',?,?,?,?,?,?)""",
+                           [(ident, now, now - age, sha256(b"original").hexdigest(),
+                             previews.file_stamp(self.store.output(ident)), ENCODING_VERSION, previews.file_stamp(previews.path(ident)))
+                            for ident, age in ((old, 60), (served, 90), (middle, 30))])
         app = create_app(self.worker)
         client = self.auth(app, "capacity-user")
         with client.get(f"/api/jobs/{served}/preview/video", headers={"Range": "bytes=0-3"}) as response:

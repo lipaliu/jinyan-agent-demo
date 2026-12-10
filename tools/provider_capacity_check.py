@@ -25,45 +25,48 @@ PASSWORD = "Offline-provider-capacity-2026"
 class FixtureProvider:
     ready = True
 
-    def __init__(self, name, clip, submit_delay, generation_delay):
+    def __init__(self, name, clips, submit_delay, generation_delay):
         self.key = "offline-" + name
-        self.clip = clip
+        self.clips = clips
         self.submit_delay = submit_delay
         self.generation_delay = generation_delay
-        self.ready_at = {}
+        self.jobs = {}
 
-    def create(self, _payload):
+    def create(self, payload):
         sleep(self.submit_delay)
         receipt = "fixture-" + uuid4().hex
-        self.ready_at[receipt] = time() + self.generation_delay
+        resolution = payload.get("resolution", "720p") if isinstance(payload, dict) else "720p"
+        self.jobs[receipt] = (time() + self.generation_delay, resolution)
         return receipt
 
     def query(self, ident):
-        due = self.ready_at[ident]
+        due, _ = self.jobs[ident]
         if time() < due:
             return {"status": "running"}
         return {"status": "succeeded", "completed_at": due, "content": {"video_url": "https://media.example.org/" + ident}}
 
     def fetch_source(self, _url, target):
-        copyfile(self.clip, target)
+        copyfile(self.clips["720p"], target)
         return "video/mp4"
 
     def upload_video(self, _path, _mime):
         return "fixture.mp4"
 
-    def download(self, _url, target):
-        copyfile(self.clip, target)
+    def download(self, url, target):
+        _, resolution = self.jobs[url.rsplit("/", 1)[1]]
+        copyfile(self.clips[resolution], target)
 
 
 def measure(root):
     root.mkdir(exist_ok=False)
     store = Store(root)
-    clip = root / "fixture.mp4"
-    create_clip(clip, 4, 720, 1280)
+    clips = {name: root / (name + ".mp4") for name in ("480p", "720p")}
+    create_clip(clips["480p"], 4, 480, 854)
+    create_clip(clips["720p"], 4, 720, 1280)
     store.control.bootstrap("fixture-capacity-admin", PASSWORD)
-    ark = FixtureProvider("ark", clip, 0.15, 2.1)
-    relay = FixtureProvider("toapis", clip, 0.32, 3.4)
-    white = FixtureProvider("runninghub", clip, 0.5, 1.1)
+    ark = FixtureProvider("ark", clips, 0.15, 2.1)
+    relay = FixtureProvider("toapis", clips, 0.32, 3.4)
+    white = FixtureProvider("runninghub", clips, 0.5, 1.1)
     worker = Worker(store, ark, None, relay=relay, runninghub=white, poll_seconds=1)
     app = create_app(worker)
     settings = store.control.settings()
@@ -79,8 +82,9 @@ def measure(root):
                 "references": {"video": {"url": "https://media.example.org/clip.mp4"}}}
         snapshot = worker.bind_settings({**settings, "poll_seconds": 1}, provider)
         trial_specs[provider] = (owner, spec)
-        for _ in range(10):
-            tasks.append(store.create(str(uuid4()), spec, owner=owner, config=snapshot, provider=provider)["id"])
+        for index in range(10):
+            options = {**spec, "resolution": "480p"} if provider != "runninghub" and index < 5 else spec
+            tasks.append(store.create(str(uuid4()), options, owner=owner, config=snapshot, provider=provider)["id"])
     stop = Event()
     threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": provider, "stage": stage}, daemon=True)
                for provider, stage in WORKER_LANES]
@@ -114,13 +118,17 @@ def measure(root):
         proposed = report["recommended"]
         if report["samples"] != 10 or proposed is None:
             raise ValueError(f"{provider} 缺少完整时序数据。")
+        cohorts = summary["cohorts"][provider]
+        expected = {"source": 10} if provider == "runninghub" else {"480p": 5, "720p": 5}
+        if {cohort["resolution"]: cohort["samples"] for cohort in cohorts} != expected:
+            raise ValueError(f"{provider} 的清晰度样本混在一起。")
         response = client.put(base + "/" + provider,
                               json={"revision": summary["revision"], "mode": "measured", "samples": report["samples"],
                                     "expected": proposed, "health": {k: v for k, v in report["health"].items() if k != "since"}})
         if response.status_code != 200:
             raise ValueError(f"{provider} 的实测策略应用失败。")
         measured[provider] = {"samples": report["samples"], "observed_peak": report["observed_peak_active"],
-                              "p95_seconds": report["p95"], "applied": proposed}
+                              "p95_seconds": report["p95"], "cohorts": cohorts, "applied": proposed}
     baseline = client.get(base).json
 
     def timeout(_ident):

@@ -12,7 +12,7 @@ import time
 from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
 from .operations import dispatch_metrics
-from .background import QUEUE_ALERT_LABELS, background_queues
+from .background import QUEUE_ALERT_LABELS, background_queues, queue_snapshot
 from .capacity import PROVIDERS, capacity_alerts, capacity_report, policy, record_incident, record_rate_limit
 from .provider_result import ProviderResult
 from .runninghub import RunningHub, WHITE_MODEL
@@ -542,7 +542,10 @@ class Worker:
             try:
                 if channel in (None, "seedance", "ark") and stage in (None, "poll") and time.monotonic() >= next_report:
                     next_report = time.monotonic() + OPERATIONS_INTERVAL
-                    alerts = self.operations()["alerts"]
+                    report = self.operations()
+                    alerts = report["alerts"]
+                    with self.store.connection() as db:
+                        queue_snapshot(db, report["background_queues"], time.time())
                     if alerts != last_alerts:
                         if alerts:
                             LOG.warning("运行告警：%s", "、".join(alerts))

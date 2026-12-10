@@ -1098,12 +1098,16 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
     def compatible_video(job_id):
         job = job_or_404(job_id, private=True)
         path = previews.path(job_id)
-        if job["state"] != "succeeded" or path.is_symlink() or previews.root.resolve() != previews.root:
-            abort(404, "兼容预览还不可用。")
+        record = previews.ready_record(job_id) if job["state"] == "succeeded" else None
+        if not record:
+            abort(404, "兼容预览已失效或被回收，可重新生成。")
         try:
-            response = send_file(path, mimetype="video/mp4", conditional=True)
+            response = send_file(path, mimetype="video/mp4", conditional=True, etag=previews.etag(record))
         except FileNotFoundError:
             abort(404, "兼容预览已经回收，可重新生成。")
+        if not previews.current(job_id, record):
+            response.close()
+            abort(404, "归档原片或预览已变化，可重新生成。")
         try:
             previews.touch(job_id)
         except sqlite3.Error:

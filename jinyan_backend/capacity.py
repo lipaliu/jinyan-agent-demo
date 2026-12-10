@@ -53,13 +53,17 @@ def percentile(values):
     return round(ordered[math.ceil(len(ordered) * 0.95) - 1], 2) if ordered else None
 
 
-def time_samples(db, provider, now, *, since=0):
+def time_samples(db, provider, now, *, since=0, cohort=None):
     start = max(since, now - WINDOW_SECONDS)
+    scope = " AND j.capacity_model=? AND j.capacity_resolution=?" if cohort else ""
     rows = db.execute("""SELECT created_at, first_preparing_at, submitted_at, provider_started_at,
-                                provider_completed_at, updated_at FROM jobs
+                                provider_completed_at, updated_at FROM jobs j
                          WHERE state='succeeded' AND provider=? AND updated_at BETWEEN ? AND ?
-                         ORDER BY updated_at DESC,id DESC LIMIT ?""",
-                      (provider, start, now, MAX_SAMPLES))
+                           AND created_at>=? AND created_at<=first_preparing_at AND first_preparing_at<=submitted_at
+                           AND submitted_at<=provider_started_at AND provider_started_at<=provider_completed_at
+                           AND provider_completed_at<=updated_at"""
+                      + scope + " ORDER BY updated_at DESC,id DESC LIMIT ?",
+                      (provider, start, now, start, *(cohort or ()), MAX_SAMPLES))
     samples, events = [], []
     for row in rows:
         created, preparing, submitted, accepted, completed, archived = row
@@ -96,26 +100,54 @@ def record_incident(store, job, phase, kind, *, now=None):
         db.execute("DELETE FROM provider_incidents WHERE minute<?", (minute - WINDOW_SECONDS // 60,))
 
 
-def incident_health(db, provider, now, tracking_since):
+def incident_health(db, provider, now, tracking_since, *, cohort=None):
     since = max(tracking_since, now - WINDOW_SECONDS)
     minute = int(now // 60)
-    successful = db.execute("""SELECT count(*) FROM jobs WHERE provider=? AND state='succeeded'
-                              AND updated_at BETWEEN ? AND ?""", (provider, since, now)).fetchone()[0]
+    scope = " AND j.capacity_model=? AND j.capacity_resolution=?" if cohort else ""
+    successful = db.execute("""SELECT count(*) FROM jobs j WHERE provider=? AND state='succeeded'
+                              AND updated_at BETWEEN ? AND ?""" + scope,
+                            (provider, since, now, *(cohort or ()))).fetchone()[0]
     affected, failures, timeouts, recent, recent_timeouts, overlap = db.execute("""
         WITH by_job AS (
-            SELECT job_id,max(kind='failure') AS failed,max(kind='timeout') AS timed_out,
+            SELECT i.job_id,max(kind='failure') AS failed,max(kind='timeout') AS timed_out,
                    max(minute>=?) AS recent,max(minute>=? AND kind='timeout') AS recent_timeout
-            FROM provider_incidents WHERE provider=? AND minute BETWEEN ? AND ? GROUP BY job_id
+            FROM provider_incidents i JOIN jobs j ON j.id=i.job_id
+            WHERE i.provider=? AND minute BETWEEN ? AND ?
+            """ + scope + """ GROUP BY i.job_id
         )
         SELECT count(*), COALESCE(sum(failed),0), COALESCE(sum(timed_out),0), COALESCE(sum(recent),0),
                COALESCE(sum(recent_timeout),0),
                COALESCE(sum(j.state='succeeded' AND j.provider=? AND j.updated_at BETWEEN ? AND ?),0)
         FROM by_job JOIN jobs j ON j.id=by_job.job_id
-        """, (minute - 14, minute - 14, provider, int(since // 60), minute, provider, since, now)).fetchone()
+        """, (minute - 14, minute - 14, provider, int(since // 60), minute, *(cohort or ()),
+              provider, since, now)).fetchone()
     total = successful + affected - overlap
     return {"since": since, "completed_jobs": successful, "observed_jobs": total, "affected_jobs": affected,
             "failed_jobs": failures, "timed_out_jobs": timeouts, "affected_percent": round(100 * affected / total, 2) if total else 0,
             "affected_15m": recent, "timeouts_15m": recent_timeouts}
+
+
+def capacity_cohorts(db, now):
+    since = max(now - WINDOW_SECONDS, db.execute("SELECT started_at FROM capacity_tracking WHERE id=1").fetchone()[0])
+    groups = db.execute("""
+        SELECT provider,capacity_model,capacity_resolution FROM jobs
+        WHERE state='succeeded' AND updated_at BETWEEN ? AND ?
+        UNION
+        SELECT i.provider,j.capacity_model,j.capacity_resolution FROM provider_incidents i
+        JOIN jobs j ON j.id=i.job_id WHERE i.minute BETWEEN ? AND ?
+        ORDER BY 1,2,3
+    """, (since, now, int(since // 60), int(now // 60))).fetchall()
+    result = {provider: [] for provider in PROVIDERS}
+    for provider, model, resolution in groups:
+        if provider not in result:
+            continue
+        cohort = (model, resolution)
+        count, peak, delays = time_samples(db, provider, now, since=since, cohort=cohort)
+        health = incident_health(db, provider, now, since, cohort=cohort)
+        result[provider].append({"model": model, "resolution": resolution, "samples": count,
+                                 "sample_limit": MAX_SAMPLES, "observed_peak_active": peak, "p95": delays,
+                                 "health": health})
+    return result
 
 
 def capacity_report(db, settings, now=None):

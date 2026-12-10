@@ -254,6 +254,7 @@ async function overview(host) {
     rowCells(auxiliaryTable.body, [queue.label, count(queue.queued), count(queue.running),
       count(queue.oldest_wait_seconds), count(queue.longest_run_seconds)]);
   }
+  mountQueueHistory(auxiliary);
   const { panel } = section('队列明细', count(state.usage.receipts) + ' 条供应商回执 · ' + count(state.usage.with_usage) + ' 条用量凭证');
   host.append(panel);
   const { wrap, body } = table(['供应商', '阶段', '任务数', '最早提交']);
@@ -315,6 +316,60 @@ async function overview(host) {
       box.append(element('p', '当前支持抖音、小红书和快手。保存凭据后，在生成配置中开启公开链接解析。'));
     }
   }
+}
+
+function mountQueueHistory(host) {
+  const details = element('details');
+  const controls = element('div', undefined, 'fields two');
+  const period = labelled(controls, '时间范围', 'history-period', {
+    options: [['24h', '最近 24 小时'], ['7d', '最近 7 天'], ['30d', '最近 30 天']],
+  });
+  const queue = labelled(controls, '处理队列', 'history-queue', {
+    options: [['preflight', '直链预检'], ['preview', '兼容预览转码']],
+  });
+  const status = element('p', '');
+  status.setAttribute('role', 'status');
+  const columns = ['区间起点', '新入队', '启动次数', '完成', '失败', '超时', '等待峰值', '平均等待（秒）', '平均执行（秒）'];
+  const history = table(columns);
+  let report;
+  let requestId = 0;
+  let visible = 24;
+  const more = button('更多历史');
+
+  function render() {
+    history.body.replaceChildren();
+    const buckets = report?.queues[queue.value].buckets || [];
+    for (const item of [...buckets].reverse().slice(0, visible)) {
+      rowCells(history.body, [timestamp(item.interval_start), item.queued, item.started, item.succeeded, item.failed,
+        item.timed_out, item.peak_queued, item.average_wait_seconds, item.average_run_seconds]);
+    }
+    if (!buckets.length) empty(history.body, columns.length, '此范围尚无队列记录。');
+    more.hidden = buckets.length <= visible;
+  }
+
+  async function load() {
+    const current = ++requestId;
+    statusLine(status, '正在读取队列历史…');
+    try {
+      const result = await api('/api/admin/background-queues/history?' + new URLSearchParams({ period: period.value }));
+      if (requestId !== current) return;
+      report = result;
+      visible = 24;
+      render();
+      const interval = { 300: '5 分钟', 3600: '1 小时', 86400: '1 天' }[report.bucket_seconds];
+      statusLine(status, '按 ' + interval + ' 汇总。表格显示已记录的区间。');
+    } catch (error) {
+      if (requestId === current) statusLine(status, error.message, true);
+    }
+  }
+
+  details.append(element('summary', '队列历史趋势'), controls, action('刷新趋势', load), status, history.wrap, more);
+  details.addEventListener('toggle', () => { if (details.open && !report) void load(); });
+  period.onchange = () => { void load(); };
+  queue.onchange = () => { visible = 24; render(); };
+  more.onclick = () => { visible += 24; render(); };
+  more.hidden = true;
+  host.append(details);
 }
 
 async function settings(host) {
@@ -449,6 +504,20 @@ async function providerCapacity(host, updateRevision) {
       pane.append(element('p', '观测 ' + health.observed_jobs + ' 单 · 失败 ' + health.failed_jobs +
         ' 单 · 超时 ' + health.timed_out_jobs + ' 单 · 受影响 ' + health.affected_percent + '% · 起于 ' + timestamp(since)));
       if (metrics.reason) pane.append(element('p', metrics.reason));
+      const cohorts = report.cohorts[provider];
+      if (cohorts.length) {
+        pane.append(element('h3', '按模型和清晰度拆分的样本'));
+        const breakdown = table(['模型', '清晰度', '完整样本', '受影响', '实测并发峰值', '排队 P95（秒）',
+          '提交 P95（秒）', '生成 P95（秒）', '归档 P95（秒）']);
+        for (const sample of cohorts) {
+          const model = { 'seedance-2.0': 'Seedance 2.0', 'seedance-2.5': 'Seedance 2.5',
+            'runninghub-video-white-model': 'RunningHub 白模', unknown: '未知模型' }[sample.model];
+          const resolution = { source: '源视频规格', unknown: '未知' }[sample.resolution] || resolutionLabel(sample.resolution);
+          rowCells(breakdown.body, [model, resolution, sample.samples, sample.health.affected_jobs,
+            sample.observed_peak_active, sample.p95.queue, sample.p95.submission, sample.p95.generation, sample.p95.archive]);
+        }
+        pane.append(breakdown.wrap);
+      }
       const proposal = metrics.recommended;
       if (proposal) {
         pane.append(element('p', '建议并发 ' + proposal.max_active + ' · 排队告警 ' + proposal.queue_alert_seconds +

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 
+from .background import elapsed_ms, write_history
 from .links import MEDIA_HOSTS, under
 from .media import MediaError, VIDEO_LIMIT, model_video_constraints, probe_video, reserve_space
 from .seedance import ArkError, public_https
@@ -75,6 +76,7 @@ class ReferencePreflights:
             db.execute("""INSERT INTO reference_preflights(id,owner,url_hash,model,provider,input_ciphertext,state,
                           created_at,updated_at,expires_at) VALUES (?,?,?,?,?,?,'queued',?,?,?)""",
                        (ident, key, digest, model, provider, ciphertext, now, now, now + TTL))
+            write_history(db, "preflight", now, queued=1)
             return {"id": ident, "state": "queued", "verified": False}
 
     def get(self, owner, ident):
@@ -88,9 +90,14 @@ class ReferencePreflights:
 
     @staticmethod
     def expire(db, now):
+        rows = db.execute("""SELECT state,updated_at,expires_at FROM reference_preflights
+                             WHERE expires_at<=? AND state IN ('queued','running')""", (now,)).fetchall()
         db.execute("""UPDATE reference_preflights SET state='failed',input_ciphertext=NULL,
                       updated_at=?,error='预检已过期，请重新检查。' WHERE expires_at<=?
                       AND state IN ('queued','running')""", (now, now))
+        if rows:
+            running = [elapsed_ms(row["updated_at"], row["expires_at"]) for row in rows if row["state"] == "running"]
+            write_history(db, "preflight", now, timed_out=len(rows), run_ms=sum(running), run_samples=len(running))
         db.execute("DELETE FROM reference_preflights WHERE expires_at<?", (now - TTL,))
         db.execute("DELETE FROM reference_checks WHERE expires_at<=?", (now,))
 
@@ -115,9 +122,12 @@ class ReferencePreflights:
             if not row:
                 return False
             ident = row["id"]
-            db.execute("UPDATE reference_preflights SET state='running',updated_at=? WHERE id=?", (time.time(), ident))
+            started = time.time()
+            db.execute("UPDATE reference_preflights SET state='running',updated_at=? WHERE id=?", (started, ident))
+            write_history(db, "preflight", started, started=1, wait_ms=elapsed_ms(row["created_at"], started))
         path = self.root / (ident + ".part")
         metadata, error = None, "无法完成直链检查，请重新尝试或上传视频。"
+        timed_out = False
         try:
             url = json.loads(self.store.control.vault().decrypt(row["input_ciphertext"]))
             if not supported(url):
@@ -134,6 +144,7 @@ class ReferencePreflights:
             metadata, error = checked, None
         except (MediaError, ArkError) as issue:
             error = str(issue)
+            timed_out = isinstance(issue, ArkError) and issue.incident == "timeout"
         except (OSError, InvalidToken, ValueError, TypeError) as issue:
             LOG.warning("Reference preflight failed id=%s error=%s", ident, type(issue).__name__)
         finally:
@@ -147,10 +158,15 @@ class ReferencePreflights:
             db.execute("BEGIN IMMEDIATE")
             if now >= row["expires_at"]:
                 metadata, error = None, "预检已过期，请重新检查。"
+                timed_out = True
             encoded = json.dumps(metadata) if metadata is not None else None
             updated = db.execute("""UPDATE reference_preflights SET state=?,input_ciphertext=NULL,updated_at=?,
                                     expires_at=?,metadata=?,error=? WHERE id=? AND state='running'""",
                                  ("succeeded" if encoded else "failed", now, now + TTL, encoded, error, ident)).rowcount
+            if updated:
+                write_history(db, "preflight", now, succeeded=int(encoded is not None),
+                              failed=int(encoded is None and not timed_out), timed_out=int(timed_out),
+                              run_ms=elapsed_ms(started, min(now, row["expires_at"])), run_samples=1)
             if encoded and updated:
                 db.execute("""INSERT INTO reference_checks VALUES (?,?,?,?)
                               ON CONFLICT(owner_id,url_hash) DO UPDATE SET metadata=excluded.metadata,expires_at=excluded.expires_at""",

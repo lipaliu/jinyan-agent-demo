@@ -169,6 +169,7 @@ export function addPreviewError(video, host) {
 export function wireVideoPreview(host, video, job) {
   let attempt = 0;
   let timer;
+  let compatible = false;
   const hint = el('p', 'field-hint');
   hint.setAttribute('role', 'status');
   host.append(hint);
@@ -199,6 +200,7 @@ export function wireVideoPreview(host, video, job) {
     }
   }
   const start = compat => {
+    compatible = compat;
     clearTimeout(timer);
     retry.hidden = true;
     hint.textContent = '正在读取成片…';
@@ -210,11 +212,13 @@ export function wireVideoPreview(host, video, job) {
     retry.hidden = false;
   });
   host.addEventListener('toggle', () => {
-    if (host.open && !video.getAttribute('src')) start(false);
+    if (host.open && !video.getAttribute('src')) start(compatible);
     if (!host.open) {
       ++attempt;
       clearTimeout(timer);
       video.pause();
+      video.removeAttribute('src');
+      video.load();
     }
   });
 }
