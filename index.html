@@ -164,7 +164,8 @@
             </div>
 
             <select class="select" id="charSelect" aria-label="选择人物风格"></select>
-            <input class="input character-asset" id="characterAssetInput" aria-label="授权人物素材 ID" placeholder="可选 · 方舟授权人物素材 ID" />
+            <input class="input character-asset" id="atlasCharacterDescription" aria-label="图鉴人物描述" placeholder="填写发型和人物外观" maxlength="65" hidden />
+            <input class="input character-asset" id="characterAssetInput" aria-label="方舟人像素材 ID" placeholder="可选 · 方舟可信或已授权的人像素材 ID" />
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -174,7 +175,7 @@
               <a class="link-btn" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
             </div>
             <div class="asset-footer">
-              <a class="link-btn" href="/atlas?kind=portrait" data-route>从人像图鉴选图</a>
+              <a class="link-btn" href="/atlas?kind=portrait" data-route>从人像图鉴选风格</a>
               <button type="button" class="link-btn" id="clearAtlasPortrait" hidden>移除图鉴人像</button>
             </div>
           </article>

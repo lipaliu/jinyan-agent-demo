@@ -23,7 +23,8 @@ VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
-REFERENCE_FIELDS = ("video", "garment", "character", "portrait", "scene", "pose")
+REFERENCE_FIELDS = ("video", "garment", "character", "scene", "pose")
+PORTRAIT_REFERENCE_ERROR = "图鉴人像请使用人物描述。指定人像请填写方舟可信或已授权的人像素材 ID。"
 
 
 def read_text(value, limit, name, *, required=False):
@@ -40,11 +41,6 @@ def checked_ref(store, ref, role, model):
         raise ValueError("每项参考素材须提供一种来源。")
     if role == "pose" and "upload_id" not in ref:
         raise ValueError("姿势参考请上传图片。")
-    if role == "portrait":
-        atlas_id = read_text(ref.get("atlas_id", ""), 11, "图鉴人像", required=True)
-        if not re.fullmatch(r"[a-f0-9]{11}", atlas_id):
-            raise ValueError("图鉴人像编号不正确。")
-        return {"url": f"https://ai-portrait-gallery.pages.dev/img/full/{atlas_id}.png"}
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
         if not ASSET_ID.fullmatch(asset_id):
@@ -84,10 +80,12 @@ def read_spec(store, body):
     if type(duration) is not int or duration not in (5, 10, 15):
         raise ValueError("生成时长请选择 5、10 或 15 秒。")
     refs = body.get("references")
-    if not isinstance(refs, dict) or "video" not in refs or not refs.keys() <= set(REFERENCE_FIELDS):
+    if not isinstance(refs, dict) or "video" not in refs:
         raise ValueError("请提供参考视频。")
-    if "character" in refs and "portrait" in refs:
-        raise ValueError("请选择一种人物素材。")
+    if "portrait" in refs:
+        raise ValueError(PORTRAIT_REFERENCE_ERROR)
+    if not refs.keys() <= set(REFERENCE_FIELDS):
+        raise ValueError("参考素材类型不支持。")
     spec = {
         "model": model,
         "duration": duration,
@@ -105,7 +103,7 @@ def read_spec(store, body):
         spec["brief"] = brief
     if not spec["garment"] and "garment" not in refs:
         raise ValueError("请填写穿搭描述或提供参考素材。")
-    if not spec["character"] and "character" not in refs and "portrait" not in refs:
+    if not spec["character"] and "character" not in refs:
         raise ValueError("请填写人物描述或提供参考素材。")
     if "body" in body:
         size = body["body"]

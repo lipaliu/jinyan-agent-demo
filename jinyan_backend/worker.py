@@ -4,7 +4,7 @@ import logging
 import threading
 
 from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
-from .seedance import ArkError, create_payload
+from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
 
 
@@ -71,6 +71,10 @@ class Worker:
 
     def submit(self, job):
         spec = json.loads(job["spec"])
+        if "portrait" in spec["references"]:
+            if self.store.transition(job["id"], "queued", "preparing"):
+                raise MediaError("该任务使用了旧版图鉴人像图片，请用人物描述或填写方舟人像素材 ID 后重新创建。")
+            return
         if self.storage is None and "upload_id" in spec["references"]["video"]:
             self.store.transition(job["id"], "queued", "queued", error="等待配置私有 TOS 后继续。", delay=30)
             return
@@ -94,8 +98,8 @@ class Worker:
             details = raw.get("error")
             code = details.get("code") if isinstance(details, dict) else None
             message = "方舟返回生成失败，请在控制台按任务单号查看详情。"
-            if isinstance(code, str) and any(term in code.lower() for term in ("realperson", "portrait", "face")):
-                message = "真人参考素材未通过校验，请使用已授权的方舟素材 ID。"
+            if is_portrait_error(code):
+                message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
             self.store.update(key, "failed", error=message)
         elif state in ("cancelled", "canceled", "expired"):
             self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired")

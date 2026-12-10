@@ -15,6 +15,11 @@ MODELS = {
     "seedance-2.5": "doubao-seedance-2-5-260628",
 }
 TASK_ID = re.compile(r"cgt-[A-Za-z0-9_-]{3,120}")
+PORTRAIT_ASSET_HINT = "请检查参考图片和视频是否含有人脸，指定人像时请使用方舟可信或已授权的素材 ID。"
+
+
+def is_portrait_error(code):
+    return isinstance(code, str) and any(term in code.lower() for term in ("realperson", "portrait", "face", "privacyinformation"))
 
 
 class ArkError(RuntimeError):
@@ -84,11 +89,10 @@ def create_payload(spec, references):
     image_uses = (
         ("garment", "仅参考穿搭"),
         ("character", "参考已授权人物"),
-        ("portrait", "仅参考虚构人物的面部特征和发型"),
         ("scene", "仅参考场景背景"),
         ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
     )
-    image_label = "图片" if has_pose_image or "portrait" in references else "参考图"
+    image_label = "图片" if has_pose_image else "参考图"
     for field, use in image_uses:
         if field in references:
             text += f" {image_label}{len(content) - 1}{use}。"
@@ -142,8 +146,8 @@ class Ark:
                 code = ""
             if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code):
                 reason += f" 错误代码 {code}。"
-                if any(term in code.lower() for term in ("realperson", "portrait", "face")):
-                    reason += " 真人参考素材请使用已授权的方舟素材 ID。"
+                if is_portrait_error(code):
+                    reason += " " + PORTRAIT_ASSET_HINT
             raise ArkError(reason, uncertain=create and transient, retryable=not create and transient)
         try:
             data = response.json()

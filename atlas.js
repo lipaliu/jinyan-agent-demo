@@ -6,7 +6,7 @@ const pageSize = 48;
 const kinds = {
   pose: { index: 'poses', page: '', hash: 'pose', action: '用作开场姿势' },
   costume: { index: 'costumes', page: 'costume.html', hash: 'costume', action: '用作穿搭参考' },
-  portrait: { index: 'faces', page: 'face.html', hash: 'portrait', action: '用作人物参考' },
+  portrait: { index: 'faces', page: 'face.html', hash: 'portrait', action: '带入人物描述' },
 };
 const colors = {
   black: '黑色', white: '白色', ivory: '象牙白', cream: '奶油色', beige: '米色', brown: '棕色',
@@ -72,6 +72,7 @@ function readIndex(kind, source) {
       id: entry.id,
       title: tags.join(' · '),
       tags: [entry.style || entry.id],
+      description: [tags[1] ? '发型：' + tags[1] : '', entry.style?.trim()].filter(Boolean).join('，') || '自然发型',
       filters: { section: entry.sec, hair: entry.hair },
       search: [entry.id, entry.style, ...tags, entry.hair],
       images: [{ thumb: pictureUrl(entry.thumb), full: new URL('img/full/' + entry.id + '.png', portraitOrigin).href }],
@@ -183,7 +184,7 @@ export function mountAtlas(onUse) {
     angles.replaceChildren(...(kind === 'pose' ? imagesFor(item, image) : []));
     angles.hidden = kind !== 'pose';
     use.textContent = kinds[kind].action;
-    useStatus.textContent = kind === 'portrait' ? '此图来自虚构人像图鉴，提交后由方舟进行素材审核。' : '';
+    useStatus.textContent = kind === 'portrait' ? '带入可编辑的发型和风格描述。要固定人物，请填写方舟可信或已授权的人像素材 ID。' : '';
     useStatus.classList.remove('warn');
     updateImage();
   }
@@ -268,7 +269,7 @@ export function mountAtlas(onUse) {
     transfer = controller;
     use.disabled = true;
     byId('atlasAngles').inert = true;
-    useStatus.textContent = '正在带入参考图…';
+    useStatus.textContent = selectedKind === 'portrait' ? '正在带入人物描述…' : '正在带入参考图…';
     useStatus.classList.remove('warn');
     try {
       let file;
@@ -282,7 +283,7 @@ export function mountAtlas(onUse) {
         file = new File([blob], new URL(image.full).pathname.split('/').at(-1), { type: blob.type });
       }
       if (controller.signal.aborted) return;
-      onUse({ kind: selectedKind, id: item.id, title: full.alt, thumb: image.thumb, file });
+      onUse({ kind: selectedKind, id: item.id, title: full.alt, thumb: image.thumb, file, description: item.description });
       dialog.close();
     } catch (error) {
       if (!controller.signal.aborted) {

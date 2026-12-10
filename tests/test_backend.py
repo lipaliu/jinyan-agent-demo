@@ -194,27 +194,34 @@ class BackendTests(unittest.TestCase):
                 self.assertIn(error, response.json["error"])
         self.assertFalse(self.ark.receipts)
 
-    def test_atlas_portrait_reaches_provider_using_the_original_image(self):
-        self.spec["character"] = ""
-        self.spec["references"]["portrait"] = {"atlas_id": "f71f980dde3"}
+    def test_atlas_portrait_description_reaches_provider_as_text(self):
+        self.spec["character"] = "短发，自然妆感"
         job = self.submit()
         self.worker.tick()
         content = self.ark.receipts[0]["content"]
         self.assertEqual(self.store.get(job)["state"], "provider_queued")
-        self.assertIn("图片1仅参考虚构人物的面部特征和发型", content[0]["text"])
-        self.assertEqual(content[-1]["role"], "reference_image")
-        self.assertEqual(content[-1]["image_url"]["url"],
-                         "https://ai-portrait-gallery.pages.dev/img/full/f71f980dde3.png")
+        self.assertIn("短发，自然妆感", content[0]["text"])
+        self.assertEqual([item["type"] for item in content], ["text", "video_url"])
 
-    def test_atlas_portrait_rejects_untrusted_sources_and_mixed_character_inputs(self):
-        refs = self.spec["references"]
-        for reference in ({"url": "https://media.example.org/person.png"}, {"atlas_id": "../portrait"}):
-            refs["portrait"] = reference
-            with self.subTest(reference=reference):
-                self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
-        refs["portrait"] = {"atlas_id": "f71f980dde3"}
-        refs["character"] = {"asset_id": "asset-portrait001"}
-        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+    def test_atlas_portrait_image_requires_description_or_ark_asset(self):
+        self.spec["references"]["portrait"] = {"atlas_id": "f71f980dde3"}
+        response = self.client.post("/api/jobs", json=self.spec)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("图鉴人像请使用人物描述", response.json["error"])
+        self.assertFalse(self.ark.receipts)
+
+    def test_legacy_unsubmitted_atlas_portrait_is_not_sent_to_ark(self):
+        job = self.store.create("legacy-test", {
+            **self.spec, "character": "",
+            "references": {
+                **self.spec["references"],
+                "portrait": {"url": "https://ai-portrait-gallery.pages.dev/img/full/f71f980dde3.png"},
+            },
+        })
+        self.worker.tick()
+        updated = self.store.get(job["id"])
+        self.assertEqual(updated["state"], "failed")
+        self.assertIn("旧版图鉴人像图片", updated["error"])
         self.assertFalse(self.ark.receipts)
 
     def test_real_lifecycle_archive_and_restart(self):
@@ -428,6 +435,15 @@ class BackendTests(unittest.TestCase):
 
 
 class ArkTests(unittest.TestCase):
+    def test_privacy_rejection_explains_the_available_portrait_asset_path(self):
+        http = Mock()
+        http.request.return_value.status_code = 400
+        http.request.return_value.json.return_value = {"error": {"code": "InputImageSensitiveContentDetected.PrivacyInformation"}}
+        with self.assertRaises(ArkError) as error:
+            Ark("dummy-test-only", http=http).create({})
+        self.assertIn("方舟可信或已授权的素材 ID", str(error.exception))
+        self.assertFalse(error.exception.uncertain)
+
     def test_ark_http_status_classification_and_key_isolation(self):
         http = Mock()
         ark = Ark("dummy-test-only", http=http)
