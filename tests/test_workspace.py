@@ -215,6 +215,21 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.second.get(f"/api/scenes/{image_id}/image").status_code, 404)
         self.assertEqual(self.second.post("/api/jobs", json=spec).json["id"], receipt.json["id"])
 
+    def test_scene_folders_and_edits_are_scoped_to_the_scene_owner(self):
+        folder = self.creator.post("/api/scenes/folders", json={"name": "专用场景"}).json["id"]
+        self.assertEqual(self.second.get("/api/scenes").json["folders"], [])
+        self.assertEqual(self.second.post("/api/scenes/folders", json={"name": "专用场景"}).status_code, 201)
+        self.assertEqual(self.second.post("/api/scenes/folders", json={"name": "子目录", "parent_id": folder}).status_code, 404)
+        image = self.image(self.creator)
+        route = f"/api/scenes/{image}"
+        details = {"name": "测试场景", "folder_id": folder, "revision": 0}
+        self.assertEqual(self.creator.put(route, json=details).status_code, 200)
+        self.assertEqual(self.admin.patch(f"/api/admin/scenes/{image}", json={"shared": True}).status_code, 200)
+        shared = self.second.get("/api/scenes").json["items"][0]
+        self.assertFalse(shared["editable"])
+        self.assertIsNone(shared["folder_id"])
+        self.assertEqual(self.second.put(route, json={**details, "folder_id": None, "revision": 1}).status_code, 404)
+
     def test_new_tasks_snapshot_settings_and_preserve_original_receipt(self):
         self.assertEqual(self.settings(prompt="新任务使用这版模板", max_active=1, max_active_per_user=1).status_code, 200)
         spec = self.spec()

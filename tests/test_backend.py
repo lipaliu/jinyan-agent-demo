@@ -404,7 +404,7 @@ class BackendTests(unittest.TestCase):
         with self.client.get(scene["image_url"]) as image:
             self.assertEqual(image.data, self.image)
 
-        reopened = create_app(Worker(Store(self.store.root), self.ark, None)).test_client()
+        reopened = create_app(Worker(Store(self.store.root), self.ark, None), accounts=False).test_client()
         library = reopened.get("/api/scenes").json
         self.assertEqual(library["items"], [updated.json])
         self.assertEqual({item["id"] for item in library["folders"]}, {folder["id"], child.json["id"]})

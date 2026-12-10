@@ -121,12 +121,13 @@ export function mountSceneLibrary(onUse) {
     const matches = (...fields) => !query || fields.some((value) => value?.toLowerCase().includes(query));
     const activeFolders = presetsOnly ? [] : [...folders.values()].filter((folder) =>
       (acrossFolders || folder.parent_id === folderId) && matches(folder.name));
-    const owned = presetsOnly ? [] : items.filter((item) =>
+    const available = presetsOnly ? [] : items.filter((item) =>
+      (scope !== 'owned' || item.editable) &&
       (acrossFolders || item.folder_id === folderId) && matches(item.name, item.description));
     const presets = (presetsOnly || (scope === 'all' && (!folderId || acrossFolders)))
       ? INITIAL_SCENES.filter((item) => matches(item.name, item.lighting)) : [];
     activeFolders.sort((a, b) => compareName(a.name, b.name));
-    const scenes = [...owned, ...presets];
+    const scenes = [...available, ...presets];
     if (sort.value === 'name') scenes.sort((a, b) => compareName(a.name, b.name));
     else scenes.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     scopeButtons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.sceneScope === scope)));

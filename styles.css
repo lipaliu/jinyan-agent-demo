@@ -1475,6 +1475,10 @@ details.mira-details > summary:hover {
   white-space: nowrap;
 }
 
+.atlas-pose-actions button:last-child {
+  grid-column: 1 / -1;
+}
+
 .atlas-grid[data-kind="costume"] img {
   aspect-ratio: 2 / 3;
 }

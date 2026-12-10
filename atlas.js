@@ -128,7 +128,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       button.setAttribute('aria-pressed', String(current[button.dataset.slot] === url));
     }
     const thumbnail = card.querySelector('.atlas-pose-thumbnail');
-    thumbnail.setAttribute('aria-label', '预览姿势 · ' + card.dataset.poseTitle);
+    thumbnail.setAttribute('aria-label', '设为' + poseSlots[current.activeSlot] + '姿势 · ' + card.dataset.poseTitle);
   }
 
   function usePose(item, image, slot) {
@@ -158,6 +158,10 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       button.addEventListener('click', () => usePose(item, activeView(), slot));
       controls.append(button);
     }
+    const inspect = el('button', 'btn-secondary', '预览');
+    inspect.type = 'button';
+    inspect.addEventListener('click', () => preview(item, activeView()));
+    controls.append(inspect);
     card.append(thumbnail, el('strong', '', item.title), angle, controls);
     const showView = () => {
       const view = activeView();
@@ -171,7 +175,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       || views.find((view) => view.full === current.start || view.full === current.end);
     angle.value = String(views.indexOf(selectedView || image));
     angle.addEventListener('change', showView);
-    thumbnail.addEventListener('click', () => preview(item, activeView()));
+    thumbnail.addEventListener('click', () => usePose(item, activeView(), poseSelection().activeSlot));
     showView();
     return card;
   }
