@@ -1,5 +1,5 @@
 import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
-import { atlasPoseAction, selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
+import { atlasPoseSelection, selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
 
@@ -12,12 +12,9 @@ const atlas = mountAtlas(byId('atlas'), (reference) => {
   const field = selectAtlasReference(reference);
   go('/');
   byId(field).scrollIntoView({ block: 'center' });
-}, { poseAction: atlasPoseAction });
+}, { poseSelection: atlasPoseSelection });
 const poseDetails = byId('poseDetails');
-const inlineAtlas = mountAtlas(byId('inlinePoseAtlas'), (reference) => {
-  selectAtlasReference(reference);
-  byId('posePickerArea').scrollIntoView({ block: 'nearest' });
-}, { pageSize: 12, poseAction: atlasPoseAction });
+const inlineAtlas = mountAtlas(byId('inlinePoseAtlas'), selectAtlasReference, { pageSize: 12, poseSelection: atlasPoseSelection });
 poseDetails.addEventListener('toggle', () => {
   if (poseDetails.open) inlineAtlas.open('pose');
   else inlineAtlas.close();

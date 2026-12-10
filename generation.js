@@ -30,6 +30,27 @@ async function upload(file, kind) {
   return { upload_id: asset.id };
 }
 
+export async function fetchAtlasImage(url, signal) {
+  const timeout = AbortSignal.timeout(20000);
+  const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  if (!response.ok) throw new Error('原图暂时无法读取，请重试。');
+  const blob = await response.blob();
+  if (!blob.size || blob.size > 8 * 1024 * 1024 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) {
+    throw new Error('原图格式或大小超出了参考图限制。');
+  }
+  return new File([blob], new URL(url).pathname.split('/').at(-1), { type: blob.type });
+}
+
+async function preparePoseImage(reference, label) {
+  if (!reference || reference.file) return reference?.file;
+  try {
+    return await fetchAtlasImage(reference.full);
+  } catch (error) {
+    const reason = error instanceof TypeError || error.name === 'TimeoutError' ? '原图加载失败，请检查网络后重试。' : error.message;
+    throw new Error(label + '：' + reason);
+  }
+}
+
 export function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -291,6 +312,10 @@ export function mountGeneration(readForm) {
     if (video.file && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
     }
+    const [startFile, endFile] = await Promise.all([
+      preparePoseImage(poseImage, '起始姿势图'),
+      preparePoseImage(endPoseImage, '结束姿势图'),
+    ]);
     const references = {
       video: video.file ? await upload(video.file, 'video') : video,
     };
@@ -298,8 +323,8 @@ export function mountGeneration(readForm) {
     if (scene) references.scene = await upload(scene, 'image');
     else if (sceneId) references.scene = { upload_id: sceneId };
     if (characterId) references.character = { asset_id: characterId };
-    if (poseImage) references.pose = await upload(poseImage, 'image');
-    if (endPoseImage) references.pose_end = await upload(endPoseImage, 'image');
+    if (startFile) references.pose = await upload(startFile, 'image');
+    if (endFile) references.pose_end = await upload(endFile, 'image');
     return { ...spec, references, request_id: crypto.randomUUID() };
   }
 

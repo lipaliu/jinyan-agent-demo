@@ -184,16 +184,26 @@ function renderScenes() {
 const poseEndpoints = [...document.querySelectorAll('[data-pose-endpoint]')];
 const poseSlotName = { start: '起始姿势', end: '结束姿势' };
 const currentPoseSlot = () => state.poseMode === 'dynamic' ? state.activeSlot : 'start';
-export const atlasPoseAction = () => '用作' + poseSlotName[currentPoseSlot()];
+export function atlasPoseSelection() {
+  return {
+    activeSlot: currentPoseSlot(),
+    start: state.poseMode !== 'none' ? state.poseImages.start?.full : null,
+    end: state.poseMode === 'dynamic' ? state.poseImages.end?.full : null,
+  };
+}
 
-function setPoseImage(slot, file, title = file?.name) {
+function setPoseImage(slot, reference) {
   const previous = state.poseImages[slot];
-  if (previous) URL.revokeObjectURL(previous.previewUrl);
-  state.poseImages[slot] = file ? { file, title, previewUrl: URL.createObjectURL(file) } : null;
+  if (previous?.file) URL.revokeObjectURL(previous.previewUrl);
+  state.poseImages[slot] = reference ? {
+    ...reference,
+    previewUrl: reference.file ? URL.createObjectURL(reference.file) : reference.thumb,
+  } : null;
   const status = document.getElementById('poseImageStatus');
   status.textContent = '';
   status.classList.remove('warn');
   renderPoseAtlas();
+  window.dispatchEvent(new Event('pose-reference-change'));
 }
 
 // Optional pose reference
@@ -219,7 +229,7 @@ function renderPoseAtlas() {
   const end = state.poseImages.end?.title || builtinPoses.end.name;
   document.getElementById('poseStateText').textContent = isNone ? '可选 · 跟随原视频动作' : isDyn ? `${start} → ${end}` : start;
   const activeSlot = currentPoseSlot();
-  document.getElementById('poseTargetHint').textContent = '图鉴选图将应用到' + poseSlotName[activeSlot] + '。';
+  document.getElementById('poseTargetHint').textContent = '点缩略图设为' + poseSlotName[activeSlot] + '。';
   document.getElementById('pickPoseImage').textContent = '上传' + poseSlotName[activeSlot] + '图';
   for (const endpoint of poseEndpoints) {
     const slot = endpoint.dataset.poseEndpoint;
@@ -340,8 +350,14 @@ export function selectCharacter(id) {
 export function selectAtlasReference(reference) {
   if (reference.kind === 'pose') {
     document.getElementById('poseDetails').open = true;
-    if (state.poseMode === 'none') document.querySelector('#poseModeTabs [data-mode="static"]').click();
-    setPoseImage(currentPoseSlot(), reference.file, reference.title);
+    const slot = reference.slot;
+    if (slot === 'end' && state.poseMode !== 'dynamic') {
+      document.querySelector('#poseModeTabs [data-mode="dynamic"]').click();
+    } else if (state.poseMode === 'none') {
+      document.querySelector('#poseModeTabs [data-mode="static"]').click();
+    }
+    state.activeSlot = slot;
+    setPoseImage(slot, reference);
     return 'poseDetails';
   }
   if (reference.kind === 'costume') {
@@ -387,8 +403,8 @@ function generationForm() {
     : character.name + '，' + character.hairLocked;
   if (!characterDescription && !characterId) throw new Error('请补充人物描述或填写方舟人像素材 ID。');
   const scene = state.sceneEnabled ? getScene() : null;
-  const poseImage = state.poseMode !== 'none' ? state.poseImages.start?.file : null;
-  const endPoseImage = state.poseMode === 'dynamic' ? state.poseImages.end?.file : null;
+  const poseImage = state.poseMode !== 'none' ? state.poseImages.start : null;
+  const endPoseImage = state.poseMode === 'dynamic' ? state.poseImages.end : null;
   let pose = '';
   if (state.poseMode === 'static' && !poseImage) pose = getPose(state.poseId).name;
   if (state.poseMode === 'dynamic') {
@@ -560,6 +576,7 @@ function bindEvents() {
         poseMannequin.setPose(getPose(state.poseId).pose);
       }
       renderPoseAtlas();
+      window.dispatchEvent(new Event('pose-reference-change'));
     });
   });
 
@@ -576,7 +593,7 @@ function bindEvents() {
       status.classList.add('warn');
       return;
     }
-    setPoseImage(currentPoseSlot(), file);
+    setPoseImage(currentPoseSlot(), { file, title: file.name });
   });
 
   for (const endpoint of poseEndpoints) {
@@ -585,6 +602,7 @@ function bindEvents() {
     target.addEventListener('click', () => {
       state.activeSlot = slot;
       renderPoseAtlas();
+      window.dispatchEvent(new Event('pose-reference-change'));
     });
     endpoint.querySelector('.pose-clear').addEventListener('click', () => {
       setPoseImage(slot, null);

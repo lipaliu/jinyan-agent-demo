@@ -1049,8 +1049,7 @@ details.mira-details > summary:hover {
 .atlas-switch,
 .atlas-filters,
 .atlas-info,
-.atlas-pagination,
-.atlas-angles {
+.atlas-pagination {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1071,7 +1070,7 @@ details.mira-details > summary:hover {
 }
 
 .atlas-switch a[aria-current],
-.atlas-angles button[aria-pressed="true"] {
+.atlas-pose-actions button[aria-pressed="true"] {
   color: #fff;
   background: #685377;
   border-color: #685377;
@@ -1150,6 +1149,51 @@ details.mira-details > summary:hover {
   aspect-ratio: 3 / 4;
   object-fit: contain;
   background: #f4f0f6;
+}
+
+.atlas-pose-card {
+  cursor: default;
+}
+
+.atlas-pose-thumbnail {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.atlas-pose-thumbnail:focus-visible {
+  outline-offset: -3px;
+}
+
+.atlas-pose-card strong {
+  font-size: 12px;
+}
+
+.atlas-pose-card .atlas-pose-angle,
+.atlas-pose-actions {
+  width: calc(100% - 16px);
+  margin-inline: 8px;
+}
+
+.atlas-pose-angle {
+  margin-top: auto;
+  padding: 3px 4px;
+  font-size: 11px;
+}
+
+.atlas-pose-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.atlas-pose-actions button {
+  padding: 4px 1px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .atlas-grid[data-kind="costume"] img {
