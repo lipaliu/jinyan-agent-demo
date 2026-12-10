@@ -249,7 +249,15 @@ class Store:
         submitters = providers if submitting_providers is None else submitting_providers
         now = time.time()
         with self.connection() as db:
-            if config and "queued" in states:
+            if "queued" not in states:
+                row = db.execute(
+                    f"""SELECT * FROM jobs WHERE state IN ({state_marks}) AND next_at<=?
+                        AND (state!='query_failed' OR background_poll_until>?) AND provider IN ({provider_marks})
+                        ORDER BY next_at,created_at,id LIMIT 1""",
+                    (*states, now, now, *providers),
+                ).fetchone()
+                return dict(row) if row else None
+            if config:
                 counts = self.active_counts(db)
                 relay_local = self.relay_submissions(db, config)
                 submitters = tuple(name for name in submitters if self.has_slot(config, name, counts, relay_local))

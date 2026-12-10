@@ -477,10 +477,14 @@ class Worker:
         elif channel == "seedance":
             allowed = ("ark", "toapis")
         providers = tuple(name for name in allowed if clients[name] and clients[name].ready)
-        if not providers:
-            return False
         limits = self.store.control.settings() if self.managed else None
         pace_relay = bool(limits and limits.get("toapis_unlimited_inflight"))
+        if stage == "poll" and pace_relay:
+            with self.relay_query_lock:
+                if self.relay_query_after > time.monotonic():
+                    providers = tuple(name for name in providers if name != "toapis")
+        if not providers:
+            return False
         schedule = {"states": STAGES[stage]} if stage else {}
         if stage in (None, "submit"):
             schedule["submitting_providers"] = self.store.open_submit_providers(providers)
