@@ -6,8 +6,10 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from .control import Control, migrate
+from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
+from . import wallet
+from .database import SCHEMA_VERSION, upgrade_wallet
 
 
 WAITING = ("queued", "provider_queued", "running", "downloading")
@@ -17,6 +19,11 @@ JOB_GROUPS = {
     "attention": ("failed", "submit_unknown", "query_failed", "archive_failed", "expired"),
     "cancelled": ("cancelled",),
 }
+JOB_VIEW = """SELECT jobs.*,
+    (SELECT points FROM job_point_records WHERE job_id=jobs.id) AS customer_points,
+    (SELECT state FROM job_point_records WHERE job_id=jobs.id) AS points_state,
+    (SELECT account_type FROM job_point_records WHERE job_id=jobs.id) AS points_account_type FROM jobs"""
+
 SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对方舟任务记录，避免重复提交。"
 
 
@@ -36,8 +43,12 @@ class Store:
         self.uploads.mkdir(parents=True, exist_ok=True)
         self.results.mkdir(exist_ok=True)
         with self.connection() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError("数据库版本高于当前程序，请使用对应的金颜版本。")
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
+            if version == 0:
+                db.executescript("""
                 CREATE TABLE IF NOT EXISTS assets (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -66,22 +77,25 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS jobs_task_receipt ON jobs(task_id) WHERE task_id IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS jobs_schedule ON jobs(state, next_at);
                 CREATE INDEX IF NOT EXISTS jobs_history ON jobs(created_at DESC);
-            """)
-            migrate(db)
-            db.executescript(BILLING_SCHEMA)
+                """)
+                migrate(db)
+                db.executescript(BILLING_SCHEMA + "\nPRAGMA user_version=1;")
+            if version < SCHEMA_VERSION:
+                upgrade_wallet(db, wallet.SCHEMA)
         self.control = Control(self)
 
     @contextmanager
     def connection(self):
         db = sqlite3.connect(self.root / "jinyan.sqlite3", timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         try:
             with db:
                 yield db
         finally:
             db.close()
 
-    def create(self, request_id, spec, *, owner=None, config=None):
+    def create(self, request_id, spec, *, owner=None, config=None, expected_rate=None):
         encoded = json.dumps(spec, ensure_ascii=False, sort_keys=True)
         key = uuid4().hex
         now = time.time()
@@ -91,7 +105,7 @@ class Store:
             if row:
                 if row["owner_id"] != owner or row["spec"] != encoded:
                     raise RequestConflict
-                return dict(row)
+                return self._job(db, row["id"])
             if config and owner:
                 pending = db.execute("SELECT count(*) FROM jobs WHERE owner_id=? AND state='queued'", (owner,)).fetchone()
                 if pending[0] >= config["max_queued_per_user"]:
@@ -101,21 +115,27 @@ class Store:
                    VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
                 (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None),
             )
-            return dict(db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone())
+            if config and owner:
+                wallet.admit(db, key, owner, spec, expected_rate)
+            return self._job(db, key)
 
     def request_receipt(self, request_id, spec, *, owner=None):
         with self.connection() as db:
             row = db.execute("SELECT * FROM jobs WHERE request_id=?", (request_id,)).fetchone()
-        if row is None:
-            return None
-        if row["owner_id"] != owner or json.loads(row["spec"]) != spec:
-            raise RequestConflict
-        return dict(row)
+            if row is None:
+                return None
+            if row["owner_id"] != owner or json.loads(row["spec"]) != spec:
+                raise RequestConflict
+            return self._job(db, row["id"])
 
     def get(self, key):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM jobs WHERE id = ?", (key,)).fetchone()
-            return dict(row) if row else None
+            return self._job(db, key)
+
+    @staticmethod
+    def _job(db, key):
+        row = db.execute(JOB_VIEW + " WHERE id=?", (key,)).fetchone()
+        return dict(row) if row else None
 
     def history(self, limit, offset, *, states=(), search="", before=None, owner=None):
         filters = []
@@ -137,7 +157,7 @@ class Store:
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with self.connection() as db:
             return [dict(row) for row in db.execute(
-                "SELECT * FROM jobs" + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                JOB_VIEW + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*values, limit, offset)
             )]
 
@@ -165,13 +185,15 @@ class Store:
     def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0):
         now = time.time()
         with self.connection() as db:
-            db.execute(
+            updated = db.execute(
                 """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
                    updated_at = ?, next_at = ?, attempts = ?,
                    provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END)
                    WHERE id = ?""",
                 (state, task_id, error, now, now + delay, attempts, task_id, now, key)
-            )
+            ).rowcount
+            if updated:
+                wallet.finish(db, key, state)
 
     def transition(self, key, previous, state, *, task_id=None, error=None, delay=0):
         now = time.time()
@@ -184,9 +206,30 @@ class Store:
                        WHERE id = ? AND state = ?""",
                     (state, task_id, error, now, now + delay, state, now, key, previous),
                 ).rowcount
+                if changed:
+                    wallet.finish(db, key, state)
         except sqlite3.IntegrityError as exc:
             raise RequestConflict from exc
         return bool(changed)
+
+    def close_unfulfilled(self, key, evidence, actor):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = db.execute("SELECT state FROM jobs WHERE id=?", (key,)).fetchone()
+            if not job:
+                return False
+            existing = db.execute("SELECT evidence FROM job_review_closures WHERE job_id=?", (key,)).fetchone()
+            if existing and existing["evidence"] == evidence:
+                return True
+            if job["state"] not in ("submit_unknown", "query_failed", "archive_failed"):
+                raise SettingsConflict("只能终止已暂停且确认无法交付的任务。")
+            now = time.time()
+            db.execute("INSERT INTO job_review_closures VALUES (?,?,?,?,?)", (key, job["state"], evidence, actor, now))
+            db.execute("UPDATE jobs SET state='failed', error=?, updated_at=?, next_at=? WHERE id=?",
+                       ("管理员已核实任务无法交付，任务已终止。", now, now, key))
+            wallet.finish(db, key, "failed")
+            wallet.audit_event(db, actor, "job_close_no_delivery", key, {"previous_state": job["state"]})
+            return True
 
     def recover(self):
         now = time.time()

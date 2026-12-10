@@ -41,6 +41,8 @@ def view_job(job):
         "created_at": job["created_at"], "updated_at": job["updated_at"],
         "owner_id": job.get("owner_id"),
         "usage": json.loads(job["provider_usage"]) if job.get("provider_usage") else None,
+        "points": job.get("customer_points"), "points_state": job.get("points_state"),
+        "points_account_type": job.get("points_account_type"),
     }
 
 

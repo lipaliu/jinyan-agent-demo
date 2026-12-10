@@ -8,9 +8,10 @@ from uuid import uuid4
 
 from flask import Blueprint, abort, g, jsonify, request
 
-from . import links
+from . import links, wallet
 from .billing import Billing
 from .control import safe_user
+from .database import DB_FILENAME, SCHEMA_VERSION, check_database
 from .media import DEFAULT_TOS_REGION, TosStorage
 from .seedance import MODELS, Ark, ArkError, create_payload
 from .store import JOB_GROUPS
@@ -89,6 +90,22 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             raise ValueError("记录编号无效。")
         return ident
 
+    def require_super_admin():
+        if not g.user["is_super_admin"]:
+            abort(403, "需要超级管理员权限。")
+
+    def revision_of(body):
+        revision = body.get("revision")
+        if type(revision) is not int or revision < 0:
+            abort(400, "配置版本无效。")
+        return revision
+
+    def offset_of_request():
+        offset = request.args.get("offset", 0, type=int)
+        if not 0 <= offset < 2**63:
+            abort(400, "分页偏移量无效。")
+        return offset
+
     @console.get("/api/account/session")
     def account_session():
         return jsonify(enabled=True, user=g.user)
@@ -133,14 +150,20 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         return jsonify(
             services={"ark": worker.ark.ready, "tos": worker.storage is not None, "links": "links" in saved,
                       "worker": worker_alive() if worker_alive is not None else None, "database": True},
-            disk={"free": disk.free, "total": disk.total}, settings=control.settings(),
+            disk={"free": disk.free, "total": disk.total}, settings=control.settings(), schema_version=SCHEMA_VERSION,
             jobs={row["state"]: row["count"] for row in rows("SELECT state,count(*) AS count FROM jobs GROUP BY state")},
             tos={"bucket": worker.storage.bucket, "region": getattr(worker.storage, "region", None)}
             if worker.storage else None, persisted=sorted(saved), usage=usage,
         )
 
+    @console.get("/api/admin/database/check")
+    def database_check():
+        require_super_admin()
+        return jsonify(check_database(store.root / DB_FILENAME))
+
     @console.put("/api/admin/settings")
     def update_settings():
+        require_super_admin()
         result = control.save_settings(data())
         audit("settings", str(result["revision"]))
         return jsonify(result)
@@ -163,6 +186,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.post("/api/admin/connection/<service>")
     def connection(service):
+        require_super_admin()
         body = data()
         save = flag(body, "save")
         try:
@@ -215,14 +239,22 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     @console.post("/api/admin/users")
     def create_user():
         body = data()
-        user = control.create_user(body.get("username"), body.get("password"), body.get("role"))
+        role = body.get("role")
+        account_type = body.get("account_type", "internal")
+        if role != "user" or account_type != "internal":
+            require_super_admin()
+        user = control.create_user(body.get("username"), body.get("password"), role, account_type=account_type)
         audit("user_create", user["id"])
         return jsonify(user), 201
 
     @console.patch("/api/admin/users/<ident>")
     def update_user(ident):
         body = data()
-        user = control.set_user(ident, role=body.get("role"), enabled=body.get("enabled"), password=body.get("password"))
+        try:
+            user = control.set_user(ident, role=body.get("role"), enabled=body.get("enabled"), password=body.get("password"),
+                                    account_type=body.get("account_type"), privileged=bool(g.user["is_super_admin"]))
+        except PermissionError as error:
+            abort(403, str(error))
         if not user:
             abort(404, "账号不存在。")
         audit("user_update", ident)
@@ -242,6 +274,13 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         return jsonify(items=[{**view_job(job), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
                        next_offset=offset + 50 if len(jobs) > 50 else None)
 
+    @console.post("/api/admin/jobs/<job_id>/close-unfulfilled")
+    def close_unfulfilled(job_id):
+        require_super_admin()
+        if not store.close_unfulfilled(job_id, field(data(), "evidence", 240), g.user["id"]):
+            abort(404, "任务不存在。")
+        return jsonify(ok=True)
+
     @console.get("/api/account/credits")
     def account_credits():
         return jsonify(billing.credits(g.user["id"]))
@@ -250,9 +289,12 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     def billing_report():
         offset = request.args.get("offset", 0, type=int)
         owner = request.args.get("owner") or None
+        state = request.args.get("state", "")
         if not 0 <= offset < 2**63 or owner and not IDENTIFIER.fullmatch(owner):
             abort(400, "计费筛选条件无效。")
-        return jsonify(billing.report(owner=owner, offset=offset))
+        if state not in ("", "pending", "confirmed", "zero", "unsubmitted"):
+            abort(400, "未知的核账状态。")
+        return jsonify(billing.report(owner=owner, offset=offset, state=state, query=request.args.get("q", "")[:160]))
 
     @console.get("/api/admin/credits/<owner>")
     def admin_credits(owner):
@@ -262,6 +304,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.post("/api/admin/credits/<owner>")
     def adjust_credits(owner):
+        require_super_admin()
         body = data()
         request_id = field(body, "request_id", 32)
         delta = body.get("delta")
@@ -276,6 +319,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.put("/api/admin/billing/<job_id>")
     def confirm_cost(job_id):
+        require_super_admin()
         body = data()
         amount, revision = body.get("amount_fen"), body.get("revision")
         if type(amount) is not int or not 0 <= amount <= 1_000_000_000 or type(revision) is not int or revision < 0:
@@ -284,6 +328,92 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         if recorded is None:
             abort(404, "任务不存在。")
         return jsonify(revision=recorded)
+
+    @console.get("/api/admin/billing/<job_id>/evidence")
+    def cost_history(job_id):
+        require_super_admin()
+        return jsonify(items=rows("""SELECT c.revision,c.amount_fen,c.evidence,c.updated_at,u.username
+                                      FROM provider_cost_revisions c LEFT JOIN users u ON u.id=c.actor_id
+                                      WHERE c.job_id=? ORDER BY c.revision DESC LIMIT 100""", (job_id,)))
+
+    @console.get("/api/account/points-quote")
+    def points_quote():
+        model = request.args.get("model")
+        duration = request.args.get("duration", type=int)
+        if model not in MODELS or duration not in (5, 10, 15):
+            abort(400, "请选择金颜支持的模型和生成时长。")
+        if model not in control.settings()["models"]:
+            abort(400, "该模型当前未开放。")
+        with store.connection() as db:
+            return jsonify(wallet.quote(db, g.user["id"], model, duration))
+
+    @console.get("/api/admin/billing/rules")
+    def point_rates():
+        require_super_admin()
+        return jsonify(items=wallet.rates(store))
+
+    @console.put("/api/admin/billing/rules/<model>")
+    def set_point_rate(model):
+        require_super_admin()
+        body = data()
+        points = body.get("points_per_second")
+        if model not in MODELS or type(points) is not int or not 0 <= points <= 100_000:
+            abort(400, "模型或每秒积分设置无效。")
+        return jsonify(wallet.save_rate(store, model, points, flag(body, "enabled"), revision_of(body), g.user["id"]))
+
+    @console.get("/api/admin/point-packages")
+    def all_point_packages():
+        require_super_admin()
+        return jsonify(items=wallet.packages(store))
+
+    @console.put("/api/admin/point-packages")
+    def set_point_package():
+        require_super_admin()
+        body = data()
+        points, amount = body.get("points"), body.get("amount_fen")
+        if type(points) is not int or not 1 <= points <= 1_000_000 or type(amount) is not int or not 1 <= amount <= 100_000_000:
+            abort(400, "请填写有效的套餐积分和金额。")
+        return jsonify(id=wallet.write_package(store, item_id(body), field(body, "title", 60),
+                                              points, amount, flag(body, "enabled"), revision_of(body), g.user["id"]))
+
+    @console.get("/api/account/point-packages")
+    def published_point_packages():
+        return jsonify(items=wallet.packages(store, published=True))
+
+    @console.get("/api/account/point-orders")
+    def own_point_orders():
+        return jsonify(wallet.orders(store, owner=g.user["id"], offset=offset_of_request()))
+
+    @console.post("/api/account/point-orders")
+    def create_point_order():
+        body = data()
+        key, package = field(body, "request_id", 32), field(body, "package_id", 32)
+        if not IDENTIFIER.fullmatch(key) or not IDENTIFIER.fullmatch(package):
+            abort(400, "订单请求编号或套餐无效。")
+        return jsonify(wallet.make_order(store, g.user["id"], key, package, revision_of(body))), 201
+
+    @console.post("/api/account/point-orders/<ident>/cancel")
+    def cancel_point_order(ident):
+        if not wallet.cancel_order(store, g.user["id"], ident):
+            abort(404, "找不到可取消的订单。")
+        return jsonify(ok=True)
+
+    @console.get("/api/admin/point-orders")
+    def all_point_orders():
+        require_super_admin()
+        return jsonify(wallet.orders(store, offset=offset_of_request()))
+
+    @console.post("/api/admin/point-orders/<ident>/confirm")
+    def confirm_point_order(ident):
+        require_super_admin()
+        body = data()
+        amount = body.get("amount_fen")
+        if type(amount) is not int or not 1 <= amount <= 100_000_000:
+            abort(400, "请填写有效的实收金额。")
+        order = wallet.accept_order(store, ident, field(body, "receipt", 120), amount, g.user["id"])
+        if not order:
+            abort(404, "订单不存在。")
+        return jsonify(order)
 
     @console.get("/api/templates")
     def available_templates():
@@ -366,11 +496,26 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     @console.get("/api/admin/operations")
     def operations():
         target = request.args.get("q", "")[:120]
-        return jsonify(items=rows(
+        kind = request.args.get("kind", "")
+        categories = {
+            "": (), "requests": ("request",), "accounts": ("login", "user_create", "user_update", "password_change"),
+            "settings": ("settings", "connection_save", "connection_test", "scene_visibility", "template_save"),
+            "billing": ("points_adjustment", "provider_cost", "model_point_rate", "point_package", "point_order_paid"),
+            "tasks": ("admin_job_access", "link_resolved", "job_close_no_delivery"),
+            "communications": ("notice_save", "feedback_reply"),
+        }
+        if kind not in categories:
+            abort(400, "未知的日志分类。")
+        actions = categories[kind]
+        sql_filter = " AND action IN (" + ",".join("?" for _ in actions) + ")" if actions else ""
+        offset = offset_of_request()
+        result = rows(
             "SELECT operations.*,users.username FROM operations LEFT JOIN users ON users.id=actor "
-            "WHERE (?='' OR instr(target,?)>0 OR instr(action,?)>0) ORDER BY operations.id DESC LIMIT 100",
-            (target, target, target),
-        ))
+            "WHERE (?='' OR instr(target,?)>0 OR instr(action,?)>0 OR instr(COALESCE(users.username,''),?)>0)"
+            + sql_filter + " ORDER BY operations.id DESC LIMIT 51 OFFSET ?",
+            (target, target, target, target, *actions, offset),
+        )
+        return jsonify(items=result[:50], next_offset=offset + 50 if len(result) > 50 else None)
 
     @console.get("/api/admin/assets")
     def assets():

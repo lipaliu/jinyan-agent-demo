@@ -4,6 +4,7 @@ import { mountManagementNavigation } from './management-nav.js';
 const byId = id => document.getElementById(id);
 const runtime = byId('admin-content');
 const adminMessage = byId('admin-message');
+let superAdmin = false;
 const models = ['seedance-2.0', 'seedance-2.5'];
 const statusOptions = [['', '全部状态'], ['active', '处理中'], ['success', '已完成'],
   ['attention', '待核查'], ['cancelled', '已取消']];
@@ -109,7 +110,8 @@ function action(text, callback) {
     try {
       await callback();
     } catch (error) {
-      message(adminMessage, error.message, true);
+      const destination = byId('account-page').hidden ? adminMessage : byId('account-purchase-message');
+      message(destination, error.message, true);
     } finally {
       button.disabled = false;
     }
@@ -178,6 +180,17 @@ function jobLine(host, job) {
     }));
   }
   item.append(actions);
+  if (superAdmin && ['submit_unknown', 'query_failed', 'archive_failed'].includes(job.state)) {
+    const details = element('details');
+    details.append(element('summary', '核实无法交付后终止'));
+    const close = form(details, async () => {
+      if (!confirm('确认终止任务并释放用户预留积分？供应商账单仍需独立核查。')) return;
+      await request('/api/admin/jobs/' + encodeURIComponent(job.id) + '/close-unfulfilled', values(close));
+      await showTab('jobs');
+    }, '确认终止任务');
+    input(close, '核实依据', 'evidence', { required: true, maxLength: 240 });
+    item.append(details);
+  }
 }
 
 async function overview(host) {
@@ -192,6 +205,15 @@ async function overview(host) {
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
   summary.append(element('p', '任务状态 ' + Object.entries(state.jobs).map(([key, value]) => key + ' ' + value).join('，')));
   summary.append(element('p', '已有方舟单号 ' + state.usage.receipts + '，其中有用量凭证 ' + state.usage.with_usage));
+  summary.append(element('p', '数据库结构版本 ' + state.schema_version));
+  if (!superAdmin) return;
+  const databaseResult = element('p', '', 'message');
+  databaseResult.role = 'status';
+  summary.append(action('检查数据库', async () => {
+    const report = await api('/api/admin/database/check');
+    const counts = Object.entries(report.counts).map(([name, count]) => name + ' ' + count).join('，');
+    message(databaseResult, '完整性检查通过 · 结构版本 ' + report.schema_version + ' · ' + counts);
+  }), databaseResult);
   const services = element('div', undefined, 'grid');
   host.append(services);
 
@@ -267,6 +289,7 @@ async function settings(host) {
     preview.hidden = false;
   }), preview);
   box.append(element('p', '新任务记录提交时的创作规范和查询参数。暂停接单时，已受理任务继续查询和归档。'));
+  if (!superAdmin) for (const control of config.elements) control.disabled = true;
 }
 
 async function jobs(host) {
@@ -354,10 +377,13 @@ async function users(host) {
   }, '新增账号');
   input(add, '账号名', 'username', { required: true, maxLength: 32 });
   input(add, '初始密码', 'password', { type: 'password', required: true, maxLength: 128, autocomplete: 'new-password' });
-  const roles = [['user', '用户'], ['admin', '管理员']];
+  const roles = superAdmin ? [['user', '用户'], ['admin', '管理员'], ['super_admin', '超级管理员']] : [['user', '用户']];
   input(add, '角色', 'role', { options: roles });
+  const types = [['internal', '内部统计'], ['external', '积分扣费']];
+  if (superAdmin) input(add, '账号计费类型', 'account_type', { options: types });
   for (const user of (await api('/api/admin/users')).items) {
-    const item = row(box, user.username);
+    const item = row(box, user.username, user.account_type === 'internal' ? '内部统计' : '积分扣费');
+    if (!superAdmin && user.role === 'admin') continue;
     const edit = form(item, async () => {
       const { password, ...payload } = values(edit);
       if (password) payload.password = password;
@@ -365,7 +391,8 @@ async function users(host) {
       await showTab('users');
     });
     edit.classList.add('two');
-    input(edit, '角色', 'role', { options: roles, value: user.role });
+    input(edit, '角色', 'role', { options: roles, value: user.is_super_admin ? 'super_admin' : user.role });
+    if (superAdmin) input(edit, '账号计费类型', 'account_type', { options: types, value: user.account_type });
     input(edit, '启用账号', 'enabled', { type: 'checkbox', value: user.enabled });
     input(edit, '重置密码（选填）', 'password', { type: 'password', maxLength: 128, autocomplete: 'new-password' });
   }
@@ -407,6 +434,16 @@ function money(fen) {
   return '¥' + (fen / 100).toFixed(2);
 }
 
+function parseCurrency(text) {
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(text)) throw new Error('金额最多保留两位小数。');
+  const [yuan, cents = ''] = text.split('.');
+  return Number(yuan) * 100 + Number(cents.padEnd(2, '0'));
+}
+
+function balanceLine(data) {
+  return '当前余额 ' + data.balance + ' 积分 · 已预留 ' + data.held + ' · 可用 ' + data.available;
+}
+
 function creditHistory(host, entries) {
   host.replaceChildren();
   for (const entry of entries) {
@@ -418,22 +455,26 @@ function creditHistory(host, entries) {
 
 function costRow(host, job) {
   const status = job.amount_fen !== null ? '已核实 ' + money(job.amount_fen)
-    : job.task_id || job.state === 'submit_unknown' ? '待核账' : '尚无方舟计费记录';
+    : job.provider_cost_pending ? '待核账' : '尚无方舟计费记录';
   const usage = job.provider_usage ? Object.entries(job.provider_usage).map(([key, value]) => key + ' ' + value).join('，')
     : '暂无供应商用量';
   const item = row(host, job.title, [job.owner || '历史任务', job.model, status, usage].join(' · '));
   item.append(element('p', '方舟单号 ' + (job.task_id || '—') + ' · 任务编号 ' + job.id));
+  if (job.points != null) {
+    const states = { pending: '待结算', settled: '已结算', released: '已释放' };
+    item.append(element('p', (job.points_account_type === 'internal' ? '内部用量 ' : '用户积分 ')
+      + job.points + ' · ' + states[job.points_state]));
+  }
 
-  if (!job.task_id && !['failed', 'cancelled', 'expired'].includes(job.state)) return;
+  if (job.closure_evidence) item.append(element('p', '任务终止依据 ' + job.closure_evidence));
+  if (!superAdmin || !job.task_id && !['failed', 'cancelled', 'expired'].includes(job.state)) return;
   const details = element('details');
   details.append(element('summary', job.evidence ? '查看或更正费用凭证' : '登记费用凭证'));
   item.append(details);
   let revision = job.revision;
   const record = form(details, async () => {
     const payload = values(record);
-    if (!/^\d{1,8}(\.\d{1,2})?$/.test(payload.amount)) throw new Error('金额最多保留两位小数。');
-    const [yuan, cents = ''] = payload.amount.split('.');
-    const amount_fen = Number(yuan) * 100 + Number(cents.padEnd(2, '0'));
+    const amount_fen = parseCurrency(payload.amount);
     const result = await request('/api/admin/billing/' + encodeURIComponent(job.id),
       { amount_fen, evidence: payload.evidence, revision }, 'PUT');
     revision = result.revision;
@@ -443,12 +484,21 @@ function costRow(host, job) {
     required: true, maxLength: 11, value: job.amount_fen === null ? '' : (job.amount_fen / 100).toFixed(2),
   });
   input(record, '账单明细号或零费用依据', 'evidence', { required: true, maxLength: 240, value: job.evidence || '' });
+  if (job.evidence) {
+    const history = element('div');
+    details.append(action('查看凭证版本', async () => {
+      const { items } = await api('/api/admin/billing/' + encodeURIComponent(job.id) + '/evidence');
+      history.replaceChildren();
+      for (const entry of items) row(history, '版本 ' + entry.revision + ' · ' + money(entry.amount_fen), entry.evidence);
+    }), history);
+  }
 }
 
 async function billing(host) {
   const { items: users } = await api('/api/admin/users');
   const accounts = users.map(user => [user.id, user.username]);
   const points = card('账号积分', host);
+  points.hidden = !superAdmin;
   const pointsBalance = element('p', '选择账号查看积分余额和流水。');
   const ledger = element('div');
   let pending = null;
@@ -478,7 +528,7 @@ async function billing(host) {
     }
     const data = await api('/api/admin/credits/' + encodeURIComponent(owner));
     if (account.value !== owner) return;
-    pointsBalance.textContent = '当前余额 ' + data.balance + ' 积分';
+    pointsBalance.textContent = balanceLine(data);
     creditHistory(ledger, data.entries);
   }
   account.onchange = () => loadCredits().catch(error => message(adminMessage, error.message, true));
@@ -486,17 +536,24 @@ async function billing(host) {
   const costs = card('供应商费用核账', host);
   const options = element('form', undefined, 'inline');
   const filter = input(options, '按账号筛选', 'billOwner', { options: [['', '全部账号'], ...accounts] });
+  const state = input(options, '核账状态', 'billState', { options: [
+    ['', '全部状态'], ['pending', '待核账'], ['confirmed', '已核实'], ['zero', '已核实零费用'], ['unsubmitted', '尚无计费记录'],
+  ] });
+  const query = input(options, '任务名称、单号或凭证', 'billQuery', { maxLength: 160 });
   options.append(element('button', '查询'));
   const summary = element('p');
   const output = element('div');
   costs.append(options, summary, output);
+  let filters = { owner: '', state: '', q: '' };
+  let costRequest = 0;
   async function loadCosts(offset = 0) {
-    const owner = filter.value;
-    const data = await api('/api/admin/billing?' + new URLSearchParams({ owner, offset }));
-    if (filter.value !== owner) return;
+    const current = ++costRequest;
+    const data = await api('/api/admin/billing?' + new URLSearchParams({ ...filters, offset }));
+    if (current !== costRequest) return;
     const total = data.totals;
     summary.textContent = [total.tasks + ' 笔任务', total.with_usage + ' 笔有用量', total.pending + ' 笔待核账',
-      total.confirmed ? total.confirmed + ' 笔已确认，共 ' + money(total.confirmed_fen) : '暂无已确认金额'].join(' · ');
+      total.confirmed ? total.confirmed + ' 笔已确认，共 ' + money(total.confirmed_fen) : '暂无已确认金额',
+      '外部结算 ' + total.charged_points + ' 积分', '内部记账 ' + total.internal_points + ' 积分'].join(' · ');
     if (!offset) output.replaceChildren();
     output.querySelector('[data-load-more]')?.remove();
     for (const job of data.items) costRow(output, job);
@@ -509,26 +566,116 @@ async function billing(host) {
   }
   options.onsubmit = event => {
     event.preventDefault();
+    filters = { owner: filter.value, state: state.value, q: query.value.trim() };
     loadCosts().catch(error => message(adminMessage, error.message, true));
   };
   await loadCosts();
+  if (superAdmin) await pointManagement(host);
+}
+
+async function pointManagement(host) {
+  const [rates, packages, orders] = await Promise.all([
+    api('/api/admin/billing/rules'), api('/api/admin/point-packages'), api('/api/admin/point-orders'),
+  ]);
+  const rateCard = card('模型积分定价', host);
+  rateCard.append(element('p', '启用后，新任务按模型每秒积分与生成时长计算。内部账号记账，外部账号预留积分并在成片归档后结算。'));
+  for (const rate of rates.items) {
+    const item = row(rateCard, rate.model, '规则版本 ' + rate.revision);
+    let revision = rate.revision;
+    const edit = form(item, async () => {
+      const result = await request('/api/admin/billing/rules/' + encodeURIComponent(rate.model),
+        { ...values(edit), revision }, 'PUT');
+      revision = result.revision;
+      item.querySelector('p').textContent = '规则版本 ' + revision;
+    });
+    edit.classList.add('two');
+    input(edit, '每秒积分', 'points_per_second', { type: 'number', min: 0, max: 100000, required: true,
+      value: rate.points_per_second });
+    input(edit, '启用积分规则', 'enabled', { type: 'checkbox', value: rate.enabled });
+  }
+  const packageCard = card('积分套餐', host);
+  let current = null;
+  const editor = form(packageCard, async () => {
+    const payload = values(editor);
+    await request('/api/admin/point-packages', {
+      ...payload, id: current?.id, revision: current?.revision || 0, amount_fen: parseCurrency(payload.price),
+    }, 'PUT');
+    await showTab('billing');
+  }, '保存套餐');
+  input(editor, '套餐名称', 'title', { maxLength: 60, required: true });
+  input(editor, '发放积分', 'points', { type: 'number', min: 1, max: 1000000, required: true });
+  input(editor, '套餐金额（元）', 'price', { required: true, maxLength: 11 });
+  input(editor, '向用户开放', 'enabled', { type: 'checkbox' });
+  editor.append(action('新建套餐', () => {
+    current = null;
+    editor.reset();
+  }));
+  for (const item of packages.items) {
+    row(packageCard, item.title, [item.points + ' 积分', money(item.amount_fen), item.enabled ? '已开放' : '未开放'].join(' · '))
+      .append(action('编辑套餐', () => {
+        current = item;
+        setFields(editor, { ...item, price: (item.amount_fen / 100).toFixed(2) });
+      }));
+  }
+  const ordersCard = card('积分订单核对', host);
+  ordersCard.append(element('p', '按实收金额和独立收款流水号核对，确认后发放订单中的积分。'));
+  const list = element('div');
+  ordersCard.append(list);
+  function renderOrders(payload) {
+    list.querySelector('[data-load-more]')?.remove();
+    if (!payload.items.length && !list.childElementCount) list.append(element('p', '暂无积分订单。'));
+    for (const item of payload.items) {
+      const status = { pending: '待核款', paid: '已到账', cancelled: '已取消' };
+      const detail = row(list, item.package_title,
+        [item.username, item.points + ' 积分', money(item.amount_fen), status[item.state], item.id].join(' · '));
+      if (item.receipt) detail.append(element('p', '核款流水 ' + item.receipt));
+      if (item.state !== 'pending') continue;
+      const check = form(detail, async () => {
+        const { receipt, amount } = values(check);
+        await request('/api/admin/point-orders/' + encodeURIComponent(item.id) + '/confirm',
+          { receipt, amount_fen: parseCurrency(amount) });
+        await showTab('billing');
+      }, '确认到账并发放');
+      check.classList.add('two');
+      input(check, '实收金额（元）', 'amount', { required: true, maxLength: 11 });
+      input(check, '收款流水号', 'receipt', { required: true, maxLength: 120 });
+    }
+    if (payload.next_offset !== null) {
+      const more = action('更多订单', async () => {
+        renderOrders(await api('/api/admin/point-orders?offset=' + payload.next_offset));
+      });
+      more.dataset.loadMore = 'true';
+      list.append(more);
+    }
+  }
+  renderOrders(orders);
 }
 
 async function operations(host) {
   const box = card('操作记录和请求编号', host);
   const search = element('form', undefined, 'inline');
-  const query = input(search, '动作、任务或请求编号', 'q');
+  const query = input(search, '账号、动作或请求编号', 'q');
+  const kind = input(search, '日志分类', 'kind', { options: [
+    ['', '全部日志'], ['requests', '异常请求'], ['accounts', '账号与权限'], ['settings', '后台配置'],
+    ['billing', '积分与费用'], ['tasks', '任务与素材'], ['communications', '公告与反馈'],
+  ] });
   search.append(element('button', '查询'));
   const output = element('div');
   box.append(search, output);
-  async function load() {
-    const response = await api('/api/admin/operations?' + new URLSearchParams({ q: query.value }));
-    output.replaceChildren();
+  async function load(offset = 0) {
+    const response = await api('/api/admin/operations?' + new URLSearchParams({ q: query.value, kind: kind.value, offset }));
+    if (!offset) output.replaceChildren();
+    output.querySelector('[data-load-more]')?.remove();
     for (const item of response.items) {
       const timestamp = new Date(item.created_at * 1000).toLocaleString();
       row(output, [timestamp, item.username || '系统', item.action].join(' · '), [item.target, item.detail].join(' '));
     }
-    if (!response.items.length) output.append(element('p', '没有匹配记录。'));
+    if (!offset && !response.items.length) output.append(element('p', '没有匹配记录。'));
+    if (response.next_offset !== null) {
+      const more = action('更多日志', () => load(response.next_offset));
+      more.dataset.loadMore = 'true';
+      output.append(more);
+    }
   }
   search.onsubmit = event => {
     event.preventDefault();
@@ -561,9 +708,7 @@ async function showTab(name) {
 async function loadAccount(user) {
   byId('account-page').hidden = false;
   byId('account-name').textContent = user.username + ' · ' + (user.role === 'admin' ? '管理员' : '用户');
-  const points = await api('/api/account/credits');
-  byId('account-credit-balance').textContent = '当前余额 ' + points.balance + ' 积分';
-  creditHistory(byId('account-credit-records'), points.entries);
+  await loadOwnWallet(user);
   const password = byId('password-form');
   password.onsubmit = async event => {
     event.preventDefault();
@@ -609,6 +754,47 @@ async function loadAccount(user) {
   await refresh();
 }
 
+async function loadOwnWallet(user) {
+  const [points, packages, orders] = await Promise.all([
+    api('/api/account/credits'), api('/api/account/point-packages'), api('/api/account/point-orders'),
+  ]);
+  byId('account-credit-balance').textContent = balanceLine(points);
+  creditHistory(byId('account-credit-records'), points.entries);
+  const catalog = byId('account-packages');
+  const history = byId('account-orders');
+  catalog.replaceChildren();
+  history.replaceChildren();
+  const status = byId('account-purchase-message');
+  if (!packages.items.length) catalog.append(element('p', '暂无开放的积分套餐。'));
+  for (const item of packages.items) {
+    const shelf = row(catalog, item.title, money(item.amount_fen) + ' · ' + item.points + ' 积分');
+    const storageKey = ['jinyan-point-order', user.id, item.id, item.revision].join(':');
+    let key = null;
+    shelf.append(action('创建积分订单', async () => {
+      try { key ||= sessionStorage.getItem(storageKey); } catch {}
+      key ||= crypto.randomUUID().replaceAll('-', '');
+      try { sessionStorage.setItem(storageKey, key); } catch {}
+      const order = await request('/api/account/point-orders', {
+        request_id: key, package_id: item.id, revision: item.revision,
+      });
+      try { sessionStorage.removeItem(storageKey); } catch {}
+      message(status, '订单 ' + order.id + ' 已创建，请联系管理员核对线下付款。');
+      await loadOwnWallet(user);
+    }));
+  }
+  const states = { pending: '待核款', paid: '已到账', cancelled: '已取消' };
+  if (!orders.items.length) history.append(element('p', '暂无积分订单。'));
+  for (const order of orders.items) {
+    const details = row(history, order.package_title,
+      [states[order.state], money(order.amount_fen), order.points + ' 积分', order.id].join(' · '));
+    if (order.state === 'pending') details.append(action('取消订单', async () => {
+      await request('/api/account/point-orders/' + encodeURIComponent(order.id) + '/cancel', {});
+      message(status, '订单已取消。');
+      await loadOwnWallet(user);
+    }));
+  }
+}
+
 async function start() {
   const { user } = await api('/api/account/session');
   if (location.pathname === '/login') {
@@ -634,6 +820,7 @@ async function start() {
     location.replace('/login');
     return;
   }
+  superAdmin = Boolean(user.is_super_admin);
   byId('console-layout').classList.add('has-sidebar');
   byId('console-sidebar').hidden = false;
   byId('login-brand').hidden = true;

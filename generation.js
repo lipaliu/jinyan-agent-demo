@@ -48,6 +48,11 @@ function jobElement(job, onAction, canReconcile) {
     el('span', 'job-status status-' + job.group, job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
   );
   item.append(header);
+  if (job.points != null) {
+    const states = { pending: job.points_account_type === 'internal' ? '待记账' : '已预留',
+      settled: job.points_account_type === 'internal' ? '已记账' : '已扣除', released: '已释放' };
+    item.append(el('p', 'field-hint', (states[job.points_state] || '任务积分') + ' ' + job.points + ' 积分'));
+  }
   if (job.progress != null) {
     const bar = el('progress', 'run-progress');
     bar.max = 100;
@@ -140,6 +145,8 @@ export function mountGeneration(readForm) {
   let pendingKey = 'jinyan-pending-job';
   let defaultsApplied = false;
   let canReconcile = false;
+  let priceQuote = null;
+  let quoteRequest = 0;
 
   function readPending() {
     try {
@@ -176,6 +183,33 @@ export function mountGeneration(readForm) {
   const keyInput = byId('arkKeyInput');
   const tosForm = byId('tosForm');
   const tosMessage = byId('tosMessage');
+  const quoteBanner = byId('pointsQuote');
+
+  function quoteKey(model = byId('modelSelect').value, duration = byId('durationSelect').value) {
+    return model + ':' + duration;
+  }
+
+  async function refreshQuote() {
+    if (!config?.managed) return;
+    const attempt = ++quoteRequest;
+    const model = byId('modelSelect').value;
+    const duration = byId('durationSelect').value;
+    try {
+      const quote = await api('/api/account/points-quote?' + new URLSearchParams({ model, duration }));
+      if (attempt !== quoteRequest || quoteKey() !== quoteKey(model, duration)) return;
+      priceQuote = { ...quote, key: quoteKey(model, duration) };
+      quoteBanner.hidden = !quote.enabled;
+      if (quote.enabled) {
+        quoteBanner.textContent = quote.account_type === 'internal' ? '内部用量 · ' + quote.points + ' 积分'
+          : '预计 ' + quote.points + ' 积分 · 可用 ' + quote.available + ' 积分';
+      }
+    } catch (error) {
+      if (attempt !== quoteRequest) return;
+      priceQuote = null;
+      quoteBanner.hidden = false;
+      quoteBanner.textContent = error.message;
+    }
+  }
 
   function showConfig() {
     keyForm.hidden = config.managed || config.generation_ready;
@@ -213,6 +247,7 @@ export function mountGeneration(readForm) {
     try {
       config = await api('/api/config');
       showConfig();
+      void refreshQuote();
       if (!config.generation_ready) {
         report(config.managed ? '方舟尚未就绪，请联系管理员。' : '火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
       } else if (config.paused) {
@@ -320,6 +355,11 @@ export function mountGeneration(readForm) {
     if (video.file && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
     }
+    const key = quoteKey(spec.model, spec.duration);
+    if (config.managed && (priceQuote?.key !== key || !priceQuote.allowed)) await refreshQuote();
+    if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
+    if (config.managed && !priceQuote.allowed) throw new Error('可用积分不足，请查看账户余额。');
+    const pointsRate = config.managed ? { points_rate_revision: priceQuote.rate_revision } : {};
     const references = {
       video: video.file ? await upload(video.file, 'video') : video,
     };
@@ -329,7 +369,7 @@ export function mountGeneration(readForm) {
     if (characterId) references.character = { asset_id: characterId };
     else if (portraitId) references.portrait = { atlas_id: portraitId };
     if (poseImage) references.pose = await upload(poseImage, 'image');
-    return { ...spec, references, request_id: crypto.randomUUID() };
+    return { ...spec, ...pointsRate, references, request_id: crypto.randomUUID() };
   }
 
   async function submit() {
@@ -351,9 +391,11 @@ export function mountGeneration(readForm) {
       savePending(null);
       report('任务已建单 · ' + job.id);
       recentJobLink.hidden = false;
+      void refreshQuote();
       await refreshHistory();
     } catch (error) {
       if ((error.status >= 400 && error.status < 500) || error.status === 503) savePending(null);
+      if (error.status === 402 || error.status === 409) void refreshQuote();
       report(error.message + (pending ? ' 可点「重查上次提交」核对原单。' : ''), true);
     } finally {
       busy = false;
@@ -411,6 +453,8 @@ export function mountGeneration(readForm) {
     }
   });
   button.addEventListener('click', submit);
+  byId('modelSelect').addEventListener('change', refreshQuote);
+  byId('durationSelect').addEventListener('change', refreshQuote);
   historyMore.addEventListener('click', () => refreshHistory(true));
   byId('historyRefresh').addEventListener('click', () => refreshHistory());
   historyFilter.addEventListener('change', resetHistory);

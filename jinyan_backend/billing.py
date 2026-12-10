@@ -3,6 +3,7 @@ import json
 import time
 
 from .control import SettingsConflict
+from .wallet import account_points
 
 
 SCHEMA = """
@@ -37,14 +38,14 @@ class Billing:
 
     def credits(self, owner):
         with self.store.connection() as db:
-            balance = self.balance(db, owner)
+            balances = account_points(db, owner)
             entries = db.execute("SELECT request_id,delta,reason,created_at FROM points_ledger "
                                  "WHERE owner_id=? ORDER BY created_at DESC, rowid DESC LIMIT 50", (owner,))
-            return {"balance": balance, "entries": [dict(row) for row in entries]}
+            return {**balances, "entries": [dict(row) for row in entries]}
 
     @staticmethod
     def balance(db, owner):
-        return db.execute("SELECT COALESCE(sum(delta),0) FROM points_ledger WHERE owner_id=?", (owner,)).fetchone()[0]
+        return account_points(db, owner)["balance"]
 
     def adjust(self, request_id, owner, delta, reason, actor):
         with self.store.connection() as db:
@@ -56,13 +57,13 @@ class Billing:
                 return self.balance(db, owner)
             if not db.execute("SELECT 1 FROM users WHERE id=?", (owner,)).fetchone():
                 return None
-            before = self.balance(db, owner)
-            if before + delta < 0:
-                raise SettingsConflict("积分余额不足，无法完成此项调减。")
+            totals = account_points(db, owner)
+            if totals["available"] + delta < 0:
+                raise SettingsConflict("可用积分不足，无法减去在途任务已占用的积分。")
             db.execute("INSERT INTO points_ledger VALUES (?,?,?,?,?,?)",
                        (request_id, owner, delta, reason, actor, time.time()))
             event(db, actor, "points_adjustment", owner, {"delta": delta, "request_id": request_id})
-            return before + delta
+            return totals["balance"] + delta
 
     def record_cost(self, job_id, amount, evidence, revision, actor):
         with self.store.connection() as db:
@@ -84,30 +85,51 @@ class Billing:
                    actor_id=excluded.actor_id,updated_at=excluded.updated_at,revision=excluded.revision""",
                 (job_id, amount, evidence, actor, time.time(), current + 1),
             )
+            db.execute("INSERT INTO provider_cost_revisions VALUES (?,?,?,?,?,?)",
+                       (job_id, current + 1, amount, evidence, actor, time.time()))
             event(db, actor, "provider_cost", job_id, {
                 "before": {"amount_fen": old["amount_fen"], "evidence": old["evidence"]} if old else None,
                 "after": {"amount_fen": amount, "evidence": evidence},
             })
             return current + 1
 
-    def report(self, *, owner=None, offset=0):
+    def report(self, *, owner=None, offset=0, query='', state=''):
         with self.store.connection() as db:
+            db.execute("BEGIN")
+            pending = """c.job_id IS NULL AND (j.task_id IS NOT NULL
+                         OR j.state='submit_unknown' OR closure.job_id IS NOT NULL)"""
             selection = """FROM jobs AS j
                            LEFT JOIN job_provider_costs AS c ON c.job_id=j.id
+                           LEFT JOIN job_point_records AS p ON p.job_id=j.id
                            LEFT JOIN users AS u ON u.id=j.owner_id
-                           WHERE (? IS NULL OR j.owner_id=?)"""
-            params = (owner, owner)
+                           LEFT JOIN job_review_closures AS closure ON closure.job_id=j.id
+                           WHERE (? IS NULL OR j.owner_id=?)
+                             AND (?='' OR instr(j.id,?)>0 OR instr(j.request_id,?)>0
+                                OR instr(COALESCE(j.task_id,''),?)>0 OR instr(COALESCE(c.evidence,''),?)>0
+                                OR instr(lower(COALESCE(json_extract(j.spec,'$.title'),'')),lower(?))>0)"""
+            params = (owner, owner, *([query] * 6))
+            states = {
+                "pending": pending,
+                "confirmed": "c.job_id IS NOT NULL",
+                "zero": "c.amount_fen=0",
+                "unsubmitted": f"c.job_id IS NULL AND NOT ({pending})",
+            }
+            if state:
+                selection += " AND (" + states[state] + ")"
             totals = db.execute(
-                """SELECT count(*) AS tasks, count(j.provider_usage) AS with_usage,
-                          count(c.job_id) AS confirmed,
-                          count(CASE WHEN c.job_id IS NULL
-                            AND (j.task_id IS NOT NULL OR j.state='submit_unknown') THEN 1 END) AS pending,
-                          sum(c.amount_fen) AS confirmed_fen """ + selection, params,
+                f"""SELECT count(*) AS tasks, count(j.provider_usage) AS with_usage,
+                           count(c.job_id) AS confirmed, count(CASE WHEN {pending} THEN 1 END) AS pending,
+                          sum(c.amount_fen) AS confirmed_fen,
+                          COALESCE(sum(CASE WHEN p.state='settled' AND p.account_type='external' THEN p.points ELSE 0 END),0) AS charged_points,
+                          COALESCE(sum(CASE WHEN p.state='settled' AND p.account_type='internal' THEN p.points ELSE 0 END),0) AS internal_points """
+                + selection, params,
             ).fetchone()
             rows = db.execute(
-                """SELECT j.id,j.request_id,j.task_id,j.state,j.provider_usage,j.created_at,
+                f"""SELECT j.id,j.request_id,j.task_id,j.state,j.provider_usage,j.created_at,
+                           ({pending}) AS provider_cost_pending, closure.evidence AS closure_evidence,
                           json_extract(j.spec,'$.title') AS title,json_extract(j.spec,'$.model') AS model,
-                          u.username AS owner,c.amount_fen,c.evidence,COALESCE(c.revision,0) AS revision """
+                          u.username AS owner,c.amount_fen,c.evidence,COALESCE(c.revision,0) AS revision,
+                          p.points,p.state AS points_state,p.account_type AS points_account_type """
                 + selection + " ORDER BY j.created_at DESC,j.id DESC LIMIT 51 OFFSET ?", (*params, offset),
             ).fetchall()
             return {"totals": dict(totals),

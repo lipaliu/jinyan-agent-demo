@@ -14,6 +14,7 @@ from .seedance import MODELS, TASK_ID, ArkError, public_https
 from .store import JOB_GROUPS, QueueFull, RequestConflict
 from .control import SettingsConflict
 from .console import COOKIE, register_console
+from .wallet import InsufficientPoints
 from .worker import view_job
 
 
@@ -201,6 +202,10 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     def full(error):
         return jsonify(error=str(error)), 429
 
+    @app.errorhandler(InsufficientPoints)
+    def insufficient_points(error):
+        return jsonify(error=str(error)), 402
+
     @app.get("/")
     @app.get("/<path:filename>")
     def frontend(filename="index.html"):
@@ -336,7 +341,11 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     def create():
         request.max_content_length = 32 * 1024
         owner = g.user["id"] if g.user else None
-        req_id, spec = read_spec(store, request.get_json())
+        body = request.get_json()
+        req_id, spec = read_spec(store, body)
+        expected_rate = body.get("points_rate_revision") if accounts else None
+        if expected_rate is not None and (type(expected_rate) is not int or expected_rate < 0):
+            abort(400, "积分报价版本无效。")
         try:
             with credential_lock:
                 job = store.request_receipt(req_id, spec, owner=owner)
@@ -356,7 +365,7 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                         abort(503, "尚未配置金颜的火山方舟 API Key。")
                     if "upload_id" in spec["references"]["video"] and worker.storage is None:
                         abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
-                    job = store.create(req_id, spec, owner=owner, config=config)
+                    job = store.create(req_id, spec, owner=owner, config=config, expected_rate=expected_rate)
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")
         return jsonify(view_job(job)), 202

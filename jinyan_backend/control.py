@@ -84,7 +84,7 @@ def migrate(db):
 
 
 def safe_user(row):
-    return {key: row[key] for key in ("id", "username", "role", "enabled", "created_at")}
+    return {key: row[key] for key in ("id", "username", "role", "enabled", "created_at", "account_type", "is_super_admin")}
 
 
 def check_username(value):
@@ -113,7 +113,7 @@ class Control:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                 raise ValueError("已有管理员，请登录管理端新增账号。")
-            db.execute("INSERT INTO users(id,username,password_hash,role,created_at) VALUES (?,?,?,'admin',?)", user)
+            db.execute("INSERT INTO users(id,username,password_hash,role,created_at,is_super_admin) VALUES (?,?,?,'admin',?,1)", user)
             db.execute("UPDATE jobs SET owner_id=? WHERE owner_id IS NULL", (user[0],))
             db.execute("UPDATE assets SET owner_id=? WHERE owner_id IS NULL", (user[0],))
 
@@ -127,34 +127,45 @@ class Control:
             db.execute("UPDATE users SET password_hash=?, enabled=1 WHERE id=?", (encoded, row["id"]))
             db.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
 
-    def create_user(self, username, password, role):
-        if role not in ("admin", "user"):
+    def create_user(self, username, password, role, *, account_type="internal"):
+        if role not in ("super_admin", "admin", "user") or account_type not in ("internal", "external"):
             raise ValueError("请选择有效的账号角色。")
         ident = uuid4().hex
         try:
             with self.store.connection() as db:
-                db.execute("INSERT INTO users VALUES (?,?,?,?,1,?)",
-                           (ident, check_username(username), password_hash(password), role, time.time()))
+                db.execute(
+                    """INSERT INTO users(id,username,password_hash,role,enabled,created_at,account_type,is_super_admin)
+                       VALUES (?,?,?,?,1,?,?,?)""",
+                    (ident, check_username(username), password_hash(password),
+                     "admin" if role == "super_admin" else role, time.time(), account_type, role == "super_admin"),
+                )
                 return safe_user(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
         except sqlite3.IntegrityError:
             raise SettingsConflict("该账号名已存在。") from None
 
-    def set_user(self, ident, *, role, enabled, password=None):
-        if role not in ("admin", "user") or type(enabled) is not bool:
+    def set_user(self, ident, *, role, enabled, password=None, account_type=None, privileged=True):
+        if role not in ("super_admin", "admin", "user") or type(enabled) is not bool:
             raise ValueError("角色或启用状态无效。")
+        if account_type is not None and account_type not in ("internal", "external"):
+            raise ValueError("账号计费类型无效。")
         encoded = password_hash(password) if password is not None else None
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone()
             if not row:
                 return None
-            if row["role"] == "admin" and row["enabled"] and (role != "admin" or not enabled):
-                count = db.execute("SELECT count(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
+            if not privileged and (role != "user" or row["role"] != "user" or account_type not in (None, row["account_type"])):
+                raise PermissionError("仅超级管理员可修改管理员或账号计费类型。")
+            super_admin = role == "super_admin"
+            role = "admin" if super_admin else role
+            if row["is_super_admin"] and row["enabled"] and (not super_admin or not enabled):
+                count = db.execute("SELECT count(*) FROM users WHERE is_super_admin=1 AND enabled=1").fetchone()[0]
                 if count == 1:
-                    raise SettingsConflict("至少保留一个已启用的管理员。")
-            db.execute("UPDATE users SET role=?,enabled=?,password_hash=COALESCE(?,password_hash) WHERE id=?",
-                       (role, enabled, encoded, ident))
-            if encoded is not None or not enabled or row["role"] != role:
+                    raise SettingsConflict("至少保留一个已启用的超级管理员。")
+            db.execute("""UPDATE users SET role=?,enabled=?,password_hash=COALESCE(?,password_hash),
+                          account_type=COALESCE(?,account_type),is_super_admin=? WHERE id=?""",
+                       (role, enabled, encoded, account_type, super_admin, ident))
+            if encoded is not None or not enabled or row["role"] != role or row["is_super_admin"] != super_admin:
                 db.execute("DELETE FROM sessions WHERE user_id=?", (ident,))
             return safe_user(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
 

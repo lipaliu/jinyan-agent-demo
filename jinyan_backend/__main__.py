@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing
 import getpass
+import json
 import logging
 import os
 import signal
@@ -14,6 +15,7 @@ from werkzeug.serving import make_server
 
 from .api import create_app
 from .console import restore_connections
+from .database import DB_FILENAME, backup_database, check_database, restore_database
 from .media import TosStorage
 from .seedance import Ark, ArkError
 from .store import Store
@@ -31,11 +33,33 @@ def main():
     parser.add_argument("--reset-admin-password", metavar="USERNAME", help="在主机终端重置管理员密码")
     parser.add_argument("--local-demo", action="store_true", help="仅供本机单人演示，不启用账号")
     parser.add_argument("--secure-session", action="store_true", help="通过 HTTPS 入口访问时，仅经 HTTPS 传输会话 Cookie")
+    database_modes = parser.add_mutually_exclusive_group()
+    database_modes.add_argument("--check-db", action="store_true", help="只读检查数据库版本、完整性和记录数")
+    database_modes.add_argument("--migrate-db", action="store_true", help="升级数据库结构后退出")
+    database_modes.add_argument("--backup-db", type=Path, metavar="DIRECTORY", help="在线备份数据库到新目录")
+    database_modes.add_argument("--restore-db", type=Path, metavar="BACKUP", help="把备份恢复至未使用的数据目录")
     args = parser.parse_args()
     if args.local_demo and args.production:
         parser.error("正式服务需要管理员账号，不能使用 --local-demo。")
     if args.init_admin and args.reset_admin_password:
         parser.error("一次只能执行一种账号初始化操作。")
+    if args.check_db or args.migrate_db or args.backup_db or args.restore_db:
+        if args.data_dir is None:
+            parser.error("数据库操作需要指定 --data-dir。")
+        root = args.data_dir.resolve()
+        try:
+            if args.restore_db:
+                report = restore_database(args.restore_db.resolve(), root)
+            elif args.backup_db:
+                report = backup_database(root, args.backup_db.resolve())
+            else:
+                if args.migrate_db:
+                    Store(root)
+                report = check_database(root / DB_FILENAME)
+            print(json.dumps(report, ensure_ascii=False))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            parser.error(str(error))
+        return 0
     api_key = getpass.getpass("金颜专用火山方舟 API Key: ") if args.prompt_key else os.getenv("JINYAN_ARK_API_KEY", "")
     ark = Ark(api_key.strip())
     if args.check_key:
@@ -66,7 +90,7 @@ def main():
         return 0
     if not args.local_demo:
         with store.connection() as db:
-            if not db.execute("SELECT 1 FROM users WHERE role='admin' AND enabled=1").fetchone():
+            if not db.execute("SELECT 1 FROM users WHERE is_super_admin=1 AND enabled=1").fetchone():
                 parser.error("先用 --init-admin 创建管理员，然后启动金颜。")
     worker = Worker(store, ark, TosStorage.from_env())
     # Only one scheduler may reopen the journal and recover active jobs.
