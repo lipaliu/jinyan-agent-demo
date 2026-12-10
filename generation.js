@@ -1,3 +1,5 @@
+import { findSubmission, forgetSubmission, retainSubmission } from './submission-recovery.js';
+
 const byId = (id) => document.getElementById(id);
 const activeStates = new Set(['queued', 'preparing', 'submitting', 'provider_queued', 'running', 'downloading']);
 
@@ -23,6 +25,15 @@ export async function api(path, options) {
     throw new ApiError(ident ? label + '（请求 ' + ident + '）' : label, response.ok ? 0 : response.status, ident);
   }
   return data;
+}
+
+export async function recoverSubmission(payload) {
+  try {
+    return await api('/api/jobs/receipts/' + encodeURIComponent(payload.request_id));
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
+  }
 }
 
 export async function upload(file, kind) {
@@ -251,9 +262,12 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     } catch {
       // A blocked session store still permits in-page retries.
     }
+    pending ||= findSubmission(pendingKey);
   }
 
   function savePending(value) {
+    if (value) retainSubmission(pendingKey, value);
+    else forgetSubmission(pendingKey, pending?.request_id);
     pending = value;
     try {
       if (value) sessionStorage.setItem(pendingKey, JSON.stringify(value));
@@ -464,13 +478,12 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
         if (!historyExpanded) {
           for (const [id] of older) removeJob(id);
         } else {
-          const refreshed = await Promise.allSettled(
-            older.filter(([, item]) => activeStates.has(item.job.state) || item.job.group === 'attention')
-              .map(([id]) => api('/api/jobs/' + id))
-          );
-          if (version !== historyVersion) return;
-          for (const result of refreshed) {
-            if (result.status === 'fulfilled') updateJob(result.value);
+          const tracked = older.filter(([, item]) => activeStates.has(item.job.state) || item.job.group === 'attention');
+          for (let offset = 0; offset < tracked.length; offset += 50) {
+            const query = new URLSearchParams(tracked.slice(offset, offset + 50).map(([id]) => ['id', id]));
+            const result = await api('/api/jobs/status?' + query);
+            if (version !== historyVersion) return;
+            result.jobs.forEach(updateJob);
           }
         }
       }
@@ -577,17 +590,30 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       preparePoseImage(poseImage, '起始姿势图'),
       preparePoseImage(endPoseImage, '结束姿势图'),
     ]);
-    const references = {
-      video: video.file ? await upload(video.file, 'video') : video,
-    };
-    if (garment) references.garment = await upload(garment, 'image');
-    if (scene) references.scene = await upload(scene, 'image');
+    const references = { video: video.file ? await uploadReference(video.file, 'video', '参考视频') : video };
+    if (garment) references.garment = await uploadReference(garment, 'image', '穿搭图片');
+    if (scene) references.scene = await uploadReference(scene, 'image', '场景图片');
     else if (sceneId) references.scene = { upload_id: sceneId };
     if (relay && characterUrl) references.character = { url: characterUrl, real_avatar_group_id: characterGroup };
     if (!relay) for (const [role, asset_id] of Object.entries(characterReferences)) references[role] = { asset_id };
-    if (startFile) references.pose = await upload(startFile, 'image');
-    if (endFile) references.pose_end = await upload(endFile, 'image');
+    if (startFile) references.pose = await uploadReference(startFile, 'image', '起始姿势');
+    if (endFile) references.pose_end = await uploadReference(endFile, 'image', '结束姿势');
     return { ...spec, ...pointsRate, references, request_id: crypto.randomUUID() };
+  }
+
+  const uploadedFiles = new WeakMap();
+  async function uploadReference(file, kind, label) {
+    const previous = uploadedFiles.get(file);
+    if (previous) return previous;
+    report('正在上传' + label + '…');
+    try {
+      const reference = await upload(file, kind);
+      uploadedFiles.set(file, reference);
+      return reference;
+    } catch (error) {
+      error.message = label + '：' + error.message;
+      throw error;
+    }
   }
 
   async function submit() {
@@ -603,25 +629,28 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     feedbackLink.hidden = true;
     updateButton();
     try {
+      let job;
       if (!pending) {
         report('正在核验并上传参考素材…');
         savePending(await makeRequest());
       } else {
         report('正在用原单号查询上次提交…');
+        job = await recoverSubmission(pending);
       }
-      const job = await api('/api/jobs', {
+      job ||= await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pending),
       });
       savePending(null);
+      readPending();
       report('任务已建单 · ' + job.id);
       recentJobLink.href = '/history?job=' + encodeURIComponent(job.id);
       recentJobLink.hidden = false;
       void refreshQuote();
       window.dispatchEvent(new CustomEvent('workspace-navigate', { detail: recentJobLink.href }));
     } catch (error) {
-      if ((error.status >= 400 && error.status < 500) || error.status === 503) savePending(null);
+      if ([400, 402, 403, 409, 413, 422, 429].includes(error.status)) savePending(null);
       if (error.status === 402 || error.status === 409) void refreshQuote();
       report(error.message + (pending ? ' 可点「重查上次提交」核对原单。' : ''), true);
       if (error.requestId && config.managed) {

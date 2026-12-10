@@ -148,6 +148,18 @@ class Store:
         with self.connection() as db:
             return self._job(db, key)
 
+    def find_receipt(self, request_id, owner):
+        with self.connection() as db:
+            row = db.execute(JOB_VIEW + " WHERE request_id=? AND owner_id IS ?", (request_id, owner)).fetchone()
+            return dict(row) if row else None
+
+    def job_statuses(self, keys, owner):
+        placeholders = ",".join("?" for _ in keys)
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                JOB_VIEW + f" WHERE id IN ({placeholders}) AND owner_id IS ?", (*keys, owner)
+            )]
+
     @staticmethod
     def _job(db, key):
         row = db.execute(JOB_VIEW + " WHERE id=?", (key,)).fetchone()

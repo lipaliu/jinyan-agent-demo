@@ -4,6 +4,7 @@ import getpass
 import json
 import logging
 import os
+import re
 import signal
 from pathlib import Path
 import sqlite3
@@ -132,6 +133,12 @@ def main():
             restore_connections(worker)
         app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads), accounts=not args.local_demo,
                          secure_cookie=args.secure_session)
+        manifest = Path(__file__).resolve().parent.parent / "release-manifest.json"
+        if manifest.is_file():
+            revision = json.loads(manifest.read_text(encoding="utf-8")).get("revision", "")
+            if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                parser.error("发布版本清单无效。")
+            app.config["RELEASE_REVISION"] = revision
         if args.production:
             server = create_server(
                 app, host="127.0.0.1", port=args.port, threads=6,

@@ -31,7 +31,7 @@ from .worker import view_job
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
     "console.css", "console.js", "admin-ui.js", "admin-directory.js", "management-nav.js", "management-nav.css",
-    "white-model.js", "scene-library.js", "draft.js",
+    "white-model.js", "scene-library.js", "draft.js", "submission-recovery.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 ADMIN_VIEWS = {"admin", "admin/settings", "admin/billing", "admin/logs", "admin/users", "admin/announcements", "admin/feedback"}
@@ -292,10 +292,13 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             reserve_space(store.root, 0)
         except (OSError, MediaError):
             abort(503, "工作目录剩余空间不足或不可用。")
-        return jsonify(
+        report = dict(
             status="ready", generation_ready=worker.generation.ready, local_video_ready=worker.local_video_ready,
             white_model_ready=worker.runninghub.ready,
         )
+        if revision := app.config.get("RELEASE_REVISION"):
+            report["revision"] = revision
+        return jsonify(report)
 
     @app.get("/api/config")
     def config():
@@ -644,6 +647,25 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             next_offset=offset + 50 if last else None,
             next_cursor=f"{last['created_at']}_{last['id']}" if last else None,
         )
+
+    @app.get("/api/jobs/receipts/<request_id>")
+    def job_receipt(request_id):
+        try:
+            req_id = str(UUID(request_id))
+        except ValueError:
+            abort(404, "尚未找到该请求的任务回执。")
+        job = store.find_receipt(req_id, g.user["id"] if g.user else None)
+        if job is None:
+            abort(404, "尚未找到该请求的任务回执。")
+        return jsonify(view_job(job))
+
+    @app.get("/api/jobs/status")
+    def job_statuses():
+        keys = tuple(dict.fromkeys(request.args.getlist("id")))
+        if not 1 <= len(keys) <= 50 or any(not re.fullmatch(r"[a-f0-9]{32}", key) for key in keys):
+            abort(400, "每次可查询 1–50 个任务编号。")
+        rows = store.job_statuses(keys, g.user["id"] if g.user else None)
+        return jsonify(jobs=[view_job(job) for job in rows])
 
     def job_or_404(job_id):
         job = store.get(job_id)

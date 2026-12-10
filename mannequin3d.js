@@ -65,6 +65,10 @@ export class ParametricMannequinRenderer {
   constructor(canvas, onTimelineUpdate = null, { manual = false } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    this.manual = manual;
+    this.visible = false;
+    this.frame = null;
+    this.settlingFrames = 0;
     this.onTimelineUpdate = onTimelineUpdate;
     this.yaw = -0.25;
     this.targetYaw = -0.25;
@@ -113,7 +117,11 @@ export class ParametricMannequinRenderer {
 
     if (!manual) {
       this.bindEvents();
-      this.startLoop();
+      new IntersectionObserver(([entry]) => {
+        this.visible = entry.isIntersecting;
+        if (this.visible) this.invalidate();
+      }).observe(canvas);
+      new ResizeObserver(() => this.invalidate()).observe(canvas);
     }
   }
 
@@ -128,14 +136,16 @@ export class ParametricMannequinRenderer {
       const dx = e.clientX - this.lastX;
       this.lastX = e.clientX;
       this.targetYaw += dx * 0.012;
+      this.invalidate();
     });
-    this.canvas.addEventListener('pointerup', () => {
+    this.canvas.addEventListener('lostpointercapture', () => {
       this.dragging = false;
     });
   }
 
   setBody(body) {
     this.targetBody = { ...this.targetBody, ...body };
+    this.invalidate();
   }
 
   clonePose(poseObj) {
@@ -153,6 +163,7 @@ export class ParametricMannequinRenderer {
     if (this.motionMode === 'static' && !this.dragging) {
       this.targetYaw = poseObj.yawOffset ?? -0.25;
     }
+    this.invalidate();
   }
 
   setMotionMode(mode) {
@@ -164,15 +175,18 @@ export class ParametricMannequinRenderer {
     } else {
       this.isPlaying = false;
     }
+    this.invalidate();
   }
 
   setDynamicKeyframes(startPoseObj, endPoseObj) {
     this.startPose = this.clonePose(startPoseObj);
     this.endPose = this.clonePose(endPoseObj);
+    this.invalidate();
   }
 
   setPlaying(playing) {
     this.isPlaying = playing;
+    this.invalidate();
   }
 
   setSpeed(speed) {
@@ -181,22 +195,27 @@ export class ParametricMannequinRenderer {
 
   setTimelineProgress(t) {
     this.timelineT = Math.max(0, Math.min(1, t));
+    this.invalidate();
   }
 
   setGarment(garment) {
     this.garment = garment;
+    this.invalidate();
   }
 
   setMode(mode) {
     this.mode = mode;
+    this.invalidate();
   }
 
   setHeadless(headless) {
     this.headless = headless;
+    this.invalidate();
   }
 
   setCameraPreset(angleRad) {
     this.targetYaw = angleRad;
+    this.invalidate();
   }
 
   lerp(a, b, t) {
@@ -228,7 +247,7 @@ export class ParametricMannequinRenderer {
       }
 
       this.targetPose = this.poseAt(this.timelineT);
-      this.targetPose.torsoTilt += Math.sin(now * 0.003) * 0.015;
+      if (this.isPlaying) this.targetPose.torsoTilt += Math.sin(now * 0.003) * 0.015;
 
       if (!this.dragging) {
         this.targetYaw = this.targetPose.yawOffset;
@@ -645,12 +664,21 @@ export class ParametricMannequinRenderer {
     ctx.restore();
   }
 
-  startLoop() {
+  invalidate() {
+    if (this.manual) return;
+    this.settlingFrames = 36;
+    if (!this.visible || this.frame !== null) return;
+    this.lastFrameTime = performance.now();
     const tick = (now) => {
+      this.frame = null;
+      if (!this.visible) return;
       this.stepInterpolation(now);
       this.render();
-      requestAnimationFrame(tick);
+      this.settlingFrames = Math.max(0, this.settlingFrames - 1);
+      if (this.settlingFrames || (this.motionMode === 'dynamic' && this.isPlaying)) {
+        this.frame = requestAnimationFrame(tick);
+      }
     };
-    requestAnimationFrame(tick);
+    this.frame = requestAnimationFrame(tick);
   }
 }

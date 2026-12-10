@@ -1043,6 +1043,8 @@ mountGeneration(generationForm, {
     draft = await mountDraft(session.user?.id || 'local-demo', {
       snapshot: collectDraft, restore: restoreDraft, status: document.getElementById('draftStatus'),
       clear: document.getElementById('clearDraft'),
+      keep: document.getElementById('keepDraft'),
+      load: document.getElementById('loadDraft'),
     });
     if (touched && !document.getElementById('draftStatus').textContent.startsWith('已恢复')) draft.schedule();
   },

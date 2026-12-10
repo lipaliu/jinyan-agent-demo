@@ -45,7 +45,12 @@
           <h1>爆款复刻</h1>
           <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
         </div>
-        <div class="draft-status"><span id="draftStatus" role="status"></span><button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button></div>
+        <div class="draft-status">
+          <span id="draftStatus" role="status"></span>
+          <button type="button" id="keepDraft" class="link-btn" hidden>保存本页草稿</button>
+          <button type="button" id="loadDraft" class="link-btn" hidden>载入另一页草稿</button>
+          <button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button>
+        </div>
         <div id="appliedTemplate" class="workspace-note" hidden>
           <span id="appliedTemplateName"></span>
           <button type="button" class="link-btn" id="clearTemplate">清除模板</button>

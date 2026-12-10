@@ -1,4 +1,5 @@
-import { api, upload } from './generation.js';
+import { api, recoverSubmission, upload } from './generation.js';
+import { findSubmission, forgetSubmission, retainSubmission } from './submission-recovery.js';
 
 export function bindWhiteModel(readVideo, useVideo) {
   const submit = document.getElementById('submitWhiteModel');
@@ -16,6 +17,8 @@ export function bindWhiteModel(readVideo, useVideo) {
   let storageKey;
 
   const remember = (record) => {
+    if (record?.pending) retainSubmission(storageKey, record.pending);
+    else forgetSubmission(storageKey, state?.pending?.request_id);
     state = record;
     try {
       if (record) sessionStorage.setItem(storageKey, JSON.stringify(record));
@@ -41,6 +44,10 @@ export function bindWhiteModel(readVideo, useVideo) {
       try {
         state = JSON.parse(sessionStorage.getItem(storageKey));
       } catch { /* The task always remains available in the server history. */ }
+      if (!state?.pending) {
+        const unfinished = findSubmission(storageKey);
+        if (unfinished) state = { pending: unfinished };
+      }
       if (state?.jobId) watch(state.jobId);
       if (state?.pending) report('上次提交未收到回执。再次点「转白模」可核对同一请求。', true);
     }
@@ -77,6 +84,7 @@ export function bindWhiteModel(readVideo, useVideo) {
     submit.disabled = true;
     try {
       let payload = state?.pending;
+      let job = payload ? await recoverSubmission(payload) : null;
       if (!payload) {
         const { video, title } = readVideo();
         if (!video || video.asset_id || video.white_job_id) throw new Error('请选择原始视频文件或支持的分享链接。');
@@ -89,7 +97,7 @@ export function bindWhiteModel(readVideo, useVideo) {
       setResult(null);
       remember({ pending: payload });
       report('正在创建 RunningHub 白模任务…');
-      const job = await api('/api/white-model/jobs', {
+      job ||= await api('/api/white-model/jobs', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       });
       remember({ jobId: job.id });

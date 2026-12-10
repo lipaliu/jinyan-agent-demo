@@ -8,21 +8,48 @@ function openStorage() {
   });
 }
 
-function storageAction(db, mode, operation) {
+function readDraft(db, key) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('drafts', mode);
-    const request = operation(tx.objectStore('drafts'));
-    tx.oncomplete = () => resolve(request.result);
-    tx.onabort = tx.onerror = () => reject(tx.error || request.error);
+    const request = db.transaction('drafts').objectStore('drafts').get(key);
+    request.onsuccess = () => resolve(draftRecord(request.result));
+    request.onerror = () => reject(request.error);
   });
 }
 
-export async function mountDraft(key, { snapshot, restore, status, clear }) {
+function draftRecord(value) {
+  if (value?.token) return value;
+  return value ? { token: 'legacy', snapshot: value } : { token: null, snapshot: null };
+}
+
+function saveDraft(db, key, expectedToken, snapshot) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('drafts', 'readwrite');
+    const store = tx.objectStore('drafts');
+    const request = store.get(key);
+    let outcome;
+    request.onsuccess = () => {
+      const current = draftRecord(request.result);
+      if (current.token !== expectedToken) {
+        outcome = { conflict: current };
+        return;
+      }
+      const record = { token: crypto.randomUUID(), savedAt: Date.now(), snapshot };
+      store.put(record, key);
+      outcome = { record };
+    };
+    tx.oncomplete = () => resolve(outcome);
+    tx.onabort = () => reject(tx.error || new Error('无法保存草稿。'));
+  });
+}
+
+export async function mountDraft(key, { snapshot, restore, status, clear, keep, load }) {
   let db;
+  let token = null;
   try {
     db = await openStorage();
-    const stored = await storageAction(db, 'readonly', store => store.get(key));
-    if (stored && restore(stored)) {
+    const stored = await readDraft(db, key);
+    token = stored.token;
+    if (stored.snapshot && restore(stored.snapshot)) {
       status.textContent = '已恢复上次草稿';
     }
   } catch {
@@ -35,10 +62,26 @@ export async function mountDraft(key, { snapshot, restore, status, clear }) {
   let timer;
   let writing = Promise.resolve(true);
   let clearing = false;
+  let conflict = null;
   clear.hidden = !status.textContent.startsWith('已恢复');
+
+  function showConflict(record) {
+    conflict = record;
+    keep.hidden = !record;
+    load.hidden = !record;
+    clear.hidden = Boolean(record);
+    if (record) {
+      const time = record.savedAt ? '（' + new Date(record.savedAt).toLocaleTimeString('zh-CN') + '）' : '';
+      status.textContent = record.snapshot
+        ? '另一标签页已保存草稿' + time + '，请选择保留哪份。'
+        : '另一标签页已清除草稿，请选择是否保存本页内容。';
+      load.textContent = record.snapshot ? '载入另一页草稿' : '载入空白工作台';
+    }
+  }
 
   function flush() {
     clearTimeout(timer);
+    if (conflict) return Promise.resolve(false);
     if (!changed) return writing;
     changed = false;
     const version = revision;
@@ -46,7 +89,13 @@ export async function mountDraft(key, { snapshot, restore, status, clear }) {
     writing = writing.then(async () => {
       try {
         if (!db) throw new Error('存储不可用');
-        await storageAction(db, 'readwrite', store => store.put(data, key));
+        if (conflict) return false;
+        const result = await saveDraft(db, key, token, data);
+        if (result.conflict) {
+          showConflict(result.conflict);
+          return false;
+        }
+        token = result.record.token;
         savedRevision = version;
         if (version === revision) status.textContent = '已保存到本机';
         return true;
@@ -61,6 +110,7 @@ export async function mountDraft(key, { snapshot, restore, status, clear }) {
   function schedule() {
     if (clearing) return;
     revision += 1;
+    if (conflict) return;
     changed = true;
     clear.hidden = false;
     status.textContent = '正在保存草稿…';
@@ -88,6 +138,17 @@ export async function mountDraft(key, { snapshot, restore, status, clear }) {
     }
   });
 
+  keep.addEventListener('click', () => {
+    token = conflict.token;
+    showConflict(null);
+    schedule();
+    void flush();
+  });
+  load.addEventListener('click', () => {
+    clearing = true;
+    clearTimeout(timer);
+    location.reload();
+  });
   clear.addEventListener('click', async () => {
     if (!confirm('清除本机保存的草稿和已选素材？')) return;
     clearing = true;
@@ -95,7 +156,17 @@ export async function mountDraft(key, { snapshot, restore, status, clear }) {
     changed = false;
     try {
       await writing;
-      if (db) await storageAction(db, 'readwrite', store => store.delete(key));
+      if (conflict) {
+        clearing = false;
+        return;
+      }
+      if (!db) throw new Error('存储不可用');
+      const result = await saveDraft(db, key, token, null);
+      if (result.conflict) {
+        clearing = false;
+        showConflict(result.conflict);
+        return;
+      }
       location.reload();
     } catch {
       clearing = false;
