@@ -85,12 +85,14 @@ export function metrics(values) {
   return grouping;
 }
 
+let drawerCount = 0;
+
 export function drawer(host) {
   const dialog = node('dialog', undefined, 'admin-drawer');
   const panel = node('div', undefined, 'drawer-inner');
   const header = node('header', undefined, 'drawer-header');
   const title = node('h2');
-  title.id = 'drawer-' + crypto.randomUUID();
+  title.id = 'admin-drawer-title-' + ++drawerCount;
   dialog.setAttribute('aria-labelledby', title.id);
   const close = button('关闭', 'quiet');
   close.onclick = () => dialog.close();

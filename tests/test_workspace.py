@@ -312,6 +312,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.admin.patch(url, json=reply).status_code, 409)
         self.assertEqual(self.admin.get("/api/admin/feedback?status=closed").json["total"], 1)
 
+    def test_audit_records_explain_legacy_access_and_search_by_label_or_title(self):
+        job = self.creator.post("/api/jobs", json={**self.spec(), "title": "雪场片段复刻"}).json["id"]
+        route = "/api/jobs/<job_id>"
+        endpoint = "/api/admin/operations"
+        self.assertEqual(self.admin.get("/api/jobs/" + job).status_code, 200)
+        # The download action is an access attempt even while the result is unavailable.
+        self.assertEqual(self.admin.get(f"/api/jobs/{job}/video?download=1").status_code, 404)
+        for query, label, detail in (
+            ("查看任务详情", "查看任务详情", route),
+            ("下载成片", "请求下载成片", route + "/video?download=1"),
+        ):
+            records = self.admin.get(endpoint, query_string={"q": query, "kind": "tasks"}).json["items"]
+            self.assertEqual(len(records), 1)
+            event = records[0]
+            self.assertEqual((event["action_label"], event["subject_name"], event["target_label"]),
+                             (label, "雪场片段复刻", "任务编号"))
+            self.assertEqual((event["action"], event["target"], event["detail"]), ("admin_job_access", job, detail))
+        records = self.admin.get(endpoint, query_string={"q": "雪场片段", "kind": "tasks"}).json["items"]
+        self.assertEqual({event["action_label"] for event in records}, {"查看任务详情", "请求下载成片"})
+        self.assertEqual(self.creator.get(endpoint).status_code, 403)
+
     def test_audit_cursor_keeps_its_place_when_new_events_arrive(self):
         for index in range(53):
             self.store.control.log(self.user["id"], "request", "cursor-" + str(index))

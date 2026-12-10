@@ -9,6 +9,7 @@ from uuid import uuid4
 from flask import Blueprint, Response, abort, g, jsonify, request
 
 from . import links, wallet
+from .audit_log import ACTIONS, CATEGORIES, describe_operation, matching_labels
 from .toapis import ToApis
 from .billing_routes import register_billing
 from .background import HISTORY_RANGES, QUEUE_ALERT_LABELS, queue_history
@@ -587,29 +588,50 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     def operations():
         target = query_filter()
         kind = request.args.get("kind", "")
-        categories = {
-            "": (), "requests": ("request",), "accounts": ("login", "user_create", "user_update", "password_change", "user_sessions_revoke", "provider_asset_grant"),
-            "settings": ("settings", "connection_save", "connection_test", "scene_visibility", "template_save", "provider_capacity"),
-            "billing": ("points_adjustment", "provider_cost", "model_point_rate", "point_package", "point_order_paid"),
-            "tasks": ("admin_job_access", "admin_scene_access", "link_resolved", "job_close_no_delivery"),
-            "communications": ("notice_save", "feedback_reply"),
-        }
-        if kind not in categories:
+        if kind not in CATEGORIES:
             abort(400, "未知的日志分类。")
-        actions = categories[kind]
-        sql_filter = " AND action IN (" + ",".join("?" for _ in actions) + ")" if actions else ""
         offset = offset_of_request()
         before = bounded_number("before", None, 1, 2**63 - 1)
+        subject = "COALESCE(subject_user.username, json_extract(job.spec,'$.title'), templates.title, notices.title, '')"
+        filters, args = [], []
+        if target:
+            needle = target.lower()
+            labels, routes = matching_labels(needle)
+            terms = [f"instr(lower(COALESCE({column},'')),?)>0" for column in
+                     ("operations.target", "operations.action", "users.username", subject)]
+            args.extend([needle] * len(terms))
+            terms.append("operations.actor=?")
+            args.append(needle)
+            if labels:
+                terms.append("operations.action IN (" + ",".join("?" for _ in labels) + ")")
+                args.extend(labels)
+            if routes:
+                terms.append("(operations.action='admin_job_access' AND operations.detail IN ("
+                             + ",".join("?" for _ in routes) + "))")
+                args.extend(routes)
+            filters.append("(" + " OR ".join(terms) + ")")
+        if kind:
+            actions = [action for action, (category, _) in ACTIONS.items() if category == kind]
+            filters.append("operations.action IN (" + ",".join("?" for _ in actions) + ")")
+            args.extend(actions)
         if before is not None:
-            sql_filter += " AND operations.id<?"
-        needle = target.lower()
+            filters.append("operations.id<?")
+            args.append(before)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
         result = rows(
-            "SELECT operations.*,users.username FROM operations LEFT JOIN users ON users.id=actor "
-            "WHERE (?='' OR instr(lower(target),?)>0 OR instr(lower(action),?)>0 OR instr(lower(COALESCE(users.username,'')),?)>0 OR operations.actor=?)"
-            + sql_filter + " ORDER BY operations.id DESC LIMIT 51 OFFSET ?",
-            (needle, needle, needle, needle, needle, *actions, *((before,) if before is not None else ()), offset),
+            f"""SELECT operations.*, users.username, {subject} AS subject_name
+                FROM operations
+                LEFT JOIN users ON users.id=operations.actor
+                LEFT JOIN users AS subject_user ON subject_user.id=operations.target AND operations.action IN
+                    ('user_create','user_update','user_sessions_revoke','provider_asset_grant','points_adjustment')
+                LEFT JOIN jobs AS job ON job.id=operations.target AND operations.action IN
+                    ('admin_job_access','job_close_no_delivery','runninghub_receipt_reconcile','provider_cost')
+                LEFT JOIN templates ON templates.id=operations.target AND operations.action='template_save'
+                LEFT JOIN notices ON notices.id=operations.target AND operations.action='notice_save'"""
+            + where + " ORDER BY operations.id DESC LIMIT 51 OFFSET ?", (*args, offset),
         )
-        return jsonify(items=result[:50], next_offset=offset + 50 if len(result) > 50 else None,
+        return jsonify(items=[describe_operation(item) for item in result[:50]],
+                       next_offset=offset + 50 if len(result) > 50 else None,
                        next_before=result[49]["id"] if len(result) > 50 else None)
 
     @console.get("/api/admin/assets")

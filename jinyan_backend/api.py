@@ -976,7 +976,10 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
         if g.user and job["owner_id"] != g.user["id"]:
             if private and not g.user["is_super_admin"]:
                 abort(403, "此操作需要任务所有者或超级管理员权限。")
-            store.control.log(g.user["id"], "admin_job_access", job_id, request.url_rule.rule)
+            route = request.url_rule.rule
+            if route == "/api/jobs/<job_id>/video" and request.args.get("download") == "1":
+                route += "?download=1"
+            store.control.log(g.user["id"], "admin_job_access", job_id, route)
         return job
 
     @app.get("/api/jobs/<job_id>")

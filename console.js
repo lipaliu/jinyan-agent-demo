@@ -1121,11 +1121,50 @@ async function pointManagement(host) {
   renderOrders(orders);
 }
 
+function showOperation(item, { dialog, title, content }, date) {
+  title.textContent = item.action_label;
+  content.replaceChildren(node('p', (item.username || '系统') + ' · ' + date, 'audit-byline'));
+  if (item.subject_name) content.append(node('p', item.subject_name, 'audit-subject'));
+  if (item.summary) content.append(node('p', item.summary));
+  if (item.target) {
+    const related = node('section', undefined, 'drawer-section audit-reference');
+    const heading = node('h3', item.target_label || '关联编号');
+    const value = node('code', item.target, 'mono');
+    const copy = button('复制', 'quiet');
+    const feedback = node('span', '', 'audit-copy-result');
+    feedback.role = 'status';
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(item.target);
+        feedback.textContent = '已复制';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(value);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        feedback.textContent = '已选中，可手动复制';
+      }
+    };
+    related.append(heading, value, copy, feedback);
+    content.append(related);
+  }
+  const raw = node('details', undefined, 'drawer-section audit-raw');
+  raw.append(node('summary', '技术详情'), node('p', '动作代码'), node('code', item.action, 'mono'));
+  if (item.detail) {
+    let detail = item.detail;
+    try { detail = JSON.stringify(JSON.parse(detail), null, 2); } catch { /* Historical logs may use plain text. */ }
+    raw.append(node('p', '原始记录'), node('pre', detail));
+  }
+  content.append(raw);
+  dialog.showModal();
+}
+
 async function operations(host) {
-  const { panel } = section('审计记录');
+  const { panel } = section('操作日志');
   host.append(panel);
   const search = node('form', undefined, 'filter-bar');
-  const query = labelled(search, '搜索日志', 'q', { type: 'search', maxLength: 120, placeholder: '账号、动作或请求编号' });
+  const query = labelled(search, '搜索日志', 'q', { type: 'search', maxLength: 120, placeholder: '账号、操作、任务标题或编号' });
   const kind = labelled(search, '日志分类', 'kind', { options: [
     ['', '全部日志'], ['requests', '异常请求'], ['accounts', '账号与权限'], ['settings', '后台配置'],
     ['billing', '积分与费用'], ['tasks', '任务与素材'], ['communications', '公告与反馈'],
@@ -1139,8 +1178,8 @@ async function operations(host) {
   const actions = node('div', undefined, 'actions filter-actions');
   actions.append(submit, reset);
   search.append(actions);
-  const { body, wrap } = table(['时间', '操作账号', '操作', '关联编号', '详情']);
-  wrap.classList.add('mobile-records');
+  const { body, wrap } = table(['时间', '操作账号', '操作', '说明', '详情']);
+  wrap.classList.add('mobile-records', 'audit-records');
   const footer = node('div', undefined, 'table-footer');
   const result = node('p');
   result.role = 'status';
@@ -1148,17 +1187,10 @@ async function operations(host) {
   more.hidden = true;
   footer.append(result, more);
   panel.append(search, wrap, footer);
-  const { dialog, title, content } = drawer(host);
-  const names = {
-    login: '登录', user_create: '新建账号', user_update: '更新账号', password_change: '修改密码',
-    user_sessions_revoke: '撤销会话', provider_asset_grant: '素材授权', request: '异常请求', settings: '保存生成配置',
-    connection_save: '保存供应商连接', connection_test: '测试供应商连接', template_save: '保存模板',
-    provider_capacity: '保存供应商容量策略',
-    points_adjustment: '调整积分', provider_cost: '核账', model_point_rate: '更新费率', point_package: '保存套餐',
-    point_order_paid: '核款到账', point_order_reversed: '积分订单冲正',
-    admin_job_access: '查看任务', job_close_no_delivery: '终止未交付任务',
-    notice_save: '保存公告', feedback_reply: '回复反馈',
-  };
+  const details = drawer(host);
+  const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
   let version = 0;
   let cursor = null;
   async function load(before = null) {
@@ -1179,19 +1211,16 @@ async function operations(host) {
     if (current !== version) return;
     if (before === null) body.replaceChildren();
     for (const item of response.items) {
-      const label = names[item.action] || item.action;
-      const view = button('查看', 'quiet');
-      view.onclick = () => {
-        title.textContent = label;
-        content.replaceChildren(node('p', (item.username || '系统') + ' · ' + timestamp(item.created_at)));
-        if (item.target) content.append(node('p', item.target, 'mono'));
-        let detail = item.detail;
-        try { detail = JSON.stringify(JSON.parse(detail), null, 2); } catch { /* Legacy log detail is plain text. */ }
-        if (detail) content.append(node('pre', detail));
-        dialog.showModal();
-      };
-      rowCells(body, [timestamp(item.created_at), item.username || '系统',
-        pill(label, item.action === 'request' ? 'amber' : 'neutral'), node('span', item.target || '—', 'mono'), view]);
+      const date = dateFormat.format(item.created_at * 1000);
+      const label = item.action_label || '其他操作';
+      const view = button('查看详情', 'quiet');
+      view.setAttribute('aria-label', '查看详情 · ' + label + (item.subject_name ? ' · ' + item.subject_name : ''));
+      view.onclick = () => showOperation({ ...item, action_label: label }, details, date);
+      const description = node('div', undefined, 'audit-description');
+      if (item.subject_name) description.append(node('strong', item.subject_name));
+      if (item.summary || !item.subject_name) description.append(node('span', item.summary || '—'));
+      rowCells(body, [date, item.username || '系统',
+        pill(label, item.action === 'request' ? 'amber' : 'neutral'), description, view]);
     }
     if (!before && !response.items.length) empty(body, 5, '没有符合当前条件的日志。');
     cursor = response.next_before;
