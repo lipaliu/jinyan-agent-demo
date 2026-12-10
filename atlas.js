@@ -1,0 +1,301 @@
+import { el } from './generation.js';
+
+const atlasOrigin = 'https://hruiccc.github.io/RuiC-PoseAtlas/';
+const portraitOrigin = 'https://ai-portrait-gallery.pages.dev/';
+const pageSize = 48;
+const kinds = {
+  pose: { index: 'poses', page: '', hash: 'pose', action: '用作开场姿势' },
+  costume: { index: 'costumes', page: 'costume.html', hash: 'costume', action: '用作穿搭参考' },
+  portrait: { index: 'faces', page: 'face.html', hash: 'portrait', action: '用作人物参考' },
+};
+const colors = {
+  black: '黑色', white: '白色', ivory: '象牙白', cream: '奶油色', beige: '米色', brown: '棕色',
+  grey: '灰色', red: '红色', burgundy: '酒红', pink: '粉色', lavender: '薰衣草紫', purple: '紫色',
+  blue: '蓝色', navy: '藏蓝', mint: '薄荷绿', green: '绿色', olive: '橄榄绿', khaki: '卡其色',
+  yellow: '黄色', orange: '橙色', gold: '金色', silver: '银色',
+};
+const zh = (entry) => entry.names?.zh || colors[entry.key] || entry.key;
+const byId = (id) => document.getElementById(id);
+
+function pictureUrl(path) {
+  const url = new URL(path, atlasOrigin);
+  if (!url.href.startsWith(atlasOrigin) || !/\.(png|jpe?g|webp)$/.test(url.pathname)) {
+    throw new Error('图鉴包含无效的图片地址。');
+  }
+  return url.href;
+}
+
+function filter(key, label, entries) {
+  return { key, label, names: new Map(entries.map((entry) => [entry.key, zh(entry)])) };
+}
+
+function readIndex(kind, source) {
+  if (kind === 'pose') {
+    const angle = filter('angle', '视角', source.angles);
+    const series = filter('series', '系列', source.series);
+    const category = filter('category', '分类', source.categories);
+    const items = source.poses.map((entry) => ({
+      id: entry.id,
+      title: entry.names.zh,
+      tags: [series.names.get(entry.series), category.names.get(entry.category)],
+      filters: { series: entry.series, category: entry.category },
+      search: [entry.id, entry.no, ...Object.values(entry.names), entry.category, series.names.get(entry.series)],
+      images: entry.variants.map((view) => ({
+        angle: view.angle, label: angle.names.get(view.angle), thumb: pictureUrl(view.thumb), full: pictureUrl(view.full),
+      })),
+    }));
+    return { filters: [series, category, angle], items };
+  }
+  if (kind === 'costume') {
+    const season = filter('season', '系列', source.categories);
+    const group = filter('group', '品类', source.groups);
+    const color = filter('color', '色系', source.colors);
+    const items = source.costumes.map((entry) => {
+      const tags = [season.names.get(entry.cat), group.names.get(entry.group), color.names.get(entry.color)];
+      return {
+        id: entry.id,
+        title: tags.slice(1).reverse().join(' · ') + ' · ' + entry.id,
+        tags,
+        filters: { season: entry.cat, group: entry.group, color: entry.color },
+        search: [entry.id, ...tags, ...entry.tags],
+        images: [{ thumb: pictureUrl(entry.thumb), full: pictureUrl(entry.image) }],
+      };
+    });
+    return { filters: [season, group, color], items };
+  }
+  const section = filter('section', '分区', source.sections);
+  const hair = filter('hair', '发型', source.hairs);
+  const items = source.images.map((entry) => {
+    if (!/^[a-f0-9]{11}$/.test(entry.id)) throw new Error('图鉴包含无效的人像编号。');
+    const tags = [section.names.get(entry.sec), hair.names.get(entry.hair)];
+    return {
+      id: entry.id,
+      title: tags.join(' · '),
+      tags: [entry.style || entry.id],
+      filters: { section: entry.sec, hair: entry.hair },
+      search: [entry.id, entry.style, ...tags, entry.hair],
+      images: [{ thumb: pictureUrl(entry.thumb), full: new URL('img/full/' + entry.id + '.png', portraitOrigin).href }],
+    };
+  });
+  return { filters: [section, hair], items };
+}
+
+function sourceUrl(kind, item, image) {
+  const info = kinds[kind];
+  const url = new URL(info.page, atlasOrigin);
+  url.searchParams.set('lang', 'zh');
+  if (item) {
+    const params = new URLSearchParams({ [info.hash]: item.id });
+    if (image.angle) params.set('angle', image.angle);
+    url.hash = params.toString();
+  }
+  return url.href;
+}
+
+export function mountAtlas(onUse) {
+  const dialog = byId('atlasDialog');
+  const full = byId('atlasFullImage');
+  const use = byId('atlasUse');
+  const status = byId('atlasStatus');
+  const useStatus = byId('atlasUseStatus');
+  const search = byId('atlasSearch');
+  const filters = byId('atlasFilters');
+  const grid = byId('atlasGrid');
+  const flat = byId('atlasFlat');
+  const loaded = new Map();
+  let kind;
+  let model;
+  let page = 0;
+  let selection;
+  let transfer;
+  let loadId = 0;
+
+  function render() {
+    if (!model) return;
+    const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const values = new Map([...filters.querySelectorAll('select')].map((input) => [input.name, input.value]));
+    const angle = values.get('angle');
+    values.delete('angle');
+    const matching = model.items.filter((item) => [...values].every(([key, value]) => !value || item.filters[key] === value)
+      && terms.every((term) => item.search.some((value) => value?.toLowerCase().includes(term))));
+    const rows = matching.flatMap((item) => {
+      const pictures = angle ? item.images.filter((image) => image.angle === angle) : item.images;
+      return (kind === 'pose' && !flat.checked ? pictures.slice(0, 1) : pictures).map((image) => ({ item, image }));
+    });
+    const pages = Math.ceil(rows.length / pageSize);
+    status.textContent = kind === 'pose'
+      ? `显示 ${rows.length.toLocaleString()} ${flat.checked ? '张' : '组'} · 全库 ${model.items.length} 组 / ${model.imageCount.toLocaleString()} 张`
+      : `显示 ${rows.length.toLocaleString()} / ${model.items.length.toLocaleString()} ${kind === 'costume' ? '套' : '张'}`;
+    const cards = rows.slice(page * pageSize, (page + 1) * pageSize).map(({ item, image }) => {
+      const card = el('button', 'atlas-card');
+      card.type = 'button';
+      const thumb = el('img');
+      thumb.src = image.thumb;
+      thumb.alt = '';
+      thumb.loading = 'lazy';
+      thumb.decoding = 'async';
+      const details = kind === 'pose' ? [item.id, image.label] : item.tags;
+      card.append(thumb, el('strong', '', item.title), el('small', '', details.join(' · ')));
+      card.addEventListener('click', () => {
+        selection = { item, image };
+        updateDialog();
+        dialog.showModal();
+      });
+      return card;
+    });
+    grid.replaceChildren(...(cards.length ? cards : [el('p', 'empty-state', '没有匹配的参考图。')]));
+    byId('atlasPagination').hidden = pages < 2;
+    byId('atlasPrevious').disabled = page === 0;
+    byId('atlasNext').disabled = page + 1 >= pages;
+    byId('atlasPageText').textContent = `第 ${page + 1} / ${pages} 页`;
+  }
+
+  function imagesFor(entry, image) {
+    return entry.images.map((view) => {
+      const button = el('button', 'btn-secondary', view.label);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(view === image));
+      button.addEventListener('click', () => {
+        selection.image = view;
+        updateImage();
+      });
+      return button;
+    });
+  }
+
+  function updateImage() {
+    const { item, image } = selection;
+    full.alt = [item.title, image.label].filter(Boolean).join(' · ');
+    full.hidden = false;
+    byId('atlasImageError').hidden = true;
+    full.src = image.full;
+    byId('atlasItemSource').href = sourceUrl(kind, item, image);
+    [...byId('atlasAngles').children].forEach((button, i) => {
+      button.setAttribute('aria-pressed', String(item.images[i] === image));
+    });
+  }
+
+  function updateDialog() {
+    const { item, image } = selection;
+    byId('atlasItemTitle').textContent = item.title;
+    byId('atlasItemInfo').textContent = [item.id, ...item.tags.filter((tag) => tag !== item.id)].join(' · ');
+    const angles = byId('atlasAngles');
+    angles.replaceChildren(...(kind === 'pose' ? imagesFor(item, image) : []));
+    angles.hidden = kind !== 'pose';
+    use.textContent = kinds[kind].action;
+    useStatus.textContent = kind === 'portrait' ? '此图来自虚构人像图鉴，提交后由方舟进行素材审核。' : '';
+    useStatus.classList.remove('warn');
+    updateImage();
+  }
+
+  async function open(requested, reset = false) {
+    const next = Object.hasOwn(kinds, requested) ? requested : 'pose';
+    if (kind === next && model && !reset) return;
+    const request = ++loadId;
+    kind = next;
+    model = null;
+    page = 0;
+    search.value = '';
+    flat.checked = false;
+    byId('atlasFlatOption').hidden = kind !== 'pose';
+    grid.dataset.kind = kind;
+    filters.replaceChildren();
+    grid.replaceChildren();
+    byId('atlasPagination').hidden = true;
+    byId('atlasRetry').hidden = true;
+    byId('atlasSourcePage').href = sourceUrl(kind);
+    document.querySelectorAll('[data-atlas-kind]').forEach((tab) => {
+      if (tab.dataset.atlasKind === kind) tab.setAttribute('aria-current', 'page');
+      else tab.removeAttribute('aria-current');
+    });
+    status.textContent = '正在加载图鉴…';
+    try {
+      if (!loaded.has(next)) {
+        const result = await fetch(new URL(`data/${kinds[next].index}.json`, atlasOrigin), { signal: AbortSignal.timeout(15000) });
+        if (!result.ok) throw new Error('图鉴请求失败。');
+        const index = readIndex(next, await result.json());
+        index.imageCount = index.items.reduce((count, item) => count + item.images.length, 0);
+        loaded.set(next, index);
+      }
+      if (request !== loadId) return;
+      model = loaded.get(next);
+      filters.replaceChildren(...model.filters.map(({ key, label, names }) => {
+        const control = el('label', '', label);
+        const select = el('select', 'select');
+        select.name = key;
+        select.add(new Option('全部', ''));
+        for (const [value, title] of names) select.add(new Option(title, value));
+        control.append(select);
+        return control;
+      }));
+      render();
+    } catch {
+      if (request !== loadId) return;
+      status.textContent = '暂时无法连接 RuiC-PoseAtlas 图鉴。';
+      byId('atlasRetry').hidden = false;
+    }
+  }
+
+  function resetPage() {
+    page = 0;
+    render();
+  }
+
+  function changePage(step) {
+    page += step;
+    render();
+    grid.scrollIntoView({ block: 'start' });
+  }
+
+  search.addEventListener('input', resetPage);
+  filters.addEventListener('change', resetPage);
+  flat.addEventListener('change', resetPage);
+  byId('atlasPrevious').addEventListener('click', () => changePage(-1));
+  byId('atlasNext').addEventListener('click', () => changePage(1));
+  byId('atlasRetry').addEventListener('click', () => open(kind, true));
+  full.addEventListener('error', () => {
+    full.hidden = true;
+    byId('atlasImageError').hidden = false;
+  });
+  dialog.addEventListener('close', () => {
+    transfer?.abort();
+    full.removeAttribute('src');
+  });
+  use.addEventListener('click', async () => {
+    const { item, image } = selection;
+    const selectedKind = kind;
+    const controller = new AbortController();
+    transfer = controller;
+    use.disabled = true;
+    byId('atlasAngles').inert = true;
+    useStatus.textContent = '正在带入参考图…';
+    useStatus.classList.remove('warn');
+    try {
+      let file;
+      if (selectedKind !== 'portrait') {
+        const response = await fetch(image.full, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]) });
+        if (!response.ok) throw new Error('原图暂时无法读取，请重试。');
+        const blob = await response.blob();
+        if (!blob.size || blob.size > 8 * 1024 * 1024 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) {
+          throw new Error('原图格式或大小超出了参考图限制。');
+        }
+        file = new File([blob], new URL(image.full).pathname.split('/').at(-1), { type: blob.type });
+      }
+      if (controller.signal.aborted) return;
+      onUse({ kind: selectedKind, id: item.id, title: full.alt, thumb: image.thumb, file });
+      dialog.close();
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        useStatus.textContent = error instanceof TypeError || error.name === 'TimeoutError'
+          ? '原图加载失败，请检查网络后重试。' : error.message;
+        useStatus.classList.add('warn');
+      }
+    } finally {
+      transfer = null;
+      use.disabled = false;
+      byId('atlasAngles').inert = false;
+    }
+  });
+
+  return { open, close: () => { if (dialog.open) dialog.close(); } };
+}

@@ -1,12 +1,18 @@
 import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
-import { selectCharacter, selectScene, useTemplate } from './app.js';
+import { selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
+import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
 
 const byId = (id) => document.getElementById(id);
 const panels = new Map([...document.querySelectorAll('[data-view]')].map((panel) => [panel.dataset.view, panel]));
 const names = new Map([
-  ['/', '爆款复刻'], ['/trending', '爆款库'], ['/history', '任务记录'], ['/scenes', '场景库'], ['/people', '我的人物'],
+  ['/', '爆款复刻'], ['/trending', '爆款库'], ['/atlas', '参考图库'], ['/history', '任务记录'], ['/scenes', '场景库'], ['/people', '我的人物'],
 ]);
+const atlas = mountAtlas((reference) => {
+  const field = selectAtlasReference(reference);
+  go('/');
+  byId(field).scrollIntoView({ block: 'center' });
+});
 let ownedScenes = [];
 let scenesLoading = false;
 
@@ -16,6 +22,7 @@ function currentPath() {
 }
 
 function openView(path, focus = true) {
+  if (path !== '/atlas') atlas.close();
   for (const [route, panel] of panels) panel.hidden = route !== path;
   for (const link of document.querySelectorAll('.nav [data-route]')) {
     const active = link.getAttribute('href') === path;
@@ -30,12 +37,14 @@ function openView(path, focus = true) {
     window.scrollTo(0, 0);
   }
   if (path === '/scenes') loadScenes();
+  if (path === '/atlas') atlas.open(new URLSearchParams(location.search).get('kind'));
   window.dispatchEvent(new CustomEvent('workspace-view', { detail: path }));
 }
 
-function go(path) {
-  if (location.pathname !== path || location.hash) history.pushState(null, '', path);
-  openView(path);
+function go(href) {
+  const target = new URL(href, location.href);
+  if (location.href !== target.href) history.pushState(null, '', target);
+  openView(target.pathname);
 }
 
 function includesQuery(values, query) {

@@ -85,10 +85,12 @@ class BackendTests(unittest.TestCase):
         return self.client.post("/api/assets", data={"kind": kind, "file": (BytesIO(data), name)})
 
     def test_workspace_routes_and_filtered_history(self):
-        for url in ("/", "/trending", "/history", "/scenes", "/people"):
+        for url in ("/", "/trending", "/atlas", "/history", "/scenes", "/people"):
             with self.client.get(url) as response:
                 self.assertEqual(response.status_code, 200, url)
                 self.assertIn(b"workspace.js", response.data)
+        with self.client.get("/atlas.js") as response:
+            self.assertEqual(response.status_code, 200)
         self.spec["title"] = "雪地巷口"
         first = self.submit()
         self.store.update(first, "succeeded", task_id="cgt-snow-test")
@@ -190,6 +192,29 @@ class BackendTests(unittest.TestCase):
                 response = self.client.post("/api/jobs", json=self.spec)
                 self.assertEqual(response.status_code, 400, response.json)
                 self.assertIn(error, response.json["error"])
+        self.assertFalse(self.ark.receipts)
+
+    def test_atlas_portrait_reaches_provider_using_the_original_image(self):
+        self.spec["character"] = ""
+        self.spec["references"]["portrait"] = {"atlas_id": "f71f980dde3"}
+        job = self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
+        self.assertIn("图片1仅参考虚构人物的面部特征和发型", content[0]["text"])
+        self.assertEqual(content[-1]["role"], "reference_image")
+        self.assertEqual(content[-1]["image_url"]["url"],
+                         "https://ai-portrait-gallery.pages.dev/img/full/f71f980dde3.png")
+
+    def test_atlas_portrait_rejects_untrusted_sources_and_mixed_character_inputs(self):
+        refs = self.spec["references"]
+        for reference in ({"url": "https://media.example.org/person.png"}, {"atlas_id": "../portrait"}):
+            refs["portrait"] = reference
+            with self.subTest(reference=reference):
+                self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        refs["portrait"] = {"atlas_id": "f71f980dde3"}
+        refs["character"] = {"asset_id": "asset-portrait001"}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
         self.assertFalse(self.ark.receipts)
 
     def test_real_lifecycle_archive_and_restart(self):

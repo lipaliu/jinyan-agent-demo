@@ -21,11 +21,13 @@ const state = {
   previewUrl: null,
   template: null,
   garmentFile: null,
+  atlasGarment: null,
   garmentIdx: 0,
   customGarmentName: '',
   bodyPresetId: BODY_PRESETS[0].id,
   body: { ...BODY_PRESETS[0] },
   charId: CHARACTERS[0].id,
+  atlasPortrait: null,
   sceneEnabled: false,
   scenes: [...INITIAL_SCENES],
   sceneId: INITIAL_SCENES[0].id,
@@ -58,6 +60,13 @@ poseMannequin.setMode('clay');
 const getPose = (id) => POSE_ATLAS.find((p) => p.id === id) || POSE_ATLAS[0];
 const getScene = () => state.scenes.find((s) => s.id === state.sceneId) || state.scenes[0];
 
+function renderAtlasThumb(id, reference) {
+  const thumb = document.getElementById(id);
+  thumb.hidden = !reference;
+  if (reference) thumb.src = reference.thumb;
+  else thumb.removeAttribute('src');
+}
+
 // 01 Video
 function renderVideo() {
   const bm = state.benchmark;
@@ -75,7 +84,8 @@ function renderVideo() {
 function renderGarment() {
   const g = GARMENTS[state.garmentIdx];
   document.getElementById('garmentTitle').textContent = state.customGarmentName || g.name;
-  document.getElementById('garmentSource').textContent = state.garmentFile ? '已选参考图' : '示例描述';
+  document.getElementById('garmentSource').textContent = state.atlasGarment ? '衣装图鉴' : state.garmentFile ? '已选参考图' : '示例描述';
+  renderAtlasThumb('garmentAtlasThumb', state.atlasGarment);
   const parts = state.garmentFile
     ? ['提交时上传原图']
     : g.parts.split('+').map((s) => s.trim());
@@ -120,8 +130,11 @@ function renderCharacter() {
     sel.innerHTML = CHARACTERS.map((c) => `<option value="${c.id}">风格：${c.name}</option>`).join('');
   }
   const c = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
-  document.getElementById('charTitle').textContent = c.name;
-  document.getElementById('charDesc').textContent = c.hairLocked;
+  document.getElementById('charTitle').textContent = state.atlasPortrait?.title || c.name;
+  document.getElementById('charDesc').textContent = state.atlasPortrait ? state.atlasPortrait.id : c.hairLocked;
+  document.getElementById('charSource').textContent = state.atlasPortrait ? '虚构人像' : '人物描述';
+  document.getElementById('clearAtlasPortrait').hidden = !state.atlasPortrait;
+  renderAtlasThumb('portraitAtlasThumb', state.atlasPortrait);
 }
 
 // Optional 1: Scene Library
@@ -166,14 +179,14 @@ function renderScenes() {
   }));
 }
 
-function setPoseImage(file) {
+function setPoseImage(file, title = file?.name) {
   if (state.poseImage) URL.revokeObjectURL(state.poseImage.previewUrl);
   state.poseImage = file ? { file, previewUrl: URL.createObjectURL(file) } : null;
   const preview = document.getElementById('poseImagePreview');
   if (state.poseImage) preview.src = state.poseImage.previewUrl;
   else preview.removeAttribute('src');
   const status = document.getElementById('poseImageStatus');
-  status.textContent = file ? '已选 ' + file.name : '已移除姿势图，当前使用内置姿势。';
+  status.textContent = file ? '已选 ' + title : '已移除姿势图，当前使用内置姿势。';
   status.classList.remove('warn');
   renderPoseAtlas();
 }
@@ -301,9 +314,31 @@ function renderAccessories() {
 }
 
 export function selectCharacter(id) {
+  state.atlasPortrait = null;
   state.charId = id;
   document.getElementById('charSelect').value = id;
   renderCharacter();
+}
+
+export function selectAtlasReference(reference) {
+  if (reference.kind === 'pose') {
+    document.getElementById('poseDetails').open = true;
+    document.querySelector('#poseModeTabs [data-mode="static"]').click();
+    setPoseImage(reference.file, reference.title);
+    return 'poseDetails';
+  }
+  if (reference.kind === 'costume') {
+    state.atlasGarment = reference;
+    state.garmentFile = reference.file;
+    state.customGarmentName = reference.title;
+    document.getElementById('garmentFileInput').value = '';
+    renderGarment();
+    return 'clothingPicker';
+  }
+  state.atlasPortrait = reference;
+  document.getElementById('characterAssetInput').value = '';
+  renderCharacter();
+  return 'personPicker';
 }
 
 export function useTemplate(template) {
@@ -346,7 +381,7 @@ function generationForm() {
       grain: document.getElementById('chkGrain').checked,
       lock_hair: document.getElementById('chkLockHair').checked,
       garment: state.garmentFile ? '使用上传图片中的搭配' : garment.parts,
-      character: character.name + '，' + character.hairLocked,
+      character: state.atlasPortrait ? '' : character.name + '，' + character.hairLocked,
       scene: scene?.file || scene?.image_url ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
       pose,
       body: { height: state.body.height, weight: state.body.weight },
@@ -358,6 +393,7 @@ function generationForm() {
     scene: scene?.file,
     sceneId: scene?.image_url ? scene.id : null,
     characterId: document.getElementById('characterAssetInput').value.trim(),
+    portraitId: state.atlasPortrait?.id,
   };
 }
 
@@ -428,6 +464,7 @@ function bindEvents() {
 
   document.getElementById('cycleGarmentBtn').addEventListener('click', () => {
     document.getElementById('garmentFileInput').value = '';
+    state.atlasGarment = null;
     state.garmentFile = null;
     state.customGarmentName = '';
     state.garmentIdx = (state.garmentIdx + 1) % GARMENTS.length;
@@ -437,6 +474,7 @@ function bindEvents() {
   document.getElementById('garmentFileInput').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    state.atlasGarment = null;
     state.garmentFile = f;
     state.customGarmentName = f.name;
     renderGarment();
@@ -458,9 +496,15 @@ function bindEvents() {
     renderBodyDrawer();
   });
 
-  document.getElementById('charSelect').addEventListener('change', (e) => {
-    state.charId = e.target.value;
-    renderCharacter();
+  const clearAtlasPortrait = document.getElementById('clearAtlasPortrait');
+  const characterAsset = document.getElementById('characterAssetInput');
+  document.getElementById('charSelect').addEventListener('change', (e) => selectCharacter(e.target.value));
+  clearAtlasPortrait.addEventListener('click', () => {
+    selectCharacter(state.charId);
+    document.getElementById('charSelect').focus();
+  });
+  characterAsset.addEventListener('input', () => {
+    if (state.atlasPortrait && characterAsset.value.trim()) selectCharacter(state.charId);
   });
 
   document.getElementById('chkEnableScene').addEventListener('change', (e) => {

@@ -286,7 +286,7 @@ export function mountGeneration(readForm) {
   }
 
   async function makeRequest() {
-    const { spec, video, garment, scene, sceneId, characterId, poseImage } = readForm();
+    const { spec, video, garment, scene, sceneId, characterId, portraitId, poseImage } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
     if (video.file && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
@@ -298,6 +298,7 @@ export function mountGeneration(readForm) {
     if (scene) references.scene = await upload(scene, 'image');
     else if (sceneId) references.scene = { upload_id: sceneId };
     if (characterId) references.character = { asset_id: characterId };
+    else if (portraitId) references.portrait = { atlas_id: portraitId };
     if (poseImage) references.pose = await upload(poseImage, 'image');
     return { ...spec, references, request_id: crypto.randomUUID() };
   }
