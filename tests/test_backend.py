@@ -180,18 +180,52 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(header, "data:image/png;base64")
         self.assertEqual(b64decode(encoded), self.image)
 
+    def test_dynamic_start_and_end_images_keep_the_reference_video(self):
+        end = BytesIO()
+        Image.new("RGB", (320, 400), "blue").save(end, "PNG")
+        start_upload = self.upload("image", self.image, "起始.png")
+        end_upload = self.upload("image", end.getvalue(), "结束.png")
+        self.spec["pose"] = ""
+        self.spec["references"].update({
+            "pose": {"upload_id": start_upload.json["id"]},
+            "pose_end": {"upload_id": end_upload.json["id"]},
+        })
+        job = self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
+        self.assertEqual([item["role"] for item in content[1:]], ["reference_video", "reference_image", "reference_image"])
+        self.assertIn("图片1仅用于开场", content[0]["text"])
+        self.assertIn("图片2仅用于结束", content[0]["text"])
+        images = [b64decode(item["image_url"]["url"].split(",", 1)[1]) for item in content[2:]]
+        self.assertEqual(images, [self.image, end.getvalue()])
+
+    def test_end_pose_image_can_use_a_builtin_opening_description(self):
+        end = self.upload("image", self.image, "结束.png")
+        self.spec["pose"] = "起始姿势为转身"
+        self.spec["references"]["pose_end"] = {"upload_id": end.json["id"]}
+        self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertIn("起始姿势为转身", content[0]["text"])
+        self.assertIn("图片1仅用于结束", content[0]["text"])
+        self.assertEqual(content[-1]["role"], "reference_image")
+
     def test_pose_requires_an_uploaded_image(self):
         video = self.upload("video", self.clip, "不是图片.mp4")
         self.assertEqual(video.status_code, 201, video.json)
-        for ref, error in (
+        cases = (
             ({"url": "https://media.example.org/pose.png"}, "请上传图片"),
             ({"upload_id": video.json["id"]}, "类型不匹配"),
-        ):
-            with self.subTest(ref=ref):
-                self.spec["references"]["pose"] = ref
-                response = self.client.post("/api/jobs", json=self.spec)
-                self.assertEqual(response.status_code, 400, response.json)
-                self.assertIn(error, response.json["error"])
+        )
+        for field in ("pose", "pose_end"):
+            for ref, error in cases:
+                with self.subTest(field=field, ref=ref):
+                    self.spec["references"][field] = ref
+                    response = self.client.post("/api/jobs", json=self.spec)
+                    self.assertEqual(response.status_code, 400, response.json)
+                    self.assertIn(error, response.json["error"])
+            del self.spec["references"][field]
         self.assertFalse(self.ark.receipts)
 
     def test_atlas_portrait_description_reaches_provider_as_text(self):

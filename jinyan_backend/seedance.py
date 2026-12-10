@@ -51,12 +51,13 @@ def public_https(value):
 
 def create_payload(spec, references):
     video = references["video"]
-    has_pose_image = "pose" in references
-    motion = (
-        "参考视频1的运镜、动作节奏与剪辑时机，从指定开场姿态自然过渡到后续动作。"
-        if has_pose_image
-        else "仅参考视频中的运镜、动作节奏与剪辑时机，保留主体动作的连续性。"
-    )
+    has_start = "pose" in references
+    has_end = "pose_end" in references
+    motion = "仅参考视频中的运镜、动作节奏与剪辑时机，保留主体动作的连续性。"
+    if has_end:
+        motion = "参考视频1的运镜、动作节奏与剪辑时机，动作自然衔接并在视频结束时落到指定姿态。"
+    elif has_start:
+        motion = "参考视频1的运镜、动作节奏与剪辑时机，从指定开场姿态自然过渡到后续动作。"
     text = (
         f"创作一支全新的竖屏时尚短片。{motion}避免复刻原片水印、文字、品牌标识和具体人物身份。"
     )
@@ -74,7 +75,7 @@ def create_payload(spec, references):
     else:
         text += " 尽量延续参考视频的场景氛围。"
     if spec.get("pose"):
-        label = "开场姿态补充要求" if has_pose_image else "动作按以下方式调整"
+        label = "姿态补充要求" if has_start or has_end else "动作按以下方式调整"
         text += f" {label}：{spec['pose']}。"
     if spec.get("accessories"):
         text += f" 配饰：{'、'.join(spec['accessories'])}。"
@@ -91,8 +92,9 @@ def create_payload(spec, references):
         ("character", "参考已授权人物"),
         ("scene", "仅参考场景背景"),
         ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
+        ("pose_end", "仅用于结束时的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
     )
-    image_label = "图片" if has_pose_image else "参考图"
+    image_label = "图片" if has_start or has_end else "参考图"
     for field, use in image_uses:
         if field in references:
             text += f" {image_label}{len(content) - 1}{use}。"

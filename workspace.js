@@ -1,5 +1,5 @@
 import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
-import { selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
+import { atlasPoseAction, selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
 
@@ -8,10 +8,19 @@ const panels = new Map([...document.querySelectorAll('[data-view]')].map((panel)
 const names = new Map([
   ['/', '爆款复刻'], ['/trending', '爆款库'], ['/atlas', '参考图库'], ['/history', '任务记录'], ['/scenes', '场景库'], ['/people', '我的人物'],
 ]);
-const atlas = mountAtlas((reference) => {
+const atlas = mountAtlas(byId('atlas'), (reference) => {
   const field = selectAtlasReference(reference);
   go('/');
   byId(field).scrollIntoView({ block: 'center' });
+}, { poseAction: atlasPoseAction });
+const poseDetails = byId('poseDetails');
+const inlineAtlas = mountAtlas(byId('inlinePoseAtlas'), (reference) => {
+  selectAtlasReference(reference);
+  byId('posePickerArea').scrollIntoView({ block: 'nearest' });
+}, { pageSize: 12, poseAction: atlasPoseAction });
+poseDetails.addEventListener('toggle', () => {
+  if (poseDetails.open) inlineAtlas.open('pose');
+  else inlineAtlas.close();
 });
 let ownedScenes = [];
 let scenesLoading = false;
@@ -23,6 +32,7 @@ function currentPath() {
 
 function openView(path, focus = true) {
   if (path !== '/atlas') atlas.close();
+  if (path !== '/') inlineAtlas.close();
   for (const [route, panel] of panels) panel.hidden = route !== path;
   for (const link of document.querySelectorAll('.nav [data-route]')) {
     const active = link.getAttribute('href') === path;
@@ -38,6 +48,10 @@ function openView(path, focus = true) {
   }
   if (path === '/scenes') loadScenes();
   if (path === '/atlas') atlas.open(new URLSearchParams(location.search).get('kind'));
+  if (path === '/') {
+    if (location.hash === '#poseDetails') poseDetails.open = true;
+    if (poseDetails.open) inlineAtlas.open('pose');
+  }
   window.dispatchEvent(new CustomEvent('workspace-view', { detail: path }));
 }
 

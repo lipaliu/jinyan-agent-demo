@@ -23,7 +23,8 @@ VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
-REFERENCE_FIELDS = ("video", "garment", "character", "scene", "pose")
+POSE_IMAGE_FIELDS = {"pose", "pose_end"}
+REFERENCE_FIELDS = {"video", "garment", "character", "scene"} | POSE_IMAGE_FIELDS
 PORTRAIT_REFERENCE_ERROR = "图鉴人像请使用人物描述。指定人像请填写方舟可信或已授权的人像素材 ID。"
 
 
@@ -39,7 +40,7 @@ def read_text(value, limit, name, *, required=False):
 def checked_ref(store, ref, role, model):
     if not isinstance(ref, dict) or len(ref) != 1:
         raise ValueError("每项参考素材须提供一种来源。")
-    if role == "pose" and "upload_id" not in ref:
+    if role in POSE_IMAGE_FIELDS and "upload_id" not in ref:
         raise ValueError("姿势参考请上传图片。")
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
@@ -84,7 +85,7 @@ def read_spec(store, body):
         raise ValueError("请提供参考视频。")
     if "portrait" in refs:
         raise ValueError(PORTRAIT_REFERENCE_ERROR)
-    if not refs.keys() <= set(REFERENCE_FIELDS):
+    if not refs.keys() <= REFERENCE_FIELDS:
         raise ValueError("参考素材类型不支持。")
     spec = {
         "model": model,
