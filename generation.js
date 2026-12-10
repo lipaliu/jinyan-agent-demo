@@ -354,14 +354,16 @@ function jobElement(job, onAction, canReconcile) {
     const edit = el('button', 'btn-secondary', '载入原参数编辑');
     const editStatus = el('p', 'field-hint warn');
     editStatus.setAttribute('role', 'status');
+    editStatus.hidden = true;
     edit.type = 'button';
     edit.addEventListener('click', async () => {
       edit.disabled = true;
-      editStatus.textContent = '';
+      editStatus.hidden = true;
       try {
         await onAction(job.id, 'repeat-edit');
       } catch (error) {
         editStatus.textContent = error.message;
+        editStatus.hidden = false;
       } finally {
         edit.disabled = false;
       }
