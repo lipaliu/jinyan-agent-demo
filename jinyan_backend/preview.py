@@ -1,4 +1,6 @@
 """Build a browser-friendly derivative of an archived original."""
+from collections import Counter
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -7,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import time
+from pathlib import Path
 
 from .media import MIB, MediaError, probe_video, reserve_space
 
@@ -14,6 +17,15 @@ from .media import MIB, MediaError, probe_video, reserve_space
 LOG = logging.getLogger(__name__)
 LIMIT = 40 * MIB
 CACHE_FILE = re.compile(r"([a-f0-9]{32})\.(mp4|part)")
+
+
+@dataclass(frozen=True)
+class CacheFile:
+    path: Path
+    ident: str
+    extension: str
+    size: int
+    modified_at: float
 
 
 class VideoPreviews:
@@ -29,9 +41,37 @@ class VideoPreviews:
         return self.root.resolve() == self.root and not path.is_symlink() and path.is_file()
 
     def usage(self):
+        settings = self.store.control.settings()
+        quota, soft = self.cache_limits(settings)
         files = self.cache_files()
-        return {"used_bytes": sum(item[3] for item in files), "files": sum(item[2] == "mp4" for item in files),
-                "quota_bytes": self.store.control.settings()["preview_cache_mib"] * MIB}
+        with self.store.connection() as db:
+            entries = self.attributions(db, files)
+        usage = self.owner_usage(files, entries)
+        return {"used_bytes": sum(item.size for item in files), "files": sum(item.extension == "mp4" for item in files),
+                "quota_bytes": quota, "owner_soft_bytes": soft,
+                "over_soft_accounts": sum(value > soft for owner, value in usage.items() if owner is not None)}
+
+    @staticmethod
+    def cache_limits(settings):
+        quota = settings["preview_cache_mib"] * MIB
+        return quota, min(quota, settings["preview_owner_soft_mib"] * MIB)
+
+    @staticmethod
+    def attributions(db, files):
+        if not files:
+            return {}
+        return {row["job_id"]: row for row in db.execute("""
+            SELECT p.job_id,p.accessed_at,j.owner_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
+            WHERE p.state IN ('ready','running')
+            """)}
+
+    @staticmethod
+    def owner_usage(files, entries):
+        usage = Counter()
+        for item in files:
+            if item.ident in entries:
+                usage[entries[item.ident]["owner_id"]] += item.size
+        return usage
 
     def cache_files(self):
         if self.root.resolve() != self.root:
@@ -48,7 +88,7 @@ class VideoPreviews:
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(info.st_mode):
-                files.append((path, match[1], match[2], info.st_size, info.st_mtime))
+                files.append(CacheFile(path, match[1], match[2], info.st_size, info.st_mtime))
         return files
 
     def touch(self, ident):
@@ -57,34 +97,52 @@ class VideoPreviews:
             db.execute("""UPDATE video_previews SET accessed_at=? WHERE job_id=? AND state='ready'
                           AND COALESCE(accessed_at,0)<?""", (now, ident, now - 15))
 
-    def trim(self, quota, *, reserve=0, keep=None):
+    def trim(self, quota, *, reserve=0, keep=None, owner=None, soft=None):
+        files = self.cache_files()
+        used = sum(item.size for item in files)
+        if used + reserve <= quota:
+            return used
         with self.store.connection() as db:
-            access = {row["job_id"]: row["accessed_at"] for row in db.execute(
-                "SELECT job_id,accessed_at FROM video_previews WHERE state='ready'")}
-            files = self.cache_files()
-            used = sum(item[3] for item in files)
-            # Interrupted transcodes are checked first; completed derivatives follow their last access.
-            for path, ident, extension, size, _ in sorted(
-                files, key=lambda item: (item[2] != "part", access.get(item[1]) or item[4], item[0].name),
-            ):
-                if used + reserve <= quota:
-                    break
-                if path == keep:
-                    continue
+            entries = self.attributions(db, files)
+            usage = self.owner_usage(files, entries)
+            usage[owner] += reserve
+            reclaimed = set()
+
+            def evict(item):
+                nonlocal used
+                reclaimed.add(item.path)
                 try:
-                    path.unlink(missing_ok=True)
+                    item.path.unlink(missing_ok=True)
                 except OSError:
-                    continue
-                used -= size
-                if extension == "mp4":
+                    return
+                used -= item.size
+                if item.ident in entries:
+                    usage[entries[item.ident]["owner_id"]] -= item.size
+                if item.extension == "mp4":
                     db.execute("""UPDATE video_previews SET state='evicted',updated_at=?,accessed_at=NULL,error=NULL
-                                  WHERE job_id=? AND state='ready'""", (time.time(), ident))
+                                  WHERE job_id=? AND state='ready'""", (time.time(), item.ident))
+
+            def age(item):
+                entry = entries.get(item.ident)
+                return (entry["accessed_at"] if entry else None) or item.modified_at, item.path.name
+
+            ordered = sorted((item for item in files if item.path != keep), key=age)
+            stale = (item for item in ordered if item.extension == "part" or item.ident not in entries)
+            over_soft = (item for item in ordered if soft is not None and item.ident in entries
+                         and usage[entries[item.ident]["owner_id"]] > soft)
+            for candidates in (stale, over_soft, ordered):
+                for item in candidates:
+                    if used + reserve <= quota:
+                        return used
+                    if item.path not in reclaimed:
+                        evict(item)
             return used
 
     def recover(self):
         with self.store.connection() as db:
             db.execute("UPDATE video_previews SET state='queued' WHERE state='running'")
-        self.trim(self.store.control.settings()["preview_cache_mib"] * MIB)
+        quota, soft = self.cache_limits(self.store.control.settings())
+        self.trim(quota, soft=soft)
 
     def request(self, job, *, enqueue=False, force=False):
         ident = job["id"]
@@ -102,19 +160,22 @@ class VideoPreviews:
             if enqueue and (not row or row["state"] in ("failed", "evicted")):
                 if db.execute("SELECT count(*) FROM video_previews WHERE state IN ('queued','running')").fetchone()[0] >= 24:
                     raise MediaError("预览队列已满，请稍后重试。")
-                db.execute("""INSERT INTO video_previews(job_id,state,updated_at,error) VALUES (?,'queued',?,NULL)
-                              ON CONFLICT(job_id) DO UPDATE SET state='queued',updated_at=excluded.updated_at,error=NULL,accessed_at=NULL""",
-                           (ident, time.time()))
+                now = time.time()
+                db.execute("""INSERT INTO video_previews(job_id,state,updated_at,queued_at,error) VALUES (?,'queued',?,?,NULL)
+                              ON CONFLICT(job_id) DO UPDATE SET state='queued',updated_at=excluded.updated_at,
+                              queued_at=excluded.queued_at,error=NULL,accessed_at=NULL""", (ident, now, now))
                 return dict(state="queued")
             return dict(row) if row and row["state"] != "evicted" else dict(state="needed")
 
     def tick(self):
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT job_id FROM video_previews WHERE state='queued' ORDER BY updated_at LIMIT 1").fetchone()
+            row = db.execute("""SELECT p.job_id,j.owner_id FROM video_previews p JOIN jobs j ON j.id=p.job_id
+                                WHERE p.state='queued' ORDER BY p.queued_at,p.job_id LIMIT 1""").fetchone()
             if not row:
                 return False
             ident = row["job_id"]
+            owner = row["owner_id"]
             db.execute("UPDATE video_previews SET state='running',updated_at=? WHERE job_id=?", (time.time(), ident))
         output = self.path(ident)
         temporary = output.with_suffix(".part")
@@ -125,8 +186,8 @@ class VideoPreviews:
             # Allow the video rate limit, audio and muxing overhead for this duration.
             budget = min(LIMIT, math.ceil(min(60, expected["duration"]) * 687_500) + 3 * MIB)
             reserve_space(self.store.root, budget)
-            quota = self.store.control.settings()["preview_cache_mib"] * MIB
-            if self.trim(quota, reserve=budget) + budget > quota:
+            quota, soft = self.cache_limits(self.store.control.settings())
+            if self.trim(quota, reserve=budget, owner=owner, soft=soft) + budget > quota:
                 raise MediaError("预览缓存空间暂时不足，请稍后重试或下载原片。")
             self.root.mkdir(exist_ok=True)
             if temporary.is_symlink() or output.is_symlink():
@@ -143,8 +204,8 @@ class VideoPreviews:
             if (temporary.stat().st_size > budget or actual["codec"] != "h264"
                     or abs(actual["video_duration"] - expected["video_duration"]) > 0.5):
                 raise MediaError(error)
-            current_quota = self.store.control.settings()["preview_cache_mib"] * MIB
-            if current_quota < quota and self.trim(current_quota, keep=temporary) > current_quota:
+            current_quota, current_soft = self.cache_limits(self.store.control.settings())
+            if current_quota < quota and self.trim(current_quota, keep=temporary, soft=current_soft) > current_quota:
                 raise MediaError("预览缓存空间暂时不足，请稍后重试或下载原片。")
             temporary.replace(output)
             state, error = "ready", None
@@ -170,7 +231,8 @@ class VideoPreviews:
             try:
                 if time.monotonic() >= next_trim:
                     next_trim = time.monotonic() + 15
-                    self.trim(self.store.control.settings()["preview_cache_mib"] * MIB)
+                    quota, soft = self.cache_limits(self.store.control.settings())
+                    self.trim(quota, soft=soft)
                 if self.tick():
                     continue
             except (sqlite3.Error, OSError, MediaError):

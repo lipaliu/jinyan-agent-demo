@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import time
 
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -64,6 +65,23 @@ def upgrade_capacity(db):
             PRIMARY KEY(provider,minute)
         );
     """)
+
+
+def upgrade_queue_fairness(db):
+    db.execute("ALTER TABLE video_previews ADD COLUMN queued_at REAL")
+    db.execute("UPDATE video_previews SET queued_at=updated_at WHERE state IN ('queued','running')")
+    apply_schema(db, """
+        CREATE INDEX video_previews_queue ON video_previews(state,queued_at);
+        CREATE TABLE provider_incidents (
+            provider TEXT NOT NULL, minute INTEGER NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id),
+            phase TEXT NOT NULL CHECK(phase IN ('submission','generation','archive')),
+            kind TEXT NOT NULL CHECK(kind IN ('failure','timeout')),
+            PRIMARY KEY(provider,minute,job_id,phase,kind)
+        );
+        CREATE INDEX provider_incidents_age ON provider_incidents(minute);
+        CREATE TABLE capacity_tracking (id INTEGER PRIMARY KEY CHECK(id=1), started_at REAL NOT NULL);
+    """)
+    db.execute("INSERT INTO capacity_tracking VALUES (1,?)", (time.time(),))
 
 
 def upgrade_wallet(db, schema):
@@ -210,7 +228,7 @@ def check_database(path):
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
             "provider_submit_gates", "image_jobs", "video_previews", "worker_status", "hold_assignments", "reference_checks",
-            "reference_preflights", "provider_rate_limits",
+            "reference_preflights", "provider_rate_limits", "provider_incidents", "capacity_tracking",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -235,6 +253,10 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(point_orders)")
         }:
             raise ValueError("当前版本的数据库缺少积分订单冲正字段。")
+        if version == SCHEMA_VERSION and not {"queued_at", "accessed_at"} <= {
+            column[1] for column in db.execute("PRAGMA table_info(video_previews)")
+        }:
+            raise ValueError("当前版本的数据库缺少兼容预览队列字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,

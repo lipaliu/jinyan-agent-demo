@@ -247,6 +247,13 @@ async function overview(host) {
       state.diagnostics.aged_hold_points + ' 积分已预留超过 6 小时'));
   }
   for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message alert-line'));
+  const auxiliary = card('预检与转码队列', host);
+  const auxiliaryTable = table(['队列', '等待', '处理中', '最长等待（秒）', '最长处理（秒）']);
+  auxiliary.append(auxiliaryTable.wrap);
+  for (const queue of Object.values(state.diagnostics.background_queues)) {
+    rowCells(auxiliaryTable.body, [queue.label, count(queue.queued), count(queue.running),
+      count(queue.oldest_wait_seconds), count(queue.longest_run_seconds)]);
+  }
   const { panel } = section('队列明细', count(state.usage.receipts) + ' 条供应商回执 · ' + count(state.usage.with_usage) + ' 条用量凭证');
   host.append(panel);
   const { wrap, body } = table(['供应商', '阶段', '任务数', '最早提交']);
@@ -318,7 +325,8 @@ async function settings(host) {
   const storageStatus = element('p', '');
   const loadStorage = () => api('/api/admin/preview-cache').then(result => {
     const mib = value => (value / 1048576).toFixed(1);
-    storageStatus.textContent = '预览缓存占用 ' + mib(result.used_bytes) + ' / ' + mib(result.quota_bytes) + ' MiB · ' + result.files + ' 个预览';
+    storageStatus.textContent = '预览缓存占用 ' + mib(result.used_bytes) + ' / ' + mib(result.quota_bytes) + ' MiB · ' +
+      result.files + ' 个预览 · 每账号软配额 ' + mib(result.owner_soft_bytes) + ' MiB · ' + result.over_soft_accounts + ' 个账号超过软配额';
   }).catch(error => { storageStatus.textContent = error.message; });
   const config = form(box, async () => {
     const payload = values(config);
@@ -351,6 +359,11 @@ async function settings(host) {
     ['RunningHub 白模在途上限', 'max_white_active', 1, 12], ['同渠道两次提交最小间隔（秒）', 'submit_interval_seconds', 1, 60],
     ['单账号等待队列上限', 'max_queued_per_user', 1, 200], ['参考视频签名时效（秒）', 'tos_expires', 3600, 604800],
     ['兼容预览存储配额（MiB）', 'preview_cache_mib', 40, 32768],
+    ['预览每账号软配额（MiB）', 'preview_owner_soft_mib', 1, 32768],
+    ['预检等待数量告警', 'preflight_queue_count', 1, 32], ['预检最长等待告警（秒）', 'preflight_queue_seconds', 5, 3600],
+    ['预检最长执行告警（秒）', 'preflight_running_seconds', 5, 3600],
+    ['转码等待数量告警', 'preview_queue_count', 1, 24], ['转码最长等待告警（秒）', 'preview_queue_seconds', 5, 3600],
+    ['转码最长执行告警（秒）', 'preview_running_seconds', 5, 3600],
   ]) {
     input(config, label, name, { type: 'number', min, max, value: state[name], required: true });
   }
@@ -377,7 +390,10 @@ async function settings(host) {
   for (const [name, fields] of [
     ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
     ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds', 'max_queued_per_user', 'paused']],
-    ['查询重试、素材与预览', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled', 'preview_cache_mib']],
+    ['查询重试、素材与预览', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled',
+      'preview_cache_mib', 'preview_owner_soft_mib']],
+    ['预检与转码告警', ['preflight_queue_count', 'preflight_queue_seconds', 'preflight_running_seconds',
+      'preview_queue_count', 'preview_queue_seconds', 'preview_running_seconds']],
   ]) {
     const group = node('fieldset', undefined, 'settings-group');
     group.append(node('legend', name));
@@ -408,7 +424,7 @@ async function providerCapacity(host, updateRevision) {
   const list = element('div');
   const status = element('p', '');
   status.setAttribute('role', 'status');
-  section.append(element('p', '根据最近 7 天完整任务的并发峰值和阶段 P95 给出建议，应用后仍受全站并发上限限制。'),
+  section.append(element('p', '实测建议依据采集启用后最近 7 天的并发峰值、阶段 P95、失败和超时记录。应用后仍受全站并发上限限制。'),
     action('刷新供应商实测', load), status, list);
   const names = { ark: '方舟', toapis: 'ToAPIs', runninghub: 'RunningHub' };
   const fields = [
@@ -429,6 +445,9 @@ async function providerCapacity(host, updateRevision) {
       ].flatMap(([name, field]) => metrics.p95[field] == null ? [] : [name + ' ' + metrics.p95[field] + ' 秒']);
       if (phases.length) pane.append(element('p', '阶段 P95 · ' + phases.join(' · ')));
       pane.append(element('p', '实测并发峰值 ' + metrics.observed_peak_active + ' · 最近 15 分钟限流 ' + metrics.rate_limits_15m + ' 次'));
+      const { since, ...health } = metrics.health;
+      pane.append(element('p', '观测 ' + health.observed_jobs + ' 单 · 失败 ' + health.failed_jobs +
+        ' 单 · 超时 ' + health.timed_out_jobs + ' 单 · 受影响 ' + health.affected_percent + '% · 起于 ' + timestamp(since)));
       if (metrics.reason) pane.append(element('p', metrics.reason));
       const proposal = metrics.recommended;
       if (proposal) {
@@ -445,7 +464,7 @@ async function providerCapacity(host, updateRevision) {
           status.textContent = '已保存 ' + names[provider] + ' 的容量配置。';
         };
         if (proposal) pane.append(action('应用' + names[provider] + '实测建议',
-          () => save({ mode: 'measured', samples: metrics.samples, expected: proposal })));
+          () => save({ mode: 'measured', samples: metrics.samples, expected: proposal, health })));
         const editor = form(pane, () => save({ mode: 'manual', settings: values(editor) }), '保存' + names[provider] + '策略');
         editor.classList.add('two');
         for (const [label, field, min, maximum] of fields) {

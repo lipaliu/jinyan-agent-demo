@@ -41,7 +41,7 @@ class ToApis(Ark):
     def create(self, payload):
         task_id = self.request("POST", self.task_path, payload).get("id")
         if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
-            raise ArkError("ToAPIs 未返回可以查询的任务单号。", uncertain=True)
+            raise ArkError("ToAPIs 未返回可以查询的任务单号。", uncertain=True, incident="failure")
         return task_id
 
     def query(self, task_id):

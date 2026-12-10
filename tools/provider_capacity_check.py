@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from jinyan_backend.api import create_app
 from jinyan_backend.capacity import PROVIDERS
 from jinyan_backend.runninghub import WHITE_MODEL
+from jinyan_backend.seedance import ArkError
 from jinyan_backend.store import Store
 from jinyan_backend.worker import WORKER_LANES, Worker
 from tools.smoke_server import create_clip
@@ -69,6 +70,7 @@ def measure(root):
     settings = store.control.save_settings({"revision": settings["revision"], "max_active": 8, "max_white_active": 2,
                                            "provider_limits": {"ark": {"max_active": 2}, "toapis": {"max_active": 3}}})
     tasks = []
+    trial_specs = {}
     for provider in PROVIDERS:
         owner = store.control.create_user("fixture-" + provider, PASSWORD, "user")["id"]
         spec = {"model": WHITE_MODEL if provider == "runninghub" else "seedance-2.5",
@@ -76,6 +78,7 @@ def measure(root):
                 "audio": False, "grain": False, "lock_hair": True,
                 "references": {"video": {"url": "https://media.example.org/clip.mp4"}}}
         snapshot = worker.bind_settings({**settings, "poll_seconds": 1}, provider)
+        trial_specs[provider] = (owner, spec)
         for _ in range(10):
             tasks.append(store.create(str(uuid4()), spec, owner=owner, config=snapshot, provider=provider)["id"])
     stop = Event()
@@ -113,13 +116,38 @@ def measure(root):
             raise ValueError(f"{provider} 缺少完整时序数据。")
         response = client.put(base + "/" + provider,
                               json={"revision": summary["revision"], "mode": "measured", "samples": report["samples"],
-                                    "expected": proposed})
+                                    "expected": proposed, "health": {k: v for k, v in report["health"].items() if k != "since"}})
         if response.status_code != 200:
             raise ValueError(f"{provider} 的实测策略应用失败。")
         measured[provider] = {"samples": report["samples"], "observed_peak": report["observed_peak_active"],
                               "p95_seconds": report["p95"], "applied": proposed}
+    baseline = client.get(base).json
+
+    def timeout(_ident):
+        raise ArkError("模拟供应商网关超时。", retryable=True, status=504)
+
+    ark.query = timeout
+    relay.query = lambda _ident: {"status": "failed", "error": {"code": "InternalError"}}
+    for provider in ("ark", "toapis", "toapis"):
+        owner, spec = trial_specs[provider]
+        job = store.create(str(uuid4()), spec, owner=owner, provider=provider)
+        store.update(job["id"], "provider_queued", task_id=uuid4().hex)
+        if not worker.tick(provider, "poll"):
+            raise ValueError("供应商故障样本未进入轮询。")
+    after = client.get(base).json["providers"]
+    for provider in ("ark", "toapis"):
+        previous = baseline["providers"][provider]
+        rejected = client.put(base + "/" + provider, json={"revision": baseline["revision"], "mode": "measured",
+                              "samples": previous["samples"], "expected": previous["recommended"],
+                              "health": {k: v for k, v in previous["health"].items() if k != "since"}})
+        if rejected.status_code != 409 or after[provider]["recommended"] is not None:
+            raise ValueError(f"{provider} 未阻止采用健康窗口的旧建议。")
+    if after["runninghub"]["recommended"] is None or after["ark"]["health"]["timeouts_15m"] != 1 or after["toapis"]["health"]["failed_jobs"] != 2:
+        raise ValueError("故障测量未按供应商和任务隔离。")
     return {"scope": "local provider fixtures", "archives": len(tasks), "elapsed_seconds": round(monotonic() - started, 2),
-            "providers": measured, "passed": True}
+            "providers": measured,
+            "incidents": {name: {"health": result["health"], "recommendation_available": result["recommended"] is not None}
+                          for name, result in after.items()}, "passed": True}
 
 
 def main():

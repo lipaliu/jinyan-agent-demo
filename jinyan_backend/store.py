@@ -12,7 +12,7 @@ from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
 from .database import (
     DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_image_jobs, upgrade_integrated_release, upgrade_routing,
-    upgrade_capacity, upgrade_followup, upgrade_order_review, upgrade_scenes, upgrade_wallet,
+    upgrade_capacity, upgrade_followup, upgrade_order_review, upgrade_queue_fairness, upgrade_scenes, upgrade_wallet,
 )
 from .seedance import MODELS
 
@@ -115,6 +115,8 @@ class Store:
                 upgrade_followup(db)
             if version < 14:
                 upgrade_capacity(db)
+            if version < 15:
+                upgrade_queue_fairness(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 

@@ -16,6 +16,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from .database import apply_schema
 from .capacity import validate_limits
+from .background import DEFAULT_QUEUE_ALERTS
 from .seedance import MODELS
 from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, read_output_options
 
@@ -27,7 +28,8 @@ DEFAULTS = {
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
     "max_white_active": 1, "submit_interval_seconds": 1,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
-    "preview_cache_mib": 1024, "provider_limits": {},
+    "preview_cache_mib": 1024, "preview_owner_soft_mib": 256, "provider_limits": {},
+    **DEFAULT_QUEUE_ALERTS,
 }
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -332,7 +334,7 @@ class Control:
             row = db.execute("SELECT revision,value FROM runtime_settings WHERE id=1").fetchone()
         return {**DEFAULTS, **json.loads(row["value"]), "revision": row["revision"]}
 
-    def save_settings(self, body, *, audit=None):
+    def save_settings(self, body, *, audit=None, recheck=None):
         current = self.settings()
         revision = body.get("revision")
         if type(revision) is not int or current["revision"] != revision:
@@ -350,6 +352,10 @@ class Control:
             ("max_active", 1, 40), ("max_active_per_user", 1, 40), ("max_white_active", 1, 12),
             ("submit_interval_seconds", 1, 60), ("max_queued_per_user", 1, 200),
             ("tos_expires", 3600, 604800), ("preview_cache_mib", 40, 32768),
+            ("preview_owner_soft_mib", 1, 32768),
+            ("preflight_queue_count", 1, 32), ("preview_queue_count", 1, 24),
+            ("preflight_queue_seconds", 5, 3600), ("preview_queue_seconds", 5, 3600),
+            ("preflight_running_seconds", 5, 3600), ("preview_running_seconds", 5, 3600),
         ):
             value = values[key]
             if type(value) is not int or not low <= value <= high:
@@ -361,6 +367,9 @@ class Control:
         if not isinstance(values["prompt"], str) or len(values["prompt"]) > 3000:
             raise ValueError("默认提示词最多 3000 字。")
         with self.store.connection() as db:
+            if recheck:
+                db.execute("BEGIN IMMEDIATE")
+                recheck(db)
             updated = db.execute(
                 "UPDATE runtime_settings SET value=?, revision=revision+1 WHERE id=1 AND revision=?",
                 (json.dumps(values, ensure_ascii=False), revision),

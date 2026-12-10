@@ -8,7 +8,7 @@ import requests
 
 from .links import MEDIA_HOSTS, under
 from .media import MIB, RESULT_LIMIT, VIDEO_LIMIT, video_container
-from .seedance import ArkError, ProviderTransport, public_https, retry_after_seconds
+from .seedance import ArkError, ProviderTransport, public_https, retry_after_seconds, transport_incident
 
 
 WHITE_MODEL = "runninghub-video-white-model"
@@ -65,8 +65,9 @@ class RunningHub(ProviderTransport):
         try:
             response = self.http.post(BASE + path, headers=headers, data=upload, json=payload,
                                       timeout=(8, 90 if not submit else 180), allow_redirects=False)
-        except requests.RequestException:
-            raise ArkError("RunningHub 请求超时或连接中断。", uncertain=submit, retryable=not submit) from None
+        except requests.RequestException as error:
+            raise ArkError("RunningHub 请求超时或连接中断。", uncertain=submit, retryable=not submit,
+                           incident=transport_incident(error)) from None
         status = response.status_code
         if status not in (200, 201, 202):
             temporary = status >= 500 or status in {408, 429}
@@ -78,7 +79,7 @@ class RunningHub(ProviderTransport):
         except ValueError:
             raw = None
         if not isinstance(raw, dict):
-            raise ArkError("RunningHub 返回无法读取的响应。", uncertain=submit, retryable=not submit)
+            raise ArkError("RunningHub 返回无法读取的响应。", uncertain=submit, retryable=not submit, incident="failure")
         data = raw.get("data")
         body = {**raw, **data} if isinstance(data, dict) else raw
         if raw.get("code") not in (None, 0, "0", 200, "200") or (submit and body.get("errorCode") not in (None, "", 0, "0")):
@@ -103,7 +104,7 @@ class RunningHub(ProviderTransport):
         })
         receipt = str(reply.get("taskId") or reply.get("task_id") or "")
         if not RUNNINGHUB_TASK_ID.fullmatch(receipt):
-            raise ArkError("RunningHub 未返回可查询的任务单号。", uncertain=True)
+            raise ArkError("RunningHub 未返回可查询的任务单号。", uncertain=True, incident="failure")
         return receipt
 
     def query(self, task_id):
@@ -113,8 +114,11 @@ class RunningHub(ProviderTransport):
         status = str(raw.get("status") or raw.get("taskStatus") or "").upper()
         phase = {"QUEUED": "queued", "QUEUING": "queued", "PENDING": "queued", "CREATE": "queued", "RUNNING": "running",
                  "SUCCESS": "succeeded", "SUCCEEDED": "succeeded", "FAILED": "failed",
+                 "TIMEOUT": "timeout", "TIMED_OUT": "timed_out",
                  "CANCELED": "cancelled", "CANCELLED": "cancelled", "EXPIRED": "expired"}.get(status)
         result = {"id": task_id, "status": phase, "usage": raw.get("usage")}
+        if phase == "failed":
+            result["error"] = {"code": raw.get("errorCode")}
         outputs = raw.get("results") or raw.get("outputs") or []
         for entry in outputs if isinstance(outputs, list) else []:
             if isinstance(entry, dict) and (url := entry.get("url") or entry.get("fileUrl")):
@@ -144,16 +148,17 @@ class RunningHub(ProviderTransport):
         try:
             with self.http.get(url, stream=True, timeout=(8, 40), allow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise ArkError(f"视频读取返回 HTTP {response.status_code}。", retryable=True)
+                    raise ArkError(f"视频读取返回 HTTP {response.status_code}。", retryable=True,
+                                   status=None if source else response.status_code)
                 with target.open("wb") as file:
                     size = 0
                     deadline = time.monotonic() + (45 if source else 180)
                     for chunk in response.iter_content(64 * 1024 if source else MIB):
                         if time.monotonic() > deadline:
-                            raise ArkError("视频读取超过等待上限。", retryable=True)
+                            raise ArkError("视频读取超过等待上限。", retryable=True, incident=None if source else "timeout")
                         size += len(chunk)
                         if size > limit:
                             raise ArkError("视频超过本地大小限制。")
                         file.write(chunk)
-        except requests.RequestException:
-            raise ArkError("视频下载中断。", retryable=True) from None
+        except requests.RequestException as error:
+            raise ArkError("视频下载中断。", retryable=True, incident=None if source else transport_incident(error)) from None

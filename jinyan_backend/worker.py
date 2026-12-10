@@ -12,7 +12,8 @@ import time
 from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
 from .operations import dispatch_metrics
-from .capacity import PROVIDERS, capacity_alerts, capacity_report, policy, record_rate_limit
+from .background import QUEUE_ALERT_LABELS, background_queues
+from .capacity import PROVIDERS, capacity_alerts, capacity_report, policy, record_incident, record_rate_limit
 from .provider_result import ProviderResult
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import IMAGE_REFERENCE_FIELDS, PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
@@ -162,6 +163,7 @@ class Worker:
         now = time.time()
         settings = self.store.control.settings()
         with self.store.connection() as db:
+            db.execute("BEGIN")
             states = db.execute("""SELECT provider,state,count(*) AS count,min(created_at) AS oldest
                             FROM jobs WHERE state IN ('queued','preparing','submitting','provider_queued','running',
                             'downloading','submit_unknown','query_failed','archive_failed')
@@ -169,6 +171,7 @@ class Worker:
             metrics = dispatch_metrics(db, now)
             capacities = capacity_report(db, settings, now)
             supplier_alerts = capacity_alerts(db, capacities, now)
+            queues = background_queues(db, settings, now)
         disk = shutil.disk_usage(self.store.root)
         by_state = [dict(row) for row in states]
         alerts = []
@@ -179,10 +182,12 @@ class Worker:
         if metrics["aged_hold_jobs"]:
             alerts.append(f"有 {metrics['aged_hold_jobs']} 单的积分预留已超过六小时")
         alerts.extend(PROVIDER_NAMES[item["provider"]] + " · " + item["label"] for item in supplier_alerts)
+        alerts.extend(queue["label"] + " · " + QUEUE_ALERT_LABELS[key] + "达到告警阈值"
+                      for queue in queues.values() for key in queue["alerts"])
         if any(row["state"] in ("submit_unknown", "query_failed", "archive_failed") for row in by_state):
             alerts.append("有上游单号、查询或成片归档待处理")
         return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2),
-                "providers": capacities, "provider_alerts": supplier_alerts, **metrics}
+                "providers": capacities, "provider_alerts": supplier_alerts, "background_queues": queues, **metrics}
 
     def relay_reference(self, relay, owner, path, mime, identity):
         cache_key = (owner, relay, relay.key, mime, identity)
@@ -317,6 +322,13 @@ class Worker:
                                       "provider": job["provider"], "from": job["state"], "to": state}))
         return updated
 
+    def observe_incident(self, job, phase, kind):
+        if kind is not None:
+            try:
+                record_incident(self.store, job, phase, kind)
+            except sqlite3.Error:
+                LOG.warning("Could not record provider incident provider=%s phase=%s", job["provider"], phase)
+
     def poll(self, job):
         provider = self.job_provider(job)
         config = json.loads(job["config"]) if job.get("config") else {}
@@ -325,6 +337,7 @@ class Worker:
         deadline_origin = max(job.get("provider_started_at") or 0, job.get("query_resumed_at") or 0)
         background = job["state"] == "query_failed"
         if not background and maximum_wait and deadline_origin and time.time() - deadline_origin > maximum_wait * 60:
+            self.observe_incident(job, "generation", "timeout")
             self.update_job(job, "query_failed", error="任务等待超时，金颜仍会在后台查询原单。",
                             background_until=time.time() + BACKGROUND_POLL_WINDOW, delay=BACKGROUND_POLL_INTERVAL)
             return
@@ -352,11 +365,17 @@ class Worker:
             message = f"{name} 返回任务失败，请在控制台按任务单号查看详情。"
             if is_portrait_error(code):
                 message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
+            else:
+                normalized = (code or "").lower().replace("_", "").replace("-", "")
+                kind = "timeout" if normalized in ("timeout", "tasktimeout", "generationtimeout", "deadlineexceeded", "requesttimeout") else "failure"
+                self.observe_incident(job, "generation", kind)
             self.update_job(job, "failed", error=message, checked_at=checked_at, failure_code=code)
         elif state in ("cancelled", "expired"):
+            if state == "expired":
+                self.observe_incident(job, "generation", "failure")
             self.update_job(job, state, checked_at=checked_at)
         else:
-            raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True)
+            raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True, incident="failure")
 
     def archive(self, job, provider):
         result = self.store.output(job["id"])
@@ -390,7 +409,7 @@ class Worker:
         self.store.record_usage(job["id"], observation.usage)
         refreshed = [url for url in observation.urls if url not in urls]
         if not refreshed:
-            raise cached_failure or ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
+            raise cached_failure or ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True, incident="failure")
         self.download_result(job, provider, result, refreshed, expected)
 
     def download_result(self, job, provider, result, urls, expected):
@@ -405,6 +424,7 @@ class Worker:
             except MediaError as error:
                 failure = ArkError(f"成片无法通过校验。{error}", retryable=True)
             except ArkError as error:
+                self.observe_incident(job, "archive", error.incident)
                 failure = error
             finally:
                 temporary.unlink(missing_ok=True)
@@ -465,6 +485,8 @@ class Worker:
             else:
                 self.poll(job)
         except ArkError as error:
+            phase = "submission" if state == "queued" else "archive" if state == "downloading" else "generation"
+            self.observe_incident(job, phase, error.incident)
             if error.status == 429:
                 try:
                     record_rate_limit(self.store, job["provider"])

@@ -53,18 +53,19 @@ def percentile(values):
     return round(ordered[math.ceil(len(ordered) * 0.95) - 1], 2) if ordered else None
 
 
-def time_samples(db, provider, now):
+def time_samples(db, provider, now, *, since=0):
+    start = max(since, now - WINDOW_SECONDS)
     rows = db.execute("""SELECT created_at, first_preparing_at, submitted_at, provider_started_at,
                                 provider_completed_at, updated_at FROM jobs
                          WHERE state='succeeded' AND provider=? AND updated_at BETWEEN ? AND ?
                          ORDER BY updated_at DESC,id DESC LIMIT ?""",
-                      (provider, now - WINDOW_SECONDS, now, MAX_SAMPLES))
+                      (provider, start, now, MAX_SAMPLES))
     samples, events = [], []
     for row in rows:
         created, preparing, submitted, accepted, completed, archived = row
         if not all(type(value) in (int, float) and math.isfinite(value) for value in row):
             continue
-        if not now - WINDOW_SECONDS <= created <= preparing <= submitted <= accepted <= completed <= archived:
+        if not start <= created <= preparing <= submitted <= accepted <= completed <= archived:
             continue
         samples.append((preparing - created, submitted - preparing, accepted - submitted,
                         accepted - preparing, completed - accepted, archived - completed))
@@ -87,22 +88,58 @@ def record_rate_limit(store, provider):
         db.execute("DELETE FROM provider_rate_limits WHERE minute<?", (minute - 7 * 24 * 60,))
 
 
+def record_incident(store, job, phase, kind, *, now=None):
+    minute = int((time.time() if now is None else now) // 60)
+    with store.connection() as db:
+        db.execute("INSERT OR IGNORE INTO provider_incidents VALUES (?,?,?,?,?)",
+                   (job["provider"], minute, job["id"], phase, kind))
+        db.execute("DELETE FROM provider_incidents WHERE minute<?", (minute - WINDOW_SECONDS // 60,))
+
+
+def incident_health(db, provider, now, tracking_since):
+    since = max(tracking_since, now - WINDOW_SECONDS)
+    minute = int(now // 60)
+    successful = db.execute("""SELECT count(*) FROM jobs WHERE provider=? AND state='succeeded'
+                              AND updated_at BETWEEN ? AND ?""", (provider, since, now)).fetchone()[0]
+    affected, failures, timeouts, recent, recent_timeouts, overlap = db.execute("""
+        WITH by_job AS (
+            SELECT job_id,max(kind='failure') AS failed,max(kind='timeout') AS timed_out,
+                   max(minute>=?) AS recent,max(minute>=? AND kind='timeout') AS recent_timeout
+            FROM provider_incidents WHERE provider=? AND minute BETWEEN ? AND ? GROUP BY job_id
+        )
+        SELECT count(*), COALESCE(sum(failed),0), COALESCE(sum(timed_out),0), COALESCE(sum(recent),0),
+               COALESCE(sum(recent_timeout),0),
+               COALESCE(sum(j.state='succeeded' AND j.provider=? AND j.updated_at BETWEEN ? AND ?),0)
+        FROM by_job JOIN jobs j ON j.id=by_job.job_id
+        """, (minute - 14, minute - 14, provider, int(since // 60), minute, provider, since, now)).fetchone()
+    total = successful + affected - overlap
+    return {"since": since, "completed_jobs": successful, "observed_jobs": total, "affected_jobs": affected,
+            "failed_jobs": failures, "timed_out_jobs": timeouts, "affected_percent": round(100 * affected / total, 2) if total else 0,
+            "affected_15m": recent, "timeouts_15m": recent_timeouts}
+
+
 def capacity_report(db, settings, now=None):
     now = time.time() if now is None else now
     minute = int(now // 60)
     recent = {row[0]: row[1] for row in db.execute(
         "SELECT provider,sum(count) FROM provider_rate_limits WHERE minute BETWEEN ? AND ? GROUP BY provider",
         (minute - 14, minute))}
+    tracking_since = db.execute("SELECT started_at FROM capacity_tracking WHERE id=1").fetchone()[0]
     reports = {}
     for provider in PROVIDERS:
         rules = policy(settings, provider)
-        count, peak, delays = time_samples(db, provider, now)
+        count, peak, delays = time_samples(db, provider, now, since=tracking_since)
         refusals = recent.get(provider, 0)
+        health = incident_health(db, provider, now, tracking_since)
         proposal = None
         if count < MIN_SAMPLES or not peak:
             reason = "完整时序样本不足 10 单，保留现有策略。"
         elif refusals:
             reason = "最近 15 分钟出现限流，待限流消退后重新测量。"
+        elif health["timeouts_15m"] or health["affected_15m"] >= 2:
+            reason = "最近 15 分钟有超时或多单供应商失败，暂停应用实测建议。"
+        elif health["affected_jobs"] and health["affected_jobs"] * 10 >= health["observed_jobs"]:
+            reason = "观测期受供应商失败或超时影响的任务达到 10%，暂停应用实测建议。"
         else:
             reason = ""
             proposal = {
@@ -113,7 +150,7 @@ def capacity_report(db, settings, now=None):
             }
         reports[provider] = {"settings": rules, "effective_max_active": min(rules["max_active"], group_limit(settings, provider)),
                              "samples": count, "observed_peak_active": peak, "p95": delays,
-                             "rate_limits_15m": refusals, "recommended": proposal, "reason": reason}
+                             "health": health, "rate_limits_15m": refusals, "recommended": proposal, "reason": reason}
     return reports
 
 
@@ -139,4 +176,7 @@ def capacity_alerts(db, report, now):
     for provider, current in report.items():
         if current["rate_limits_15m"] >= current["settings"]["rate_limit_alert_count"]:
             alerts.add((provider, "rate_limit", "最近 15 分钟限流次数超过阈值"))
+        health = current["health"]
+        if health["timeouts_15m"] or health["affected_15m"] >= 2:
+            alerts.add((provider, "incident", "最近 15 分钟发生超时或多单失败"))
     return [{"provider": provider, "stage": stage, "label": label} for provider, stage, label in sorted(alerts)]

@@ -10,6 +10,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from PIL import Image, ImageOps
+from urllib3.exceptions import TimeoutError as HttpTimeout
 
 from .body_profile import describe_body
 from .media import IMAGE_LIMIT, MIB, MediaError, RESULT_LIMIT, inspect_image, video_container
@@ -33,13 +34,23 @@ def is_portrait_error(code):
 
 
 class ArkError(RuntimeError):
-    def __init__(self, message, *, retryable=False, uncertain=False, status=None, retry_after=None, code=None):
+    def __init__(self, message, *, retryable=False, uncertain=False, status=None, retry_after=None, code=None, incident=None):
         super().__init__(message)
         self.retryable = retryable
         self.uncertain = uncertain
         self.status = status
         self.retry_after = retry_after
         self.code = code
+        if incident is None and status in (408, 504):
+            incident = "timeout"
+        if incident is None and status and 500 <= status <= 599:
+            incident = "failure"
+        self.incident = incident
+
+
+def transport_incident(error):
+    timed_out = isinstance(error, requests.Timeout) or any(isinstance(cause, HttpTimeout) for cause in error.args)
+    return "timeout" if timed_out else "failure"
 
 
 def public_https(value):
@@ -187,8 +198,9 @@ class Ark(ProviderTransport):
                 headers={"Authorization": f"Bearer {credential}", "Accept": "application/json"},
                 timeout=(8, 35 if files is None else 90), allow_redirects=False
             )
-        except requests.RequestException:
-            raise ArkError(f"{self.name}请求连接或响应超时。", uncertain=create, retryable=not create) from None
+        except requests.RequestException as error:
+            raise ArkError(f"{self.name}请求连接或响应超时。", uncertain=create, retryable=not create,
+                           incident=transport_incident(error)) from None
         status = response.status_code
         if status not in (200, 201, 202):
             if status in (401, 403):
@@ -215,13 +227,13 @@ class Ark(ProviderTransport):
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            raise ArkError(f"{self.name}返回格式异常。", uncertain=create, retryable=not create)
+            raise ArkError(f"{self.name}返回格式异常。", uncertain=create, retryable=not create, incident="failure")
         return data
 
     def create(self, payload):
         task_id = self.request("POST", TASKS, payload).get("id")
         if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
-            raise ArkError("方舟未返回可以查询的任务单号。", uncertain=True)
+            raise ArkError("方舟未返回可以查询的任务单号。", uncertain=True, incident="failure")
         return task_id
 
     def edit_reference_image(self, model, prompt, images):
@@ -267,7 +279,7 @@ class Ark(ProviderTransport):
         try:
             with self.http.get(url, stream=True, timeout=(8, 40), allow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise ArkError(f"成片下载返回 HTTP {response.status_code}。", retryable=True)
+                    raise ArkError(f"成片下载返回 HTTP {response.status_code}。", retryable=True, status=response.status_code)
                 with target.open("wb") as stream:
                     size = 0
                     for chunk in response.iter_content(MIB):
@@ -278,7 +290,7 @@ class Ark(ProviderTransport):
             extension, _ = video_container(target)
             if extension != "mp4":
                 raise MediaError("成片格式不符合 MP4 约定。")
-        except requests.RequestException:
-            raise ArkError("成片下载中断。", retryable=True) from None
+        except requests.RequestException as error:
+            raise ArkError("成片下载中断。", retryable=True, incident=transport_incident(error)) from None
         except MediaError:
             raise ArkError("下载内容不是有效的 MP4 视频。", retryable=True) from None

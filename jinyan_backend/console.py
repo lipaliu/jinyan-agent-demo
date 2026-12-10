@@ -11,6 +11,7 @@ from flask import Blueprint, Response, abort, g, jsonify, request
 from . import links, wallet
 from .toapis import ToApis
 from .billing_routes import register_billing
+from .background import QUEUE_ALERT_LABELS
 from .capacity import PROVIDERS, capacity_report
 from .console_fields import data, field, flag
 from .control import SettingsConflict, record_operation, safe_user
@@ -189,6 +190,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     def provider_capacity():
         settings = control.settings()
         with store.connection() as db:
+            db.execute("BEGIN")
             report = capacity_report(db, settings)
         return jsonify(revision=settings["revision"], providers=report)
 
@@ -208,16 +210,23 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             raise SettingsConflict("容量配置已变化，请刷新后再保存。")
         limits = dict(settings["provider_limits"])
         mode = body.get("mode")
+        recheck = None
         if mode == "measured":
+            def recheck(db):
+                result = capacity_report(db, settings)[provider]
+                rule = result["recommended"]
+                if rule is None:
+                    raise SettingsConflict(result["reason"])
+                counts = {key: value for key, value in result["health"].items() if key != "since"}
+                if body.get("expected") != rule or body.get("samples") != result["samples"] or body.get("health") != counts:
+                    raise SettingsConflict("供应商实测结果已变化，请重新核对建议。")
+                return result
+
             with store.connection() as db:
-                report = capacity_report(db, settings)[provider]
+                report = recheck(db)
             rule = report["recommended"]
-            if rule is None:
-                raise SettingsConflict(report["reason"])
-            if body.get("expected") != rule or body.get("samples") != report["samples"]:
-                raise SettingsConflict("供应商实测结果已变化，请重新核对建议。")
             evidence = {"samples": report["samples"], "observed_peak_active": report["observed_peak_active"],
-                        "p95": report["p95"], "rate_limits_15m": report["rate_limits_15m"]}
+                        "p95": report["p95"], "rate_limits_15m": report["rate_limits_15m"], "health": report["health"]}
         elif mode == "manual":
             rule, evidence = body.get("settings"), {}
         else:
@@ -225,7 +234,8 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         limits[provider] = rule
         result = control.save_settings({"revision": revision, "provider_limits": limits},
                                        audit=(g.user["id"], "provider_capacity", provider,
-                                              json.dumps({"settings": rule, "mode": mode, **evidence}, ensure_ascii=False)))
+                                              json.dumps({"settings": rule, "mode": mode, **evidence}, ensure_ascii=False)),
+                                       recheck=recheck)
         return jsonify(revision=result["revision"])
 
     @console.get("/api/admin/metrics")
@@ -245,11 +255,18 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             lines.append(f'jinyan_provider_rate_limits_15m{{provider="{provider}"}} {measured["rate_limits_15m"]}')
             lines.append(f'jinyan_provider_active_limit{{provider="{provider}"}} {measured["effective_max_active"]}')
             lines.append(f'jinyan_provider_samples{{provider="{provider}"}} {measured["samples"]}')
+            for key in ("observed_jobs", "affected_jobs", "failed_jobs", "timed_out_jobs", "affected_percent", "timeouts_15m"):
+                lines.append(f'jinyan_provider_health_{key}{{provider="{provider}"}} {measured["health"][key]}')
             for stage, value in measured["p95"].items():
                 if value is not None:
                     lines.append(f'jinyan_provider_stage_p95_seconds{{provider="{provider}",stage="{stage}"}} {value}')
         lines.extend(f'jinyan_provider_alert{{provider="{item["provider"]}",stage="{item["stage"]}"}} 1'
                      for item in report["provider_alerts"])
+        for queue, data in report["background_queues"].items():
+            for key in ("queued", "running", "oldest_wait_seconds", "longest_run_seconds"):
+                lines.append(f'jinyan_background_queue_{key}{{queue="{queue}"}} {data[key]}')
+            lines.extend(f'jinyan_background_queue_alert{{queue="{queue}",reason="{key}"}} {int(key in data["alerts"])}'
+                         for key in QUEUE_ALERT_LABELS)
         return Response("\n".join(lines) + "\n", content_type="text/plain; version=0.0.4; charset=utf-8")
 
     @console.get("/api/admin/connections/tos/lifecycle")
