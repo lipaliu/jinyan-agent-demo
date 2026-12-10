@@ -1,19 +1,48 @@
-# 金颜 Agent · 爆款颜值视频复刻工作台（Mira 极简融合版 Demo）
+# 金颜 Agent · 视频复刻工作台
 
-> 复刻爆款颜值，人人都能拍大片。
+金颜通过参考视频和人物、穿搭、场景等素材调用火山方舟 Seedance，生成新的竖屏短片。浏览器通过本地 Flask 服务提交任务，后端用 SQLite 保存任务、方舟单号和归档状态。输出为 720p、9:16 的 MP4。
 
-基于 Mira 原生极简一屏布局设计的 **金颜 Agent** 交互原型，面向「复刻爆款颜值视频」场景，在保留 Mira「3 张必填卡 + 可折叠可选抽屉 + 底部紧凑生成栏」的基础上，轻量化融入了 3 项核心增量能力：
+## 启动
 
-1. **02 穿搭与身材**：上传任意穿搭原图（不限品牌）自动拆解为干净平铺搭配图，并在卡片内折叠「身材设置（合衣用）」小抽屉（基于 Anny / MakeHuman 语义参数与 3D 灰模预览）。
-2. **场景设置（场景库 +）**：支持从干净多角度空镜库点选或上传新场景清洗入库。
-3. **姿势参考 · PoseAtlas（非必选）**：默认跟随原视频动作；按需展开后全量姿势开放任选，并自动结合当前场景标注推荐，支持静态参考/起始姿与动态起止预览。
+安装 Python 3.12 和 FFmpeg，并确保终端可以执行 ffprobe。在项目目录中运行：
 
-## 本地运行
-
-纯静态前端原型，无需构建步骤：
-
-```bash
-python3 -m http.server 18799 --bind 127.0.0.1
+```powershell
+python -m pip install -r requirements.txt
+python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --port 18800 --prompt-key
 ```
 
-然后浏览器访问 `http://127.0.0.1:18799/` 即可体验。
+然后访问 [本地工作台](http://127.0.0.1:18800/)。
+
+## 方舟专用 Key
+
+在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。移除启动命令中的 --prompt-key 后，也可在本机工作台的密码框输入密钥。后端先查询任务列表验证鉴权，成功后只保存在进程内存，重启需重新输入。已有密钥管理设施可以通过进程环境变量 JINYAN_ARK_API_KEY 提供密钥。
+
+| 工作台选项 | 方舟模型 ID |
+| --- | --- |
+| Seedance 2.0 | doubao-seedance-2-0-260128 |
+| Seedance 2.5 | doubao-seedance-2-5-260628 |
+
+可用下列命令验证任务列表接口的鉴权。它只查询，不建生成单；模型可用性和出片质量以实际提交后的结果为准。
+
+```powershell
+python -m jinyan_backend --check-key --prompt-key
+```
+
+## 支持的参考素材
+
+- 参考视频使用公开可访问的 HTTPS 文件直链、方舟视频素材 ID，或上传 MP4 / MOV。分享页链接需要先取得有权使用的源文件。上传单个视频的时长为 2–15 秒（2.0）或 2–30 秒（2.5），最大 200 MiB。
+- 上传穿搭和场景使用 PNG、JPEG 或 WebP，单张最多 8 MiB。服务校验图片后作为原图参考传给 Seedance。身材、姿势、选中的场景描述、配饰与胶片颗粒进入文字指令。
+- 使用真人形象先在方舟完成授权，并填入相应的素材 ID。素材权限取决于方舟项目和授权配置。 [素材授权说明](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
+- 本地视频上传还需要华北 2（北京）私有 TOS 桶。分别在服务进程环境提供 JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK。测试权限只需要专用前缀 jinyan/references/ 的上传与读取权限。方舟通过有效期 24 小时的签名链接读入视频。可在 TOS 上为该前缀设置对象生命周期；在国内北京区且已验证方舟能访问内网桶时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
+
+## 任务和数据
+
+工作台按真实建单、上游排队、生成、下载归档等阶段显示进度。浏览器刷新和后端重启后可以继续查看历史。SQLite 记录、本地上传和 MP4 成片位于指定数据目录。服务仅监听本机，同一数据目录只可运行一个工作进程。
+
+提交响应不明确时，任务显示「提交结果待核对」并保留本地单号。如果方舟已有对应视频任务，在记录里填入方舟单号，金颜会核对模型、创建时间和单号归属，再继续查询原任务。未开始上传或提交的本地任务可以取消。
+
+取得方舟单号后，状态查询和归档会自动重试。超过自动重试次数后，可手动恢复查询或重新归档，继续使用原单号。方舟成片下载链接有效期为 24 小时，建议及时归档。归档通过 MP4 校验后，工作台提供预览和下载。
+
+```
+python -m unittest discover -s tests -v
+```

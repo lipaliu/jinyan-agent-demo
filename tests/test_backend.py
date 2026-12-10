@@ -1,0 +1,343 @@
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import MagicMock, Mock
+from uuid import uuid4
+
+import requests
+from PIL import Image
+
+from jinyan_backend.api import create_app
+from jinyan_backend.media import MIB
+from jinyan_backend.seedance import Ark, ArkError, create_payload
+from jinyan_backend.store import Store
+from jinyan_backend.worker import Worker
+
+
+class StubArk:
+    ready = True
+
+    def __init__(self, clip):
+        self.clip = clip
+        self.receipts = []
+        self.status = "queued"
+        self.error = None
+        self.fail_download = False
+
+    def create(self, payload):
+        self.receipts.append(payload)
+        if self.error:
+            raise self.error
+        return "cgt-test-001"
+
+    def query(self, task_id):
+        assert task_id == "cgt-test-001"
+        return {"status": self.status, "content": {"video_url": "https://files.volces.com/result.mp4"}}
+
+    def download(self, url, target):
+        if self.fail_download:
+            raise ArkError("下载暂不可用", retryable=True)
+        target.write_bytes(self.clip)
+
+
+class BackendTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as fixtures:
+            clip = Path(fixtures) / "sample.mp4"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=640x720:rate=24",
+                 "-t", "2.1", "-pix_fmt", "yuv420p", "-c:v", "libx264", str(clip)],
+                check=True, capture_output=True,
+            )
+            cls.clip = clip.read_bytes()
+        image = BytesIO()
+        Image.new("RGB", (320, 400), "red").save(image, "PNG")
+        cls.image = image.getvalue()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name))
+        self.ark = StubArk(self.clip)
+        self.worker = Worker(self.store, self.ark, None, poll_seconds=0)
+        self.app = create_app(self.worker)
+        self.client = self.app.test_client()
+        self.spec = {
+            "request_id": str(uuid4()), "title": "测试复刻", "model": "seedance-2.5",
+            "duration": 10, "audio": False, "grain": True,
+            "garment": "蓝色外套", "character": "短发", "lock_hair": True,
+            "body": {"height": 168, "weight": 49}, "pose": "转身",
+            "scene": "雪景", "accessories": ["帽子"],
+            "references": {"video": {"url": "https://media.example.org/reference.mp4"}},
+        }
+
+    def submit(self):
+        reply = self.client.post("/api/jobs", json=self.spec)
+        self.assertEqual(reply.status_code, 202, reply.json)
+        return reply.json["id"]
+
+    def upload(self, kind, data, name):
+        return self.client.post("/api/assets", data={"kind": kind, "file": (BytesIO(data), name)})
+
+    def test_real_lifecycle_archive_and_restart(self):
+        uploaded = self.upload("image", self.image, "搭配.png")
+        self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        self.spec["references"]["garment"] = {"upload_id": uploaded.json["id"]}
+        self.spec["references"]["character"] = {"asset_id": "asset-portrait001"}
+        job_id = self.submit()
+        self.assertEqual(self.submit(), job_id)
+        self.worker.tick()
+        self.assertEqual(len(self.ark.receipts), 1)
+        payload = self.ark.receipts[0]
+        self.assertEqual(payload["model"], "doubao-seedance-2-5-260628")
+        self.assertEqual(payload["duration"], 10)
+        self.assertEqual(payload["omni_reference_task_type"], "reference")
+        self.assertEqual(payload["output_format"], "mp4")
+        self.assertFalse(payload["generate_audio"])
+        self.assertEqual(payload["content"][1]["role"], "reference_video")
+        self.assertIn("转身", payload["content"][0]["text"])
+        self.assertIn("胶片颗粒", payload["content"][0]["text"])
+        self.assertTrue(payload["content"][2]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertEqual(payload["content"][3]["image_url"]["url"], "asset://asset-portrait001")
+
+        self.worker.tick()
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["state"], "provider_queued")
+        self.ark.status = "running"
+        self.worker.tick()
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["state"], "running")
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["state"], "downloading")
+        self.worker.tick()
+        api = create_app(Worker(Store(self.store.root), self.ark, None, poll_seconds=0)).test_client()
+        job = api.get("/api/jobs").json["jobs"][0]
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(job["progress"], 100)
+        with api.get(job["download_url"]) as response:
+            self.assertEqual(response.data, self.clip)
+            self.assertIn("attachment", response.headers["Content-Disposition"])
+        with api.get(job["video_url"], headers={"Range": "bytes=0-15"}) as response:
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.data, self.clip[:16])
+
+    def test_same_request_concurrently_creates_one_job(self):
+        def submit(_):
+            with self.app.test_client() as client:
+                reply = client.post("/api/jobs", json=self.spec)
+                return reply.status_code, reply.json["id"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(submit, range(8)))
+        self.assertEqual(len(set(receipts)), 1)
+        self.assertEqual(len(self.client.get("/api/jobs").json["jobs"]), 1)
+        self.spec["duration"] = 15
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 409)
+
+    def test_unknown_submit_is_never_replayed(self):
+        job_id = self.submit()
+        self.ark.error = ArkError("提交响应超时", uncertain=True)
+        self.worker.tick()
+        self.worker.recover()
+        self.assertFalse(self.worker.tick())
+        self.assertEqual(self.submit(), job_id)
+        self.assertEqual(len(self.ark.receipts), 1)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["state"], "submit_unknown")
+
+    def test_verify_and_attach_existing_id_without_replaying_create(self):
+        job_id = self.submit()
+        self.ark.error = ArkError("提交响应超时", uncertain=True)
+        self.worker.tick()
+        remote = dict(id="cgt-existing-012", model="wrong-model", status="succeeded",
+                      created_at=int(self.store.get(job_id)["created_at"]),
+                      content={"video_url": "https://files.volces.com/result.mp4"})
+        self.ark.query = Mock(return_value=remote)
+        path = f"/api/jobs/{job_id}/reconcile"
+        payload = {"task_id": "cgt-existing-012"}
+        self.assertEqual(self.client.post(path, json=payload).status_code, 409)
+        self.assertEqual(self.store.get(job_id)["state"], "submit_unknown")
+        remote.update(model="doubao-seedance-2-5-260628")
+        reply = self.client.post(path, json=payload)
+        self.assertEqual(reply.status_code, 200, reply.json)
+        self.assertEqual(reply.json["task_id"], payload["task_id"])
+        self.assertEqual(reply.json["state"], "provider_queued")
+        self.assertEqual(self.client.post(path, json=payload).status_code, 200)
+        self.worker.tick()
+        self.worker.tick()
+        self.spec["request_id"] = str(uuid4())
+        second_id = self.submit()
+        self.worker.tick()
+        self.assertEqual(self.client.post(f"/api/jobs/{second_id}/reconcile", json=payload).status_code, 409)
+        self.assertFalse(self.worker.tick())
+        self.assertEqual(len(self.ark.receipts), 2)
+        self.assertEqual(self.store.get(job_id)["state"], "succeeded")
+
+    def test_cancel_unsent_and_retry_download_only(self):
+        job_id = self.submit()
+        cancelled = self.client.post(f"/api/jobs/{job_id}/cancel")
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json["state"], "cancelled")
+        self.assertFalse(self.worker.tick())
+
+        self.spec["request_id"] = str(uuid4())
+        job_id = self.submit()
+        self.worker.tick()
+        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/cancel").status_code, 409)
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        self.ark.fail_download = True
+        for _ in range(8):
+            self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "archive_failed")
+        self.ark.fail_download = False
+        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/resume").status_code, 200)
+        self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "succeeded")
+        self.assertEqual(len(self.ark.receipts), 1)
+
+    def test_restart_resumes_safe_states(self):
+        job_id = self.submit()
+        self.store.update(job_id, "preparing")
+        self.worker.recover()
+        self.assertTrue(self.worker.tick())
+        self.assertEqual(len(self.ark.receipts), 1)
+        self.store.update(job_id, "submitting")
+        self.worker.recover()
+        self.assertFalse(self.worker.tick())
+        self.assertEqual(self.store.get(job_id)["state"], "submit_unknown")
+
+    def test_keyless_restart_preserves_paid_jobs(self):
+        job_id = self.submit()
+        self.worker.tick()
+        self.ark.ready = False
+        restarted = Worker(Store(self.store.root), self.ark, None, poll_seconds=0)
+        restarted.recover()
+        self.assertFalse(restarted.tick())
+        self.assertEqual(self.submit(), job_id)
+        self.assertEqual(self.store.get(job_id)["state"], "provider_queued")
+        self.assertEqual(self.store.get(job_id)["task_id"], "cgt-test-001")
+        self.ark.ready = True
+        self.ark.status = "succeeded"
+        restarted.tick()
+        restarted.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "succeeded")
+        self.assertEqual(len(self.ark.receipts), 1)
+
+    def test_download_retry_keeps_receipt(self):
+        job_id = self.submit()
+        self.worker.tick()
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        self.ark.fail_download = True
+        self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "downloading")
+        self.assertIsNone(self.client.get(f"/api/jobs/{job_id}").json["download_url"])
+        self.ark.fail_download = False
+        self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "succeeded")
+        self.assertEqual(len(self.ark.receipts), 1)
+
+    def test_validation_missing_key_and_cross_origin(self):
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec, headers={"Origin": "https://other.example"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/config", headers={"Host": "other.example"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/config").json["generation_ready"], True)
+        self.assertEqual(self.client.get("/.git").status_code, 404)
+        self.spec["references"]["video"] = {"url": "https://127.0.0.1/test.mp4"}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        self.spec["references"]["video"] = {"url": "https://www.xiaohongshu.com/explore/123456"}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 400)
+        self.spec["references"]["video"] = {"asset_id": "asset-abc"}
+        self.ark.ready = False
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 503)
+        self.assertEqual(self.client.get("/api/jobs").json["jobs"], [])
+        self.assertEqual(self.upload("image", b"<script>bad</script>", "fake.png").status_code, 400)
+
+    def test_session_key_registration_requires_read_only_auth_and_never_returns_key(self):
+        http = Mock()
+        ark = Ark("", http=http)
+        client = create_app(Worker(self.store, ark, None)).test_client()
+        key = "dummy-test-key-for-jinyan-only"
+        http.request.return_value.status_code = 401
+        self.assertEqual(client.post("/api/config/ark", json={"key": key}).status_code, 401)
+        self.assertFalse(ark.ready)
+        http.request.return_value.status_code = 200
+        http.request.return_value.json.return_value = {"items": []}
+        reply = client.post("/api/config/ark", json={"key": key})
+        self.assertEqual(reply.status_code, 200)
+        self.assertTrue(reply.json["generation_ready"])
+        self.assertNotIn(key, reply.get_data(as_text=True))
+        self.assertEqual(http.request.call_args.args[0], "GET")
+        self.assertIn("/contents/generations/tasks?", http.request.call_args.args[1])
+        self.assertEqual(client.post("/api/config/ark", json={"key": "other-test-key"}).status_code, 409)
+        self.assertEqual(http.request.call_count, 2)
+        self.assertNotIn(key, client.get("/api/config").get_data(as_text=True))
+        self.assertNotIn(key.encode(), (self.store.root / "jinyan.sqlite3").read_bytes())
+
+    def test_local_video_requires_private_storage_and_is_probed(self):
+        self.assertEqual(self.upload("video", b"xxftypinvalid", "bad.mp4").status_code, 400)
+        uploaded = self.upload("video", self.clip, "test.mp4")
+        self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        self.assertLess(uploaded.json["size"], MIB)
+        self.spec["references"]["video"] = {"upload_id": uploaded.json["id"]}
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 503)
+        storage = Mock()
+        storage.stage.return_value = "https://test.tos-cn-beijing.volces.com/input.mp4?sig=opaque"
+        self.worker.storage = storage
+        self.submit()
+        self.worker.tick()
+        self.assertEqual(self.ark.receipts[0]["content"][1]["video_url"]["url"], storage.stage.return_value)
+        self.assertEqual(storage.stage.call_count, 1)
+
+
+class ArkTests(unittest.TestCase):
+    def test_ark_http_status_classification_and_key_isolation(self):
+        http = Mock()
+        ark = Ark("dummy-test-only", http=http)
+        http.request.return_value.status_code = 429
+        http.request.return_value.json.return_value = {"error": {"code": "RateLimitExceeded", "message": "secret=value"}}
+        with self.assertRaises(ArkError) as error:
+            ark.create({})
+        self.assertFalse(error.exception.uncertain)
+        self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(http.request.call_args.kwargs["headers"]["Authorization"], "Bearer dummy-test-only")
+        http.request.side_effect = requests.ReadTimeout("urlWithKey")
+        with self.assertRaises(ArkError) as timeout:
+            ark.create({})
+        self.assertTrue(timeout.exception.uncertain)
+        self.assertNotIn("urlWithKey", str(timeout.exception))
+        self.assertEqual(http.request.call_count, 2)
+        self.assertFalse(http.request.call_args.kwargs["allow_redirects"])
+
+    def test_download_has_no_bearer_and_checks_response_body(self):
+        http = MagicMock()
+        http.get.return_value.__enter__.return_value.status_code = 200
+        http.get.return_value.__enter__.return_value.iter_content.return_value = [b"<html>denied</html>"]
+        ark = Ark("dummy-test-only", http=http)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ArkError):
+                ark.download("https://result.tos-cn-beijing.volces.com/result.mp4?token=secret", Path(directory) / "temp.mp4")
+        self.assertNotIn("headers", http.get.call_args.kwargs)
+        self.assertFalse(http.get.call_args.kwargs["allow_redirects"])
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ArkError):
+                ark.download("https://127.0.0.1/result.mp4", Path(directory) / "temp.mp4")
+        self.assertEqual(http.get.call_count, 1)
+
+    def test_20_model_wire_format(self):
+        payload = create_payload(
+            {"model": "seedance-2.0", "duration": 15, "audio": True, "grain": False},
+            {"video": "asset://asset-clip", "scene": "https://example.org/still.png"},
+        )
+        self.assertEqual(payload["model"], "doubao-seedance-2-0-260128")
+        self.assertTrue(payload["generate_audio"])
+        self.assertNotIn("omni_reference_task_type", payload)
+        self.assertEqual(payload["content"][1]["role"], "reference_video")
+        self.assertEqual(payload["content"][2]["role"], "reference_image")
+
+
+if __name__ == "__main__":
+    unittest.main()

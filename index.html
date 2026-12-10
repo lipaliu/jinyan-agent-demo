@@ -41,7 +41,7 @@
         <div class="intro">
           <p class="eyebrow">JINYAN AGENT / BY MIRA</p>
           <h1>复刻爆款颜值，人人都能拍大片。</h1>
-          <p>选一条心仪的爆款颜值视频，一键替换你的脸、身材、穿搭与场景，轻松拍出同款氛围感大片。</p>
+          <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
         </div>
 
         <!-- 3 Required Cards (Mira Native) -->
@@ -58,32 +58,32 @@
               <div class="asset-empty" id="videoEmpty">
                 <b>＋</b>
                 <strong>上传参考视频</strong>
-                <small>或下方粘贴小红书 / 抖音链接</small>
+                <small>支持 MP4 / MOV，或使用下方的文件直链</small>
               </div>
               <div id="videoFilled" style="display:none;width:100%;text-align:left;">
                 <div class="breakdown-title">
                   <span id="videoTitle">二世谷雪夜氛围感·一镜到底</span>
                   <span class="tag" id="videoTypeTag">单人氛围感</span>
                 </div>
-                <p class="field-hint" id="videoMeta">12 秒 · 小红书链接已解析</p>
+                <p class="field-hint" id="videoMeta"></p>
               </div>
-              <input type="file" id="videoFileInput" accept="video/*" hidden />
+              <input type="file" id="videoFileInput" accept=".mp4,.mov,video/mp4,video/quicktime" hidden />
             </label>
 
             <div class="inline-url-box">
-              <input type="text" class="input" id="videoUrlInput" placeholder="粘贴小红书 / 抖音链接或分享文案" />
-              <button type="button" class="btn-secondary" id="importUrlBtn">导入</button>
+              <input type="text" class="input" id="videoUrlInput" aria-label="参考视频地址或素材 ID" placeholder="HTTPS 视频直链或 asset:// 素材 ID" />
+              <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
             </div>
 
             <div class="asset-footer">
-              <span>示例快速填入：</span>
+              <span>参考类型示例</span>
               <div>
                 <button type="button" class="link-btn" id="demoAtmosBtn">氛围感</button>
                 <button type="button" class="link-btn" id="demoTransBtn">转场变装</button>
               </div>
             </div>
             <p class="field-hint warn" id="transitionHint" style="display:none;">
-              检测到转场/变装镜头，提交时将自动按转场帧拆段生成。
+              转场或变装的节奏由 Seedance 参考视频生成。
             </p>
           </article>
 
@@ -92,17 +92,17 @@
             <div class="asset-heading">
               <span class="num">02</span>
               <h3>穿搭与身材</h3>
-              <small>必填 · 自动拆成搭配图</small>
+              <small>穿搭描述或参考图</small>
             </div>
 
             <label class="asset-picker filled" id="clothingPicker">
               <div class="breakdown-box">
                 <div class="breakdown-title">
                   <span id="garmentTitle">修身双板滑雪穿搭组</span>
-                  <span class="tag">已自动拆搭配图</span>
+                  <span class="tag" id="garmentSource">示例描述</span>
                 </div>
                 <div class="breakdown-chips" id="garmentParts"></div>
-                <p class="field-hint" style="margin-top:8px;">不限品牌 · 上传任意穿搭图，自动去头/去长发遮挡拆成平铺搭配图</p>
+                <p class="field-hint" style="margin-top:8px;">可上传不含真人面部的 PNG、JPEG 或 WebP 穿搭图。</p>
               </div>
               <input type="file" id="garmentFileInput" accept="image/*" hidden />
             </label>
@@ -142,32 +142,28 @@
             <div class="asset-heading">
               <span class="num">03</span>
               <h3>人物颜值</h3>
-              <small>必填 · 三视图锁脸 ✓</small>
+              <small>人物描述或已授权素材</small>
             </div>
 
             <div class="asset-picker filled" id="personPicker">
               <div class="breakdown-box">
                 <div class="breakdown-title">
                   <span id="charTitle">金颜 · 齐刘海温柔纯欲</span>
-                  <span class="tag">三视图已就绪</span>
+                  <span class="tag">人物描述</span>
                 </div>
-                <div class="breakdown-chips">
-                  <span class="part-chip">正面特写</span>
-                  <span class="part-chip">45° 侧颜</span>
-                  <span class="part-chip">后脑发际</span>
-                </div>
-                <p class="field-hint" id="charDesc" style="margin-top:8px;">高可得性温柔纯欲风，锁定资产发型防漂移。</p>
+                <p class="field-hint" id="charDesc" style="margin-top:8px;"></p>
               </div>
             </div>
 
-            <select class="select" id="charSelect" aria-label="从人物库选择"></select>
+            <select class="select" id="charSelect" aria-label="选择人物风格"></select>
+            <input class="input character-asset" id="characterAssetInput" aria-label="授权人物素材 ID" placeholder="可选 · 方舟授权人物素材 ID" />
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="chkLockHair" checked />
-                锁定资产发型
+                保持发型一致
               </label>
-              <button type="button" class="link-btn">管理人物库 ↗</button>
+              <a class="link-btn" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
             </div>
           </article>
         </section>
@@ -187,7 +183,7 @@
                   更换场景（关闭时保留原视频场景）
                 </label>
                 <label class="btn-secondary" style="cursor:pointer;">
-                  ＋ 上传新场景并清洗入库
+                  ＋ 上传场景参考图
                   <input type="file" id="addSceneFile" accept="image/*" hidden />
                 </label>
               </div>
@@ -251,28 +247,39 @@
         <section class="generation-bar">
           <div class="gen-controls">
             <select id="modelSelect">
-              <option>Seedance 2.0</option>
-              <option>Seedance 2.5</option>
+              <option value="seedance-2.0">Seedance 2.0</option>
+              <option value="seedance-2.5">Seedance 2.5</option>
             </select>
             <select id="durationSelect">
-              <option>10 秒</option>
-              <option>15 秒</option>
-              <option>5 秒</option>
+              <option value="10">10 秒</option>
+              <option value="15">15 秒</option>
+              <option value="5">5 秒</option>
             </select>
             <label>
               <input type="checkbox" id="chkSilent" checked />
-              无声生成（防音乐版权）
+              无声生成
             </label>
             <label>
               <input type="checkbox" id="chkGrain" checked />
-              胶片颗粒柔化
+              胶片颗粒
             </label>
           </div>
-          <button type="button" class="btn-submit" id="submitBtn">开始生成</button>
+          <button type="button" class="btn-submit" id="submitBtn" disabled>开始生成</button>
         </section>
 
         <!-- Lightweight Recent Runs -->
-        <section class="runs-strip" id="runsStrip"></section>
+        <form id="arkKeyForm" class="ark-key-form" autocomplete="off" hidden>
+          <label for="arkKeyInput">火山方舟 API Key</label>
+          <div class="inline-url-box">
+            <input class="input" id="arkKeyInput" type="password" maxlength="256" autocomplete="off" required />
+            <button class="btn-secondary" type="submit">验证并启用</button>
+          </div>
+          <p class="field-hint">密钥只供本次后端运行使用。</p>
+        </form>
+        <p class="field-hint" id="generationMessage" role="status"></p>
+        <p class="field-hint warn" id="historyMessage" role="status"></p>
+        <section class="runs-strip" id="runsStrip" aria-label="生成记录"></section>
+        <button type="button" class="btn-secondary history-more" id="historyMore" hidden>更多任务</button>
       </main>
     </div>
   </div>

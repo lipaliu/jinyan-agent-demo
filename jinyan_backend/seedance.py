@@ -1,0 +1,182 @@
+"""Client for the official Beijing Ark video task API."""
+import ipaddress
+import re
+from urllib.parse import quote, urlsplit
+
+import requests
+
+from .media import MIB, MediaError, RESULT_LIMIT, video_container
+
+
+ARK_URL = "https://ark.cn-beijing.volces.com/api/v3"
+TASKS = "/contents/generations/tasks"
+MODELS = {
+    "seedance-2.0": "doubao-seedance-2-0-260128",
+    "seedance-2.5": "doubao-seedance-2-5-260628",
+}
+TASK_ID = re.compile(r"cgt-[A-Za-z0-9_-]{3,120}")
+
+
+class ArkError(RuntimeError):
+    def __init__(self, message, *, retryable=False, uncertain=False, status=None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.uncertain = uncertain
+        self.status = status
+
+
+def public_https(value):
+    if not isinstance(value, str) or len(value) > 4096 or re.search(r"[\s\\]", value):
+        raise ValueError("请输入有效的 HTTPS 素材地址。")
+    parts = urlsplit(value)
+    host = (parts.hostname or "").rstrip(".").lower()
+    if (parts.scheme != "https" or not host or "." not in host or parts.username is not None
+            or parts.port not in (None, 443) or parts.fragment or host.endswith((".localhost", ".local", ".internal"))):
+        raise ValueError("请输入公网 HTTPS 素材地址。")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", host) or not any(c.isalpha() for c in host):
+            raise ValueError("素材地址域名无效。") from None
+    else:
+        if not ip.is_global:
+            raise ValueError("素材地址需要能被火山方舟公开访问。")
+    return parts
+
+
+def create_payload(spec, references):
+    video = references["video"]
+    text = (
+        "创作一支全新的竖屏时尚短片。仅参考视频中的运镜、动作节奏与剪辑时机，"
+        "保留主体动作的连续性。避免复刻原片水印、文字、品牌标识和具体人物身份。"
+    )
+    if spec.get("character"):
+        text += f" 人物外观参考：{spec['character']}。"
+    if spec.get("garment"):
+        text += f" 穿搭参考：{spec['garment']}。"
+    if spec.get("body"):
+        body = spec["body"]
+        text += f" 人物体型参考身高 {body['height']} cm、体重 {body['weight']} kg。"
+    if spec.get("scene"):
+        text += f" 场景：{spec['scene']}。"
+    else:
+        text += " 尽量延续参考视频的场景氛围。"
+    if spec.get("pose"):
+        text += f" 动作按以下方式调整：{spec['pose']}。"
+    if spec.get("accessories"):
+        text += f" 配饰：{'、'.join(spec['accessories'])}。"
+    if spec.get("lock_hair"):
+        text += " 保持目标人物的发型和颜色一致。"
+    if spec["grain"]:
+        text += " 画面加入轻微细腻的胶片颗粒感。"
+    content = [
+        {"type": "text", "text": ""},
+        {"type": "video_url", "video_url": {"url": video}, "role": "reference_video"},
+    ]
+    for field, use in (("garment", "仅参考穿搭"), ("character", "参考已授权人物"), ("scene", "仅参考场景背景")):
+        if field in references:
+            text += f" 参考图{len(content) - 1}{use}。"
+            content.append({"type": "image_url", "image_url": {"url": references[field]}, "role": "reference_image"})
+    content[0]["text"] = text
+    payload = {
+        "model": MODELS[spec["model"]], "content": content, "duration": spec["duration"],
+        "ratio": "9:16", "resolution": "720p", "generate_audio": spec["audio"], "watermark": False,
+    }
+    if spec["model"] == "seedance-2.5":
+        payload["omni_reference_task_type"] = "reference"
+        payload["output_format"] = "mp4"
+    return payload
+
+
+class Ark:
+    def __init__(self, key, http=None):
+        self.key = key
+        self.http = http if http is not None else requests.Session()
+        if http is None:
+            self.http.trust_env = False
+
+    @property
+    def ready(self):
+        return bool(self.key)
+
+    def request(self, method, path, payload=None, *, key=None):
+        credential = self.key if key is None else key
+        if not credential:
+            raise ArkError("尚未配置金颜的火山方舟 API Key。")
+        create = method == "POST"
+        try:
+            response = self.http.request(
+                method, ARK_URL + path, json=payload,
+                headers={"Authorization": f"Bearer {credential}", "Accept": "application/json"},
+                timeout=(8, 35), allow_redirects=False
+            )
+        except requests.RequestException:
+            raise ArkError("方舟请求连接或响应超时。", uncertain=create, retryable=not create) from None
+        status = response.status_code
+        if status not in (200, 201, 202):
+            if status in (401, 403):
+                raise ArkError(f"方舟拒绝鉴权（HTTP {status}），请检查金颜 Key 和模型权限。", status=status)
+            if status == 429:
+                raise ArkError("方舟暂时限流（HTTP 429）。", retryable=not create)
+            transient = status >= 500 or status == 408
+            reason = f"方舟返回 HTTP {status}。"
+            try:
+                code = response.json().get("error", {}).get("code", "")
+            except (ValueError, AttributeError):
+                code = ""
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code):
+                reason += f" 错误代码 {code}。"
+                if any(term in code.lower() for term in ("realperson", "portrait", "face")):
+                    reason += " 真人参考素材请使用已授权的方舟素材 ID。"
+            raise ArkError(reason, uncertain=create and transient, retryable=not create and transient)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ArkError("方舟返回格式异常。", uncertain=create, retryable=not create)
+        return data
+
+    def create(self, payload):
+        task_id = self.request("POST", TASKS, payload).get("id")
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+            raise ArkError("方舟未返回可以查询的任务单号。", uncertain=True)
+        return task_id
+
+    def query(self, task_id):
+        if not TASK_ID.fullmatch(task_id):
+            raise ArkError("方舟任务单号格式无效。")
+        return self.request("GET", TASKS + "/" + quote(task_id, safe=""))
+
+    def check_key(self, key=None):
+        self.request("GET", TASKS + "?page_num=1&page_size=1", key=key)
+
+    def register_key(self, key):
+        self.check_key(key)
+        self.key = key
+
+    def download(self, url, target):
+        try:
+            parsed = public_https(url)
+        except (ValueError, TypeError):
+            raise ArkError("方舟成片下载地址无效。") from None
+        if not parsed.hostname.endswith((".volces.com", ".volcengine.com")):
+            raise ArkError("方舟返回了未知的成片存储域名。")
+        try:
+            with self.http.get(url, stream=True, timeout=(8, 40), allow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise ArkError(f"成片下载返回 HTTP {response.status_code}。", retryable=True)
+                with target.open("wb") as stream:
+                    size = 0
+                    for chunk in response.iter_content(MIB):
+                        size += len(chunk)
+                        if size > RESULT_LIMIT:
+                            raise ArkError("成片超过本地归档大小限制。")
+                        stream.write(chunk)
+            extension, _ = video_container(target)
+            if extension != "mp4":
+                raise MediaError("成片格式不符合 MP4 约定。")
+        except requests.RequestException:
+            raise ArkError("成片下载中断。", retryable=True) from None
+        except MediaError:
+            raise ArkError("下载内容不是有效的 MP4 视频。", retryable=True) from None

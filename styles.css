@@ -775,7 +775,7 @@ details.mira-details > summary:hover {
   box-shadow: 0 4px 12px rgba(101, 80, 115, 0.16);
 }
 
-.btn-submit:hover {
+.btn-submit:enabled:hover {
   background: #574463;
 }
 
@@ -787,11 +787,28 @@ details.mira-details > summary:hover {
   gap: 8px;
 }
 
+#generationMessage:not(:empty),
+#historyMessage:not(:empty) {
+  margin-top: 8px;
+}
+
+.ark-key-form:not([hidden]) {
+  margin-top: 12px;
+  max-width: 540px;
+}
+
+.character-asset {
+  margin-top: 8px;
+}
+
+.btn-submit:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
 .run-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  display: grid;
+  gap: 8px;
   padding: 10px 14px;
   border: 1px solid var(--hair);
   border-radius: 12px;
@@ -799,18 +816,29 @@ details.mira-details > summary:hover {
   font-size: 12.5px;
 }
 
-.run-progress {
-  width: 140px;
-  height: 5px;
-  border-radius: 999px;
-  background: #e6dfed;
-  overflow: hidden;
+.run-heading,
+.run-actions {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 14px;
 }
 
-.run-progress-fill {
-  height: 100%;
-  background: #665273;
-  transition: width 0.35s ease;
+.run-progress {
+  width: min(100%, 220px);
+  height: 8px;
+  accent-color: #665273;
+}
+
+.run-preview video {
+  display: block;
+  max-width: min(100%, 290px);
+  max-height: 340px;
+  margin-top: 8px;
+}
+
+.history-more {
+  margin-top: 8px;
 }
 
 @media (max-width: 960px) {

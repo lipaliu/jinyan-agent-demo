@@ -12,10 +12,13 @@ import {
   ParametricMannequinRenderer,
   renderMiniPoseSvg
 } from './mannequin3d.js';
+import { mountGeneration } from './generation.js';
 
 const state = {
   benchmark: BENCHMARKS[0],
-  hasVideo: true,
+  hasVideo: false,
+  videoReference: null,
+  garmentFile: null,
   garmentIdx: 0,
   customGarmentName: '',
   bodyPresetId: BODY_PRESETS[0].id,
@@ -31,8 +34,7 @@ const state = {
   endPoseId: 'pa-lookback',
   activeSlot: 'start',
   isPlaying: true,
-  accIds: new Set(),
-  runs: []
+  accIds: new Set()
 };
 
 // Light Mira-themed mannequin canvases (body preview + PoseAtlas preview)
@@ -60,8 +62,8 @@ function renderVideo() {
   document.getElementById('videoFilled').style.display = state.hasVideo ? 'block' : 'none';
   document.getElementById('videoPicker').classList.toggle('filled', state.hasVideo);
   document.getElementById('videoTitle').textContent = bm.title;
-  document.getElementById('videoTypeTag').textContent = bm.type === 'transition' ? '含转场 · 自动拆段' : '单人氛围感';
-  document.getElementById('videoMeta').textContent = `${bm.duration} · ${bm.platform}对标`;
+  document.getElementById('videoTypeTag').textContent = bm.type === 'transition' ? '转场变装' : '单人氛围感';
+  document.getElementById('videoMeta').textContent = bm.platform;
   document.getElementById('transitionHint').style.display = bm.type === 'transition' ? 'block' : 'none';
 }
 
@@ -69,8 +71,9 @@ function renderVideo() {
 function renderGarment() {
   const g = GARMENTS[state.garmentIdx];
   document.getElementById('garmentTitle').textContent = state.customGarmentName || g.name;
-  const parts = state.customGarmentName
-    ? ['上装单品（已去头去发）', '下装单品（平铺拆解）', '细节纹理保留']
+  document.getElementById('garmentSource').textContent = state.garmentFile ? '已选参考图' : '示例描述';
+  const parts = state.garmentFile
+    ? ['提交时上传原图']
     : g.parts.split('+').map((s) => s.trim());
   document.getElementById('garmentParts').innerHTML = parts
     .map((p) => `<span class="part-chip">${p}</span>`)
@@ -110,11 +113,11 @@ function renderBodyDrawer() {
 function renderCharacter() {
   const sel = document.getElementById('charSelect');
   if (!sel.options.length) {
-    sel.innerHTML = CHARACTERS.map((c) => `<option value="${c.id}">人物库：${c.name}</option>`).join('');
+    sel.innerHTML = CHARACTERS.map((c) => `<option value="${c.id}">风格：${c.name}</option>`).join('');
   }
   const c = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
   document.getElementById('charTitle').textContent = c.name;
-  document.getElementById('charDesc').textContent = c.desc;
+  document.getElementById('charDesc').textContent = c.hairLocked;
 }
 
 // Optional 1: Scene Library
@@ -129,12 +132,13 @@ function renderScenes() {
   grid.innerHTML = state.scenes.map((s) => `
     <div class="lib-card ${s.id === state.sceneId ? 'selected' : ''}" data-scene="${s.id}">
       <div class="lib-swatch" style="background:${s.gradient}"></div>
-      <strong>${s.name}</strong>
+      <strong></strong>
       <small>${s.angles} · ${s.lighting}</small>
     </div>
   `).join('');
 
   grid.querySelectorAll('[data-scene]').forEach((el) => {
+    el.querySelector('strong').textContent = state.scenes.find((scene) => scene.id === el.dataset.scene).name;
     el.addEventListener('click', () => {
       state.sceneId = el.dataset.scene;
       renderScenes();
@@ -254,85 +258,90 @@ function renderAccessories() {
   });
 }
 
-// Runs strip
-function renderRuns() {
-  document.getElementById('runCount').textContent = String(state.runs.length);
-  const strip = document.getElementById('runsStrip');
-  strip.innerHTML = state.runs.map((r) => `
-    <div class="run-item">
-      <div>
-        <strong>${r.title}</strong>
-        <span class="field-hint" style="margin-left:8px;">${r.status}</span>
-      </div>
-      <div class="run-progress">
-        <div class="run-progress-fill" style="width:${r.progress}%"></div>
-      </div>
-    </div>
-  `).join('');
-}
-
-function submitGeneration() {
-  const g = state.customGarmentName || GARMENTS[state.garmentIdx].name;
-  const poseText = state.poseMode === 'none'
-    ? '跟随原视频动作'
-    : state.poseMode === 'dynamic'
-      ? `动态 ${getPose(state.startPoseId).code}→${getPose(state.endPoseId).code}`
-      : `参考姿 ${getPose(state.poseId).code}`;
-  const sceneText = state.sceneEnabled ? getScene().name : '保留原场景';
-
-  const run = {
-    title: `${state.benchmark.title} · ${g} · ${sceneText} (${poseText})`,
-    status: '正在拆解搭配图并合衣...',
-    progress: 18
+function generationForm() {
+  const garment = GARMENTS[state.garmentIdx];
+  const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
+  const scene = state.sceneEnabled ? getScene() : null;
+  const pose = state.poseMode === 'static' ? getPose(state.poseId).name
+    : state.poseMode === 'dynamic' ? getPose(state.startPoseId).name + '过渡到' + getPose(state.endPoseId).name
+      : '';
+  return {
+    spec: {
+      title: state.benchmark.title.slice(0, 160),
+      model: document.getElementById('modelSelect').value,
+      duration: Number(document.getElementById('durationSelect').value),
+      audio: !document.getElementById('chkSilent').checked,
+      grain: document.getElementById('chkGrain').checked,
+      lock_hair: document.getElementById('chkLockHair').checked,
+      garment: state.garmentFile ? '使用上传图片中的搭配' : garment.parts,
+      character: character.name + '，' + character.hairLocked,
+      scene: scene?.file ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
+      pose,
+      body: { height: state.body.height, weight: state.body.weight },
+      accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
+    },
+    video: state.videoReference,
+    garment: state.garmentFile,
+    scene: scene?.file,
+    characterId: document.getElementById('characterAssetInput').value.trim(),
   };
-  state.runs.unshift(run);
-  renderRuns();
-
-  const steps = [
-    { p: 52, s: '正在挂载人物三视图与姿态...' },
-    { p: 84, s: '正在渲染无声成片...' },
-    { p: 100, s: '已完成 · 可下载或对比' }
-  ];
-  steps.forEach((st, idx) => {
-    setTimeout(() => {
-      run.progress = st.p;
-      run.status = st.s;
-      renderRuns();
-    }, (idx + 1) * 900);
-  });
 }
 
 // Bindings
 function bindEvents() {
-  document.getElementById('videoFileInput').addEventListener('change', (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    state.benchmark = { ...BENCHMARKS[0], title: f.name, platform: '本地视频' };
+  function selectVideo(type, reference, title, message) {
+    state.benchmark = { ...type, title, platform: message };
     state.hasVideo = true;
+    state.videoReference = reference;
     renderVideo();
+  }
+
+  const videoFile = document.getElementById('videoFileInput');
+  const videoUrl = document.getElementById('videoUrlInput');
+  videoFile.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    videoUrl.value = '';
+    selectVideo(BENCHMARKS[0], { file }, file.name, '本地文件 · 提交时上传');
   });
 
   document.getElementById('importUrlBtn').addEventListener('click', () => {
-    const v = document.getElementById('videoUrlInput').value.trim();
-    if (!v) return;
-    state.benchmark = v.includes('转场') || v.includes('变装') ? BENCHMARKS[4] : BENCHMARKS[0];
-    state.hasVideo = true;
-    renderVideo();
+    const value = videoUrl.value.trim();
+    const asset = /^asset:\/\/[a-z0-9][a-z0-9_-]{2,123}$/i.test(value);
+    const message = document.getElementById('generationMessage');
+    if (!asset) {
+      try {
+        const url = new URL(value);
+        if (url.protocol !== 'https:') throw new Error();
+        if (/(^|\.)(douyin\.com|xiaohongshu\.com|xhslink\.com|tiktok\.com|bilibili\.com)$/i.test(url.hostname)) {
+          throw new Error();
+        }
+      } catch {
+        message.textContent = '请填写 HTTPS 视频文件直链或 asset:// 素材 ID。';
+        message.classList.add('warn');
+        return;
+      }
+    }
+    videoFile.value = '';
+    selectVideo(
+      BENCHMARKS[0], asset ? { asset_id: value } : { url: value },
+      asset ? '方舟视频素材' : '视频文件直链', '已选参考 · 提交时由方舟读取'
+    );
+    message.textContent = '';
+    message.classList.remove('warn');
   });
 
-  document.getElementById('demoAtmosBtn').addEventListener('click', () => {
-    state.benchmark = BENCHMARKS[0];
-    state.hasVideo = true;
-    renderVideo();
-  });
-
-  document.getElementById('demoTransBtn').addEventListener('click', () => {
-    state.benchmark = BENCHMARKS[4];
-    state.hasVideo = true;
-    renderVideo();
-  });
+  for (const [id, sample] of [['demoAtmosBtn', BENCHMARKS[0]], ['demoTransBtn', BENCHMARKS[4]]]) {
+    document.getElementById(id).addEventListener('click', () => {
+      videoFile.value = '';
+      videoUrl.value = '';
+      selectVideo(sample, null, sample.title, '示例 · 请补充参考视频');
+    });
+  }
 
   document.getElementById('cycleGarmentBtn').addEventListener('click', () => {
+    document.getElementById('garmentFileInput').value = '';
+    state.garmentFile = null;
     state.customGarmentName = '';
     state.garmentIdx = (state.garmentIdx + 1) % GARMENTS.length;
     renderGarment();
@@ -341,6 +350,7 @@ function bindEvents() {
   document.getElementById('garmentFileInput').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    state.garmentFile = f;
     state.customGarmentName = f.name;
     renderGarment();
   });
@@ -378,8 +388,9 @@ function bindEvents() {
     const newSc = {
       id: `sc-new-${Date.now()}`,
       name: f.name.replace(/\.[^.]+$/, ''),
-      angles: '已去路人入库',
-      lighting: '新入库空镜',
+      file: f,
+      angles: '本地图片',
+      lighting: '提交时上传',
       gradient: 'linear-gradient(135deg, #2d3748 0%, #718096 100%)'
     };
     state.scenes.unshift(newSc);
@@ -424,7 +435,6 @@ function bindEvents() {
     renderPoseAtlas();
   });
 
-  document.getElementById('submitBtn').addEventListener('click', submitGeneration);
 }
 
 // Init
@@ -438,3 +448,4 @@ renderScenes();
 renderPoseAtlas();
 renderAccessories();
 bindEvents();
+mountGeneration(generationForm);

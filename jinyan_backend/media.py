@@ -1,0 +1,167 @@
+"""Validate local media and stage video in a private TOS bucket."""
+import base64
+from fractions import Fraction
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from uuid import uuid4
+
+from PIL import Image, UnidentifiedImageError
+
+
+MIB = 1024 * 1024
+IMAGE_LIMIT = 8 * MIB
+VIDEO_LIMIT = 200 * MIB
+RESULT_LIMIT = 512 * MIB
+IMAGE_TYPES = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
+VIDEO_CODECS = {"h264", "hevc"}
+PRIVATE_TOS_ENDPOINT = "tos-cn-beijing.ivolces.com"
+TOS_ENDPOINT = "tos-cn-beijing.volces.com"
+
+
+class MediaError(ValueError):
+    pass
+
+
+def reserve_space(root, extra_bytes):
+    total, _, free = shutil.disk_usage(root)
+    if free - extra_bytes < max(5 * 1024 * MIB, total // 10):
+        raise MediaError("磁盘剩余空间不足，无法安全保存素材或成片。")
+
+
+def probe_video(path):
+    try:
+        completed = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+            check=True, capture_output=True, timeout=15
+        )
+        info = json.loads(completed.stdout)
+        stream = next(s for s in info["streams"] if s["codec_type"] == "video" and s.get("disposition", {}).get("attached_pic", 0) == 0)
+        metadata = {
+            "duration": float(info["format"]["duration"]),
+            "codec": stream["codec_name"],
+            "width": int(stream["width"]),
+            "height": int(stream["height"]),
+            "fps": float(Fraction(stream["avg_frame_rate"])),
+        }
+    except FileNotFoundError:
+        raise MediaError("缺少 ffprobe，无法核验视频文件。") from None
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration, ZeroDivisionError):
+        raise MediaError("无法读取视频，请重新导出 MP4 或 MOV。") from None
+    if not math.isfinite(metadata["duration"]) or metadata["duration"] <= 0:
+        raise MediaError("视频时长无效。")
+    return metadata
+
+
+def model_video_constraints(metadata, model):
+    width, height = metadata["width"], metadata["height"]
+    max_seconds = 15 if model == "seedance-2.0" else 30
+    max_pixels = 8_295_044 if model == "seedance-2.0" else 8_847_360
+    if not 2 <= metadata["duration"] <= max_seconds:
+        raise MediaError(f"该模型的参考视频时长须为 2 至 {max_seconds} 秒。")
+    if not (300 <= width <= 6000 and 300 <= height <= 6000
+            and 0.4 <= width / height <= 2.5 and 407_696 <= width * height <= max_pixels):
+        raise MediaError("参考视频的尺寸超出 Seedance 支持范围，请使用 720p 或 1080p 等合规尺寸。")
+    if not 24 <= metadata["fps"] <= 60 or metadata["codec"] not in VIDEO_CODECS:
+        raise MediaError("参考视频须使用 H.264 或 H.265 编码，帧率 24 至 60 fps。")
+
+
+def video_container(path):
+    with path.open("rb") as stream:
+        header = stream.read(16)
+    if len(header) < 16 or header[4:8] != b"ftyp" or int.from_bytes(header[:4], "big") < 16:
+        raise MediaError("文件内容不符合 MP4 或 MOV 格式。")
+    return ("mov", "video/quicktime") if header[8:12] == b"qt  " else ("mp4", "video/mp4")
+
+
+def inspect_image(path):
+    try:
+        with Image.open(path) as image:
+            if image.format not in IMAGE_TYPES or getattr(image, "is_animated", False):
+                raise MediaError("请选择静态 PNG、JPEG 或 WebP 图片。")
+            width, height = image.size
+            if not (300 <= width <= 6000 and 300 <= height <= 6000 and 0.4 <= width / height <= 2.5):
+                raise MediaError("图片每边须为 300 至 6000 像素，宽高比须为 0.4 至 2.5。")
+            extension, mime = IMAGE_TYPES[image.format]
+            image.verify()
+    except (Image.DecompressionBombError, OSError, SyntaxError, UnidentifiedImageError):
+        raise MediaError("无法读取图片文件。") from None
+    return extension, mime, {"width": width, "height": height}
+
+
+def save_upload(store, kind, upload):
+    media_id = uuid4().hex
+    part = store.uploads / (media_id + ".part")
+    target = None
+    limit = IMAGE_LIMIT if kind == "image" else VIDEO_LIMIT
+    reserve_space(store.root, limit)
+    size = 0
+    try:
+        with part.open("xb") as stream:
+            while chunk := upload.stream.read(MIB):
+                size += len(chunk)
+                if size > limit:
+                    raise MediaError(f"素材超过 {limit // MIB} MiB 限制。")
+                stream.write(chunk)
+        if kind == "image":
+            extension, mime, metadata = inspect_image(part)
+        else:
+            extension, mime = video_container(part)
+            metadata = probe_video(part)
+            model_video_constraints(metadata, "seedance-2.5")
+        filename = f"{media_id}.{extension}"
+        target = store.uploads / filename
+        part.replace(target)
+        asset = {
+            "id": media_id, "kind": kind, "name": Path(upload.filename or "").name[:160],
+            "filename": filename, "mime": mime, "size": size, "metadata": metadata,
+        }
+        store.add_asset(asset)
+        return asset
+    except Exception:
+        if target is not None:
+            target.unlink(missing_ok=True)
+        raise
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def image_reference(path, mime):
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{data}"
+
+
+class TosStorage:
+    def __init__(self, client, signer, bucket):
+        self.client = client
+        self.signer = signer
+        self.bucket = bucket
+
+    @classmethod
+    def from_env(cls):
+        access, secret, bucket = (os.getenv("JINYAN_TOS_" + key, "").strip() for key in ("AK", "SK", "BUCKET"))
+        if not all((access, secret, bucket)):
+            return None
+        import tos
+
+        endpoint = PRIVATE_TOS_ENDPOINT if os.getenv("JINYAN_TOS_INTERNAL") == "1" else TOS_ENDPOINT
+        client = tos.TosClientV2(access, secret, TOS_ENDPOINT, "cn-beijing")
+        signer = tos.TosClientV2(access, secret, endpoint, "cn-beijing")
+        return cls(client, signer, bucket)
+
+    def stage(self, path, mime):
+        import tos
+
+        key = f"jinyan/references/{path.name}"
+        try:
+            with path.open("rb") as stream:
+                self.client.put_object(self.bucket, key, content=stream, content_type=mime)
+            signed = self.signer.pre_signed_url(
+                tos.HttpMethodType.Http_Method_Get, self.bucket, key, expires=86_400
+            ).signed_url
+        except (tos.exceptions.TosError, OSError):
+            raise MediaError("参考视频上传到 TOS 失败，请核对私有存储配置和权限。") from None
+        return signed
