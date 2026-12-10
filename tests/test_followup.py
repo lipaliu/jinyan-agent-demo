@@ -60,7 +60,7 @@ class FollowupTests(unittest.TestCase):
         url = payload["references"]["video"]["url"]
         with self.store.connection() as db:
             db.execute("INSERT INTO reference_checks VALUES (?,?,?,?)", (self.owner, sha256(url.encode()).hexdigest(),
-                       json.dumps({"duration": 2.1}), time.time() + 60))
+                       json.dumps({"duration": 2.1, "width": 720, "height": 1280, "fps": 24, "codec": "h264"}), time.time() + 60))
         quote = self.one.post("/api/jobs/quote", json=payload).json
         self.assertEqual(quote["breakdown"], {"output": 36, "audio": 12, "reference": 15})
         confirmation = {key: quote[key] for key in ("model", "duration", "resolution", "ratio", "points")}

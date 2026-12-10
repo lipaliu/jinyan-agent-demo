@@ -86,6 +86,12 @@ def validate_available_refs(store, model, refs, owner, channel):
             ).fetchone():
                 abort(403, "原供应商素材已无当前账号的授权。")
             if url := ref.get("url"):
+                verified = wallet.verified_remote(db, owner, url) if role == "video" and owner else None
+                if verified:
+                    model_video_constraints(verified, model)
+                    if channel == "toapis" and (verified["duration"] > REFERENCE_SECONDS_LIMIT or
+                                                  verified.get("size", 0) > VIDEO_UPLOAD_LIMIT):
+                        raise ValueError("ToAPIs 参考视频须在 15 秒和 50 MB 以内。")
                 params = {name.lower(): values[0] for name, values in parse_qs(public_https(url).query).items()}
                 for vendor in ("tos", "amz", "oss"):
                     stamp, seconds = (params.get(f"x-{vendor}-{key}", "") for key in ("date", "expires"))
@@ -913,6 +919,7 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
                 if worker.generation_provider == "toapis" and path.stat().st_size > VIDEO_UPLOAD_LIMIT:
                     abort(400, "ToAPIs 参考文件超过 50 MB。")
                 metadata = probe_video(path)
+                metadata["size"] = path.stat().st_size
                 model_video_constraints(metadata, model)
                 if worker.generation_provider == "toapis" and metadata["duration"] > REFERENCE_SECONDS_LIMIT:
                     abort(400, f"ToAPIs 参考视频不得超过 {REFERENCE_SECONDS_LIMIT} 秒。")

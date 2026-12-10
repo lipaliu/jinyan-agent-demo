@@ -120,6 +120,13 @@ def rates(store):
         return [current_rate(db, model) for model in MODELS]
 
 
+def verified_remote(db, owner, url):
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    row = db.execute("SELECT metadata FROM reference_checks WHERE owner_id=? AND url_hash=? AND expires_at>?",
+                     (owner, digest, time.time())).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
 def reference_seconds(db, owner, video):
     row = None
     if ident := video.get("upload_id"):
@@ -127,11 +134,10 @@ def reference_seconds(db, owner, video):
     elif ident := video.get("white_job_id"):
         row = db.execute("SELECT result_metadata FROM jobs WHERE id=? AND owner_id=? AND state='succeeded'",
                          (ident, owner)).fetchone()
-    elif url := video.get("url"):
-        digest = hashlib.sha256(url.encode()).hexdigest()
-        row = db.execute("SELECT metadata FROM reference_checks WHERE owner_id=? AND url_hash=? AND expires_at>?",
-                         (owner, digest, time.time())).fetchone()
-    value = json.loads(row[0]).get("duration") if row and row[0] else None
+    metadata = json.loads(row[0]) if row and row[0] else {}
+    if url := video.get("url"):
+        metadata = verified_remote(db, owner, url)
+    value = metadata.get("duration")
     return math.ceil(value) if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 30 else None
 
 
