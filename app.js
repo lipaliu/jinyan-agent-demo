@@ -473,10 +473,13 @@ function pickVideo(reference, title, message, remotePreview) {
 
 function sharedAddress(value) {
   const matches = new Set();
-  for (const raw of value.match(/https:\/\/[^\s<>"，。！？【】（）]+/g) || []) {
+  for (const raw of value.match(/https?:\/\/[^\s<>"，。！？【】（）]+/g) || []) {
     try {
       const url = new URL(raw.replace(/[),.!?，。】）]+$/, ''));
-      if (SHARE_HOST.test(url.hostname.replace(/\.$/, ''))) matches.add(url.href.split('#', 1)[0]);
+      if (SHARE_HOST.test(url.hostname.replace(/\.$/, ''))) {
+        url.protocol = 'https:';
+        matches.add(url.href.split('#', 1)[0]);
+      }
     } catch { /* A malformed link is handled by the input validation. */ }
   }
   return matches.size === 1 ? [...matches][0] : '';

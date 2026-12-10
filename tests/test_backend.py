@@ -13,7 +13,7 @@ import requests
 from PIL import Image
 
 from jinyan_backend.api import create_app
-from jinyan_backend.links import ShareResolver, resolve
+from jinyan_backend.links import ShareResolver, resolve, share_address
 from jinyan_backend.media import MIB, POSE_VIDEO_FRAMES, MediaError, TosStorage, probe_video
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
@@ -125,6 +125,12 @@ class BackendTests(unittest.TestCase):
             response.iter_content.return_value = [json.dumps(result).encode()]
             self.assertEqual(resolve(share, "fixture-key"), media)
             self.assertEqual(http.get.call_args.kwargs["params"], {"share_url": share})
+
+    def test_existing_http_share_text_keeps_query_on_https(self):
+        self.assertEqual(share_address("打开 http://xhslink.cn/o/abc?from=app#tip，看看视频"),
+                         "https://xhslink.cn/o/abc?from=app")
+        with self.assertRaises(ValueError):
+            share_address("http://example.org/unknown")
 
     def test_three_character_views_are_the_same_identity_in_payload(self):
         refs = self.spec["references"]

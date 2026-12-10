@@ -40,8 +40,10 @@ def source(url):
 def share_address(text):
     """Extract one supported HTTPS URL from a platform share message."""
     addresses = set()
-    for value in re.findall(r'https://[^\s<>"，。！？【】（）]+', text):
+    for value in re.findall(r'https?://[^\s<>"，。！？【】（）]+', text):
         value = value.rstrip('),.!?，。】）').split('#', 1)[0]
+        if value.startswith('http://'):
+            value = 'https://' + value[7:]
         try:
             source(value)
         except ValueError:
