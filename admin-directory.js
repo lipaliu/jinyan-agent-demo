@@ -11,8 +11,10 @@ const base = '/api/admin/users';
 export async function mountAccountPicker(search, select, initial) {
   const blank = select.options[0].text;
   const feedback = node('span', '', 'field-hint');
+  feedback.id = 'account-picker-' + search.name + '-status';
   feedback.role = 'status';
-  search.parentElement.append(feedback);
+  search.setAttribute('aria-describedby', feedback.id);
+  search.parentElement.after(feedback);
   let timer;
   let version = 0;
   async function load(selectedId = select.value) {
