@@ -9,7 +9,7 @@ from uuid import uuid4
 from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
-from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_routing, upgrade_wallet
+from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_routing, upgrade_scenes, upgrade_wallet
 from .seedance import MODELS
 
 
@@ -88,6 +88,9 @@ class Store:
                 upgrade_wallet(db, wallet.SCHEMA)
             if version < 3:
                 upgrade_routing(db)
+            if version < 4:
+                upgrade_scenes(db)
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
     @contextmanager
@@ -266,7 +269,7 @@ class Store:
                 (SUBMISSION_UNKNOWN, now)
             )
 
-    def add_asset(self, asset, *, scene=False, owner=None):
+    def add_asset(self, asset, *, scene=False, owner=None, scene_folder=None):
         values = (
             asset["id"], asset["kind"], asset["name"], asset["filename"], asset["mime"],
             asset["size"], json.dumps(asset["metadata"]), owner,
@@ -275,15 +278,60 @@ class Store:
             db.execute("INSERT INTO assets(id,kind,name,filename,mime,size,metadata,owner_id) VALUES (?,?,?,?,?,?,?,?)", values)
             if scene:
                 db.execute("INSERT INTO scenes (asset_id, created_at) VALUES (?, ?)", (asset["id"], time.time()))
+                if scene_folder is not None:
+                    db.execute("INSERT INTO scene_details (asset_id, folder_id) VALUES (?, ?)", (asset["id"], scene_folder))
 
     def scene_assets(self, key=None, *, owner=None):
         with self.connection() as db:
             return [dict(row) for row in db.execute(
-                """SELECT assets.id, assets.name, assets.filename, assets.mime, assets.owner_id, scenes.shared
+                """SELECT assets.id, assets.name, assets.filename, assets.mime, assets.metadata, assets.owner_id, scenes.shared,
+                          scenes.created_at, d.name AS display_name, d.folder_id,
+                          COALESCE(d.description, '') AS description, COALESCE(d.revision, 0) AS revision
                    FROM scenes JOIN assets ON scenes.asset_id = assets.id
-                   WHERE (? IS NULL OR assets.id = ?) AND (? IS NULL OR assets.owner_id=? OR scenes.shared=1)
+                   LEFT JOIN scene_details AS d ON d.asset_id = assets.id
+                   WHERE (? IS NULL OR assets.id = ?)
+                   AND (? IS NULL OR assets.owner_id=? OR scenes.shared=1)
                    ORDER BY scenes.created_at DESC, assets.id DESC""", (key, key, owner, owner)
             )]
+
+    def scene_folders(self, owner):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("SELECT id,parent_id,name FROM scene_folders WHERE owner_id IS ? ORDER BY name,id", (owner,))]
+
+    def scene_folder_exists(self, folder_id, owner):
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM scene_folders WHERE id=? AND owner_id IS ?", (folder_id, owner)).fetchone() is not None
+
+    def add_scene_folder(self, name, parent_id, owner):
+        folder = {"id": uuid4().hex, "parent_id": parent_id, "name": name}
+        try:
+            with self.connection() as db:
+                db.execute("INSERT INTO scene_folders(id,parent_id,name,owner_id) VALUES (?,?,?,?)",
+                           (folder["id"], parent_id, name, owner))
+        except sqlite3.IntegrityError:
+            raise RequestConflict from None
+        return folder
+
+    def update_scene_details(self, asset_id, *, name, description, folder_id, revision, owner):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT COALESCE(d.revision, 0) FROM scenes
+                   JOIN assets ON assets.id=scenes.asset_id LEFT JOIN scene_details AS d USING (asset_id)
+                   WHERE scenes.asset_id=? AND assets.owner_id IS ?""", (asset_id, owner),
+            ).fetchone()
+            if row is None:
+                return False
+            if row[0] != revision:
+                raise RequestConflict
+            db.execute(
+                """INSERT INTO scene_details (asset_id, folder_id, name, description, revision)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(asset_id) DO UPDATE SET folder_id=excluded.folder_id, name=excluded.name,
+                       description=excluded.description, revision=excluded.revision""",
+                (asset_id, folder_id, name, description, revision + 1),
+            )
+            return True
 
     def asset(self, key):
         with self.connection() as db:

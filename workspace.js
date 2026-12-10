@@ -1,6 +1,7 @@
-import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
+import { BENCHMARKS, CHARACTERS } from './data.js';
 import { atlasPoseSelection, selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
+import { mountSceneLibrary } from './scene-library.js';
 import { api, el } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
 
@@ -20,8 +21,6 @@ poseDetails.addEventListener('toggle', () => {
   if (poseDetails.open) inlineAtlas.open('pose');
   else inlineAtlas.close();
 });
-let ownedScenes = [];
-let scenesLoading = false;
 let managed = false;
 let configuredTemplates = [];
 
@@ -56,6 +55,11 @@ async function loadPortraits() {
     return card;
   }));
 }
+const sceneLibrary = mountSceneLibrary((scene) => {
+  selectScene(scene);
+  go('/');
+  byId('sceneDetails').scrollIntoView({ block: 'center' });
+});
 
 function currentPath() {
   if (location.pathname === '/' && location.hash === '#runsStrip') return '/history';
@@ -78,7 +82,8 @@ function openView(path, focus = true) {
     panels.get(path).focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }
-  if (path === '/scenes') loadScenes();
+  if (path === '/scenes') sceneLibrary.open();
+  else sceneLibrary.close();
   if (path === '/people') loadPortraits().catch(error => { byId('portraitMessage').textContent = error.message; });
   if (path === '/trending') loadPublishedTemplates().catch(() => {});
   if (path === '/atlas') atlas.open(new URLSearchParams(location.search).get('kind'));
@@ -145,66 +150,6 @@ function renderTemplates() {
   byId('trendGrid').replaceChildren(...(cards.length ? cards : [el('p', 'empty-state', '没有符合条件的模板')]));
 }
 
-function renderSceneLibrary() {
-  const filter = byId('sceneFilter').value;
-  const query = byId('sceneSearch').value.trim().toLowerCase();
-  const scenes = [
-    ...(filter === 'preset' ? [] : ownedScenes),
-    ...(filter === 'owned' ? [] : INITIAL_SCENES),
-  ];
-  const cards = scenes.filter((item) => includesQuery([item.name, item.lighting], query)).map((item) => makeCard({
-    title: item.name,
-    tags: item.image_url ? '我的场景' : '场景描述',
-    description: item.image_url ? '参考图' : item.lighting,
-    gradient: item.gradient,
-    image: item.image_url,
-    action: '用于复刻',
-    onUse: () => {
-      selectScene(item);
-      go('/');
-    },
-  }));
-  byId('sceneGrid').replaceChildren(...(cards.length ? cards : [el('p', 'empty-state', '没有符合条件的场景')]));
-}
-
-async function loadScenes() {
-  if (scenesLoading) return;
-  scenesLoading = true;
-  try {
-    ownedScenes = (await api('/api/scenes')).items;
-    byId('sceneMessage').textContent = '';
-  } catch (error) {
-    byId('sceneMessage').textContent = error.message;
-  } finally {
-    scenesLoading = false;
-    renderSceneLibrary();
-  }
-}
-
-byId('librarySceneFile').addEventListener('change', async (event) => {
-  const picker = event.currentTarget;
-  const file = picker.files[0];
-  if (!file) return;
-  picker.disabled = true;
-  const message = byId('sceneMessage');
-  message.textContent = '正在校验并保存场景图…';
-  const input = new FormData();
-  input.append('file', file);
-  try {
-    const scene = await api('/api/scenes', { method: 'POST', body: input });
-    ownedScenes = [scene, ...ownedScenes.filter((item) => item.id !== scene.id)];
-    byId('sceneFilter').value = 'owned';
-    byId('sceneSearch').value = '';
-    message.textContent = '已保存到我的场景。';
-    renderSceneLibrary();
-  } catch (error) {
-    message.textContent = error.message;
-  } finally {
-    picker.disabled = false;
-    picker.value = '';
-  }
-});
-
 byId('peopleGrid').replaceChildren(...CHARACTERS.map((item) => makeCard({
   title: item.name,
   tags: '人物风格',
@@ -217,8 +162,6 @@ byId('peopleGrid').replaceChildren(...CHARACTERS.map((item) => makeCard({
 })));
 byId('trendFilter').addEventListener('change', renderTemplates);
 byId('trendSearch').addEventListener('input', renderTemplates);
-byId('sceneFilter').addEventListener('change', renderSceneLibrary);
-byId('sceneSearch').addEventListener('input', renderSceneLibrary);
 
 document.addEventListener('click', (event) => {
   if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -229,7 +172,6 @@ document.addEventListener('click', (event) => {
 });
 window.addEventListener('popstate', () => openView(currentPath()));
 renderTemplates();
-renderSceneLibrary();
 openView(currentPath(), false);
 api('/api/account/session').then(session => {
   managed = Boolean(session.user);

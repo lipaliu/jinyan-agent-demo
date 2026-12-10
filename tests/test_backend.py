@@ -380,6 +380,39 @@ class BackendTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in self.client.get("/api/jobs?q=cgt-snow").json["jobs"]], [first])
         self.assertEqual(self.client.get("/api/jobs?status=invalid").status_code, 400)
 
+    def test_scene_folders_and_edits_preserve_the_original_reference(self):
+        response = self.client.post("/api/scenes/folders", json={"name": "雪景"})
+        self.assertEqual(response.status_code, 201)
+        folder = response.json
+        self.assertEqual(self.client.post("/api/scenes/folders", json={"name": "雪景"}).status_code, 409)
+        child = self.client.post("/api/scenes/folders", json={"name": "酒店", "parent_id": folder["id"]})
+        self.assertEqual(child.status_code, 201)
+
+        uploaded = self.client.post("/api/scenes", data={
+            "file": (BytesIO(self.image), "雪地.png"), "folder_id": child.json["id"],
+        })
+        self.assertEqual(uploaded.status_code, 201)
+        scene = uploaded.json
+        self.assertEqual(scene["folder_id"], child.json["id"])
+        edit_url = "/api/scenes/" + scene["id"]
+        details = {"name": "雪夜酒店", "description": "暖光窗边", "folder_id": folder["id"], "revision": scene["revision"]}
+        updated = self.client.put(edit_url, json=details)
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json["image_url"], scene["image_url"])
+        self.assertEqual(updated.json["folder_id"], folder["id"])
+        self.assertEqual(self.client.put(edit_url, json=details).status_code, 409)
+        with self.client.get(scene["image_url"]) as image:
+            self.assertEqual(image.data, self.image)
+
+        reopened = create_app(Worker(Store(self.store.root), self.ark, None)).test_client()
+        library = reopened.get("/api/scenes").json
+        self.assertEqual(library["items"], [updated.json])
+        self.assertEqual({item["id"] for item in library["folders"]}, {folder["id"], child.json["id"]})
+        self.assertEqual(reopened.post("/api/scenes", data={
+            "file": (BytesIO(self.image), "未知.png"), "folder_id": "0" * 32,
+        }).status_code, 404)
+        self.assertEqual(reopened.get("/api/scenes").json["items"], [updated.json])
+
     def test_scene_library_persists_and_binds_original_image(self):
         response = self.client.post("/api/scenes", data={"file": (BytesIO(self.image), "雪地.png")})
         self.assertEqual(response.status_code, 201, response.json)

@@ -94,7 +94,7 @@ def inspect_image(path):
     return extension, mime, {"width": width, "height": height}
 
 
-def save_upload(store, kind, upload, *, scene=False, owner=None):
+def save_upload(store, kind, upload, *, scene=False, owner=None, scene_folder=None):
     media_id = uuid4().hex
     part = store.uploads / (media_id + ".part")
     target = None
@@ -121,7 +121,7 @@ def save_upload(store, kind, upload, *, scene=False, owner=None):
             "id": media_id, "kind": kind, "name": Path(upload.filename or "").name[:160],
             "filename": filename, "mime": mime, "size": size, "metadata": metadata,
         }
-        store.add_asset(asset, scene=scene, owner=owner)
+        store.add_asset(asset, scene=scene, owner=owner, scene_folder=scene_folder)
         return asset
     except Exception:
         if target is not None:

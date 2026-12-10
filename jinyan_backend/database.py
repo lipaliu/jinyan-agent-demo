@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -51,7 +51,31 @@ def upgrade_routing(db):
         reference TEXT NOT NULL,
         PRIMARY KEY(owner_id, provider, reference)
     )""")
-    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def upgrade_scenes(db):
+    apply_schema(db, """
+        CREATE TABLE IF NOT EXISTS scene_folders (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT REFERENCES scene_folders(id),
+            name TEXT NOT NULL,
+            owner_id TEXT REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS scene_details (
+            asset_id TEXT PRIMARY KEY REFERENCES scenes(asset_id),
+            folder_id TEXT REFERENCES scene_folders(id),
+            name TEXT,
+            description TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 0
+        );
+    """)
+    if "owner_id" not in {column[1] for column in db.execute("PRAGMA table_info(scene_folders)")}:
+        db.execute("ALTER TABLE scene_folders ADD COLUMN owner_id TEXT REFERENCES users(id)")
+    db.execute("DROP INDEX IF EXISTS scene_folder_names")
+    db.execute("""UPDATE scene_folders SET owner_id=(SELECT id FROM users WHERE is_super_admin=1 ORDER BY created_at,id LIMIT 1)
+                  WHERE owner_id IS NULL""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS scene_folder_names_by_owner
+                  ON scene_folders(COALESCE(owner_id,''), COALESCE(parent_id,''), name COLLATE NOCASE)""")
 
 
 def open_readonly(path):
@@ -76,7 +100,7 @@ def check_database(path):
         if version == SCHEMA_VERSION and not {
             "users", "sessions", "jobs", "assets", "service_secrets", "operations", "points_ledger",
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
-            "point_packages", "point_orders", "job_review_closures", "provider_asset_grants",
+            "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in

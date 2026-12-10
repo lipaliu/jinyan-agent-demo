@@ -121,6 +121,7 @@ class Control:
             db.execute("INSERT INTO users(id,username,password_hash,role,created_at,is_super_admin) VALUES (?,?,?,'admin',?,1)", user)
             db.execute("UPDATE jobs SET owner_id=? WHERE owner_id IS NULL", (user[0],))
             db.execute("UPDATE assets SET owner_id=? WHERE owner_id IS NULL", (user[0],))
+            db.execute("UPDATE scene_folders SET owner_id=? WHERE owner_id IS NULL", (user[0],))
 
     def recover_admin(self, username, password):
         encoded = password_hash(password)

@@ -30,7 +30,7 @@ from .worker import view_job
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
     "console.css", "console.js", "management-nav.js", "management-nav.css",
-    "white-model.js",
+    "white-model.js", "scene-library.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 ADMIN_VIEWS = {"admin", "admin/settings", "admin/billing", "admin/logs", "admin/users", "admin/announcements", "admin/feedback"}
@@ -464,12 +464,47 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         return config()
 
     def scene_view(item):
-        return {"id": item["id"], "name": Path(item["name"]).stem or "场景参考图",
-                "image_url": f"/api/scenes/{item['id']}/image"}
+        metadata = json.loads(item["metadata"])
+        name = item["display_name"] or Path(item["name"].replace("\\", "/")).stem or "场景参考图"
+        editable = not g.user or item["owner_id"] == g.user["id"]
+        return {
+            "id": item["id"], "name": name, "image_url": f"/api/scenes/{item['id']}/image",
+            "folder_id": item["folder_id"] if editable else None, "description": item["description"],
+            "editable": editable,
+            "created_at": item["created_at"], "revision": item["revision"],
+            "width": metadata.get("width"), "height": metadata.get("height"),
+        }
+
+    def scene_folder(value):
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+            abort(400, "文件夹编号无效。")
+        if not store.scene_folder_exists(value, g.user["id"] if g.user else None):
+            abort(404, "未找到场景文件夹。")
+        return value
 
     @app.get("/api/scenes")
     def scenes():
-        return jsonify(items=[scene_view(item) for item in store.scene_assets(owner=g.user["id"] if g.user else None)])
+        owner = g.user["id"] if g.user else None
+        return jsonify(items=[scene_view(item) for item in store.scene_assets(owner=owner)],
+                       folders=store.scene_folders(owner))
+
+    @app.post("/api/scenes/folders")
+    def create_scene_folder():
+        request.max_content_length = 2 * 1024
+        data = request.get_json()
+        if not isinstance(data, dict):
+            abort(400, "请填写文件夹名称。")
+        name = read_text(data.get("name"), 80, "文件夹名称", required=True)
+        if any(char in name for char in "/\\") or name in (".", ".."):
+            abort(400, "文件夹名称请使用普通文字。")
+        parent = scene_folder(data.get("parent_id"))
+        try:
+            folder = store.add_scene_folder(name, parent, g.user["id"] if g.user else None)
+        except RequestConflict:
+            abort(409, "当前目录已有同名文件夹。")
+        return jsonify(folder), 201
 
     @app.post("/api/scenes")
     def add_scene():
@@ -477,7 +512,30 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         upload = request.files.get("file")
         if not upload or not upload.filename:
             abort(400, "请先选择场景图片。")
-        return jsonify(scene_view(save_upload(store, "image", upload, scene=True, owner=g.user["id"] if g.user else None))), 201
+        folder = scene_folder(request.form.get("folder_id"))
+        asset = save_upload(store, "image", upload, scene=True, scene_folder=folder, owner=g.user["id"] if g.user else None)
+        return jsonify(scene_view(store.scene_assets(asset["id"])[0])), 201
+
+    @app.put("/api/scenes/<asset_id>")
+    def update_scene(asset_id):
+        request.max_content_length = 8 * 1024
+        data = request.get_json()
+        if not isinstance(data, dict):
+            abort(400, "请填写场景资料。")
+        name = read_text(data.get("name"), 160, "场景名称", required=True)
+        description = read_text(data.get("description", ""), 600, "场景说明")
+        revision = data.get("revision")
+        if type(revision) is not int or not 0 <= revision < 2**53:
+            abort(400, "场景资料版本无效。")
+        folder = scene_folder(data.get("folder_id"))
+        try:
+            updated = store.update_scene_details(asset_id, name=name, description=description, folder_id=folder, revision=revision,
+                                                 owner=g.user["id"] if g.user else None)
+        except RequestConflict:
+            abort(409, "场景资料刚被修改，请关闭并重新打开预览。")
+        if not updated:
+            abort(404, "未找到该场景图片。")
+        return jsonify(scene_view(store.scene_assets(asset_id)[0]))
 
     @app.get("/api/scenes/<asset_id>/image")
     def scene_image(asset_id):

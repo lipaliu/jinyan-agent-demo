@@ -1057,6 +1057,274 @@ details.mira-details > summary:hover {
   gap: 16px;
 }
 
+.scene-heading,
+.scene-toolbar,
+.scene-library-nav,
+.scene-preview-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.scene-heading h1 {
+  margin-bottom: 0;
+}
+
+.scene-actions,
+.scene-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.scene-actions a {
+  text-decoration: none;
+}
+
+.scene-toolbar {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--hair);
+}
+
+.scene-toolbar .seg-tabs {
+  flex-wrap: nowrap;
+}
+
+.scene-toolbar .seg-btn[aria-pressed="true"] {
+  background: white;
+  color: var(--accent-text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #26232a1c;
+}
+
+.scene-filters .input {
+  width: 180px;
+}
+
+.scene-filters .select {
+  width: auto;
+  min-width: 100px;
+}
+
+.scene-library-nav {
+  margin: 16px 0;
+}
+
+#sceneBreadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+#sceneBreadcrumb > :not(:first-child)::before {
+  content: "/";
+  margin-right: 8px;
+  color: var(--dim);
+}
+
+#sceneBreadcrumb [aria-current] {
+  font-weight: 600;
+}
+
+.scene-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+  gap: 14px;
+}
+
+.scene-grid .empty-state {
+  grid-column: 1 / -1;
+}
+
+.scene-card,
+.scene-directory {
+  min-width: 0;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.scene-card:hover,
+.scene-directory:hover {
+  border-color: var(--hair-strong);
+  background: var(--surface);
+}
+
+.scene-directory {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  min-height: 58px;
+  align-self: start;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.scene-folder-icon {
+  width: 29px;
+  height: 20px;
+  flex: none;
+  position: relative;
+  background: #ded2eb;
+  border-radius: 3px;
+}
+
+.scene-folder-icon::before {
+  content: "";
+  position: absolute;
+  inset: -4px auto auto 0;
+  width: 13px;
+  height: 7px;
+  border-radius: 3px 4px 0 0;
+  background: #cbb8dd;
+}
+
+.scene-cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.scene-cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.scene-caption {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  padding: 9px 11px 10px;
+}
+
+.scene-caption strong,
+.scene-caption small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scene-caption strong {
+  font-size: 13px;
+}
+
+.scene-caption small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.scene-grid[data-layout="list"] {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+}
+
+.scene-grid[data-layout="list"] .scene-card {
+  display: grid;
+  grid-template-columns: 94px minmax(0, 1fr);
+  align-items: center;
+}
+
+.scene-grid:not([data-layout="list"]) .scene-directory + .scene-card {
+  grid-column-start: 1;
+}
+
+.scene-preview-dialog {
+  width: min(900px, calc(100% - 24px));
+}
+
+.scene-folder-dialog {
+  width: min(420px, calc(100% - 24px));
+}
+
+.scene-preview-picture {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  background: var(--surface);
+  border-radius: 10px;
+}
+
+.scene-preview-picture img {
+  display: block;
+  max-width: 100%;
+  max-height: min(62dvh, 620px);
+  object-fit: contain;
+}
+
+.scene-preview-details,
+.scene-editor {
+  margin-top: 12px;
+}
+
+.scene-preview-details > div:first-child {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.scene-editor,
+.scene-editor label {
+  display: grid;
+  gap: 8px;
+}
+
+.scene-editor label {
+  font-size: 13px;
+}
+
+.scene-editor textarea {
+  resize: vertical;
+}
+
+.scene-editor .scene-actions {
+  justify-content: flex-end;
+}
+
+.scene-message {
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+
+.scene-message:empty,
+#scenePreviewDescription:empty {
+  display: none;
+}
+
+@media (max-width: 570px) {
+  .scene-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  .scene-filters {
+    width: 100%;
+  }
+
+  .scene-filters .input {
+    width: 100%;
+  }
+
+  .scene-preview-picture img {
+    max-height: 49dvh;
+  }
+}
+
 .atlas-switch,
 .atlas-filters,
 .atlas-info,

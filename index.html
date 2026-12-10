@@ -242,10 +242,13 @@
                   <input type="checkbox" id="chkEnableScene" />
                   更换场景（关闭时保留原视频场景）
                 </label>
-                <label class="btn-secondary" style="cursor:pointer;">
-                  ＋ 上传场景参考图
-                  <input type="file" id="addSceneFile" accept="image/*" hidden />
-                </label>
+                <div class="scene-actions">
+                  <a href="/scenes" data-route class="btn-secondary">从场景库选择</a>
+                  <label class="btn-secondary" style="cursor:pointer;">
+                    ＋ 上传场景参考图
+                    <input type="file" id="addSceneFile" accept="image/*" hidden />
+                  </label>
+                </div>
               </div>
 
               <div id="sceneLibraryWrap" style="display:none;">
@@ -476,14 +479,75 @@
         </section>
 
         <section id="sceneView" data-view="/scenes" tabindex="-1" hidden>
-          <div class="intro"><h1>场景库</h1><p>选择场景描述，或上传参考图供下一次复刻使用。</p></div>
-          <div class="workspace-toolbar">
-            <label>来源<select class="select" id="sceneFilter"><option value="">全部场景</option><option value="owned">我的场景</option><option value="preset">示例场景</option></select></label>
-            <label>搜索场景<input class="input" id="sceneSearch" type="search" placeholder="按场景名称或光线搜索" /></label>
-            <label class="btn-secondary scene-upload">上传场景图<input id="librarySceneFile" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp" /></label>
+          <div class="intro scene-heading">
+            <h1>场景库</h1>
+            <div class="scene-actions" id="sceneLibraryActions">
+              <button class="btn-secondary" type="button" id="sceneNewFolder">新建文件夹</button>
+              <label class="btn-submit scene-upload">上传场景图<input id="librarySceneFile" class="visually-hidden" type="file" multiple accept="image/png,image/jpeg,image/webp" /></label>
+            </div>
           </div>
-          <p class="field-hint" id="sceneMessage" role="status"></p>
-          <div class="catalog-grid" id="sceneGrid"></div>
+          <div class="scene-toolbar">
+            <div class="seg-tabs scene-scope" role="group" aria-label="场景来源">
+              <button type="button" class="seg-btn" data-scene-scope="owned" aria-pressed="true">我的场景</button>
+              <button type="button" class="seg-btn" data-scene-scope="all" aria-pressed="false">全部场景</button>
+              <button type="button" class="seg-btn" data-scene-scope="preset" aria-pressed="false">示例场景</button>
+            </div>
+            <div class="scene-filters">
+              <input class="input" id="sceneSearch" type="search" aria-label="搜索场景" placeholder="搜索名称或说明" />
+              <select class="select" id="sceneSearchScope" aria-label="搜索范围"><option value="current">当前目录</option><option value="all">全部目录</option></select>
+              <select class="select" id="sceneSort" aria-label="场景排序"><option value="recent">最新上传</option><option value="name">按名称</option></select>
+              <div class="seg-tabs scene-view-mode" role="group" aria-label="场景显示方式">
+                <button type="button" class="seg-btn" data-scene-layout="grid" aria-pressed="true">网格</button>
+                <button type="button" class="seg-btn" data-scene-layout="list" aria-pressed="false">列表</button>
+              </div>
+            </div>
+          </div>
+          <div class="scene-library-nav">
+            <nav id="sceneBreadcrumb" aria-label="文件夹路径"></nav>
+            <span class="field-hint" id="sceneCount"></span>
+          </div>
+          <p class="field-hint scene-message" id="sceneMessage" role="status"></p>
+          <div class="scene-grid" id="sceneGrid"></div>
+
+          <dialog class="atlas-dialog scene-preview-dialog" id="scenePreviewDialog" aria-labelledby="scenePreviewTitle">
+            <div class="atlas-dialog-header">
+              <h2 id="scenePreviewTitle"></h2>
+              <form method="dialog"><button class="btn-secondary" type="submit">关闭</button></form>
+            </div>
+            <div class="scene-preview-picture" id="scenePreviewPicture"><img id="scenePreviewImage" alt="" /><p class="field-hint" id="scenePreviewError" hidden>图片暂时无法预览。</p></div>
+            <div class="scene-preview-details" id="scenePreviewDetails">
+              <div>
+                <p id="scenePreviewDescription"></p>
+                <p class="field-hint" id="scenePreviewMeta"></p>
+              </div>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneEdit">编辑</button>
+                <button class="btn-submit" type="button" id="sceneUse">用于复刻</button>
+              </div>
+            </div>
+            <form class="scene-editor" id="sceneEditForm" hidden>
+              <label>场景名称<input class="input" id="sceneEditName" required maxlength="160" /></label>
+              <label>说明<textarea class="input" id="sceneEditDescription" maxlength="600" rows="2"></textarea></label>
+              <label>移动到<select class="select" id="sceneEditFolder"></select></label>
+              <p class="field-hint warn scene-message" id="sceneEditMessage" role="status"></p>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneCancelEdit">取消</button>
+                <button class="btn-submit" type="submit">保存</button>
+              </div>
+            </form>
+          </dialog>
+
+          <dialog class="atlas-dialog scene-folder-dialog" id="sceneFolderDialog" aria-labelledby="sceneFolderTitle">
+            <div class="atlas-dialog-header"><h2 id="sceneFolderTitle">新建文件夹</h2></div>
+            <form class="scene-editor" id="sceneFolderForm">
+              <label>文件夹名称<input class="input" id="sceneFolderName" maxlength="80" required autofocus /></label>
+              <p class="field-hint warn scene-message" id="sceneFolderMessage" role="status"></p>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneCancelFolder">取消</button>
+                <button class="btn-submit" type="submit">创建</button>
+              </div>
+            </form>
+          </dialog>
         </section>
 
         <section id="peopleView" data-view="/people" tabindex="-1" hidden>

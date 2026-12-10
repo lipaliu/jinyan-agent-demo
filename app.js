@@ -195,7 +195,9 @@ function renderCharacter() {
 
 // Optional 1: Scene Library
 export function selectScene(scene) {
-  if (!state.scenes.some((item) => item.id === scene.id)) state.scenes.unshift(scene);
+  const index = state.scenes.findIndex((item) => item.id === scene.id);
+  if (index < 0) state.scenes.unshift(scene);
+  else state.scenes[index] = scene;
   state.sceneId = scene.id;
   state.sceneEnabled = true;
   document.getElementById('chkEnableScene').checked = true;
