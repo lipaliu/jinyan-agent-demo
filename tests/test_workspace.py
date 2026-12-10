@@ -119,6 +119,50 @@ class WorkspaceTests(unittest.TestCase):
             "username": "creator-one", "password": "Offline-Replacement!",
         }).status_code, 200)
 
+    def test_sidebar_destinations_are_independent_and_admin_only(self):
+        for section in ("settings", "billing", "logs", "users", "announcements", "feedback"):
+            route = "/admin/" + section
+            with self.admin.get(route) as response:
+                self.assertEqual(response.status_code, 200, route)
+                self.assertIn(b"console-managed-nav", response.data)
+            self.assertEqual(self.creator.get(route).status_code, 403, route)
+            self.assertEqual(self.app.test_client().get(route).location, "/login", route)
+        self.assertEqual(self.creator.get("/api/admin/billing").status_code, 403)
+
+    def test_points_and_provider_cost_evidence_are_separate_and_idempotent(self):
+        owner = self.user["id"]
+        credits = "/api/admin/credits/" + owner
+        addition = {"request_id": uuid4().hex, "delta": 18, "reason": "内部测试调增"}
+        self.assertEqual(self.creator.get("/api/account/credits").json["balance"], 0)
+        self.assertEqual(self.creator.post(credits, json=addition).status_code, 403)
+        self.assertEqual(self.admin.post(credits, json=addition).json["balance"], 18)
+        self.assertEqual(self.admin.post(credits, json=addition).json["balance"], 18)
+        self.assertEqual(self.admin.post(credits, json={**addition, "delta": 10}).status_code, 409)
+        self.assertEqual(self.admin.post(credits, json={
+            **addition, "request_id": uuid4().hex, "delta": -19,
+        }).status_code, 409)
+        self.assertEqual(len(self.creator.get("/api/account/credits").json["entries"]), 1)
+        self.assertEqual(self.second.get("/api/account/credits").json["balance"], 0)
+        job = self.creator.post("/api/jobs", json=self.spec()).json["id"]
+        route = "/api/admin/billing/" + job
+        self.assertEqual(self.admin.put(route, json={"amount_fen": 17, "evidence": "账单条目01", "revision": 0}).status_code, 409)
+        self.store.update(job, "provider_queued", task_id="cgt-verified-billing")
+        pending = self.admin.get("/api/admin/billing").json
+        self.assertIsNone(pending["totals"]["confirmed_fen"])
+        self.assertEqual(pending["totals"]["pending"], 1)
+        self.assertIsNone(pending["items"][0]["amount_fen"])
+        self.store.record_usage(job, {"total_tokens": 145})
+        proof = {"amount_fen": 0, "evidence": "供应商确认此单未计费", "revision": 0}
+        self.assertEqual(self.admin.put(route, json=proof).json["revision"], 1)
+        self.assertEqual(self.admin.put(route, json=proof).json["revision"], 1)
+        self.assertEqual(self.admin.put(route, json={**proof, "amount_fen": 17}).status_code, 409)
+        billing = self.admin.get("/api/admin/billing", query_string={"owner": owner}).json
+        self.assertEqual(billing["totals"]["confirmed_fen"], 0)
+        self.assertEqual(billing["totals"]["confirmed"], 1)
+        self.assertEqual(billing["totals"]["pending"], 0)
+        self.assertEqual(billing["items"][0]["provider_usage"], {"total_tokens": 145})
+        self.assertEqual(self.creator.get("/api/account/credits").json["balance"], 18)
+
     def test_legacy_assets_and_jobs_attached_when_first_admin_is_created(self):
         with tempfile.TemporaryDirectory() as folder:
             legacy = Store(Path(folder))

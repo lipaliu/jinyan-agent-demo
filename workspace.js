@@ -2,6 +2,7 @@ import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
 import { selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
+import { mountManagementNavigation } from './management-nav.js';
 
 const byId = (id) => document.getElementById(id);
 const panels = new Map([...document.querySelectorAll('[data-view]')].map((panel) => [panel.dataset.view, panel]));
@@ -220,8 +221,8 @@ openView(currentPath(), false);
 api('/api/account/session').then(session => {
   managed = Boolean(session.user);
   if (!managed) return;
-  byId('managedNav').hidden = false;
-  byId('workspaceAdminLink').hidden = session.user.role !== 'admin';
+  mountManagementNavigation(byId('managedNav'), session.user);
+  byId('demoFooter').hidden = true;
   byId('portraitForm').hidden = false;
   if (currentPath() === '/people') return loadPortraits();
   if (currentPath() === '/trending') return loadPublishedTemplates();

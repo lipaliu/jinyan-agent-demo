@@ -9,6 +9,7 @@ from uuid import uuid4
 from flask import Blueprint, abort, g, jsonify, request
 
 from . import links
+from .billing import Billing
 from .control import safe_user
 from .media import DEFAULT_TOS_REGION, TosStorage
 from .seedance import MODELS, Ark, ArkError, create_payload
@@ -69,6 +70,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     console = Blueprint("workspace", __name__)
     store = worker.store
     control = store.control
+    billing = Billing(store)
 
     def rows(sql, args=()):
         with store.connection() as db:
@@ -239,6 +241,49 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         owners = {row["id"]: row["username"] for row in rows("SELECT id,username FROM users")}
         return jsonify(items=[{**view_job(job), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
                        next_offset=offset + 50 if len(jobs) > 50 else None)
+
+    @console.get("/api/account/credits")
+    def account_credits():
+        return jsonify(billing.credits(g.user["id"]))
+
+    @console.get("/api/admin/billing")
+    def billing_report():
+        offset = request.args.get("offset", 0, type=int)
+        owner = request.args.get("owner") or None
+        if not 0 <= offset < 2**63 or owner and not IDENTIFIER.fullmatch(owner):
+            abort(400, "计费筛选条件无效。")
+        return jsonify(billing.report(owner=owner, offset=offset))
+
+    @console.get("/api/admin/credits/<owner>")
+    def admin_credits(owner):
+        if not rows("SELECT 1 FROM users WHERE id=?", (owner,)):
+            abort(404, "找不到该账号。")
+        return jsonify(billing.credits(owner))
+
+    @console.post("/api/admin/credits/<owner>")
+    def adjust_credits(owner):
+        body = data()
+        request_id = field(body, "request_id", 32)
+        delta = body.get("delta")
+        if not IDENTIFIER.fullmatch(owner) or not IDENTIFIER.fullmatch(request_id):
+            abort(400, "积分调整编号或账号无效。")
+        if type(delta) is not int or not delta or abs(delta) > 1_000_000:
+            abort(400, "单次调整须为非零整数且不超过 100 万积分。")
+        balance = billing.adjust(request_id, owner, delta, field(body, "reason", 160), g.user["id"])
+        if balance is None:
+            abort(404, "找不到该账号。")
+        return jsonify(balance=balance)
+
+    @console.put("/api/admin/billing/<job_id>")
+    def confirm_cost(job_id):
+        body = data()
+        amount, revision = body.get("amount_fen"), body.get("revision")
+        if type(amount) is not int or not 0 <= amount <= 1_000_000_000 or type(revision) is not int or revision < 0:
+            abort(400, "请填写有效的计费金额。")
+        recorded = billing.record_cost(job_id, amount, field(body, "evidence", 240), revision, g.user["id"])
+        if recorded is None:
+            abort(404, "任务不存在。")
+        return jsonify(revision=recorded)
 
     @console.get("/api/templates")
     def available_templates():

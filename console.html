@@ -5,18 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>金颜 Agent</title>
   <link rel="stylesheet" href="/console.css">
+  <link rel="stylesheet" href="/management-nav.css">
 </head>
 <body>
-  <header class="top">
-    <a class="brand" href="/">金颜 <span>Agent</span></a>
-    <nav aria-label="工作台">
-      <a href="/" data-signed hidden>创作</a>
-      <a href="/history" data-signed hidden>我的任务</a>
-      <a href="/account" data-signed hidden>账号</a>
-      <a href="/admin" id="admin-link" hidden>管理后台</a>
-      <button type="button" id="logout" data-signed hidden>退出</button>
-    </nav>
-  </header>
+  <div id="console-layout" class="console-layout">
+    <aside id="console-sidebar" class="console-sidebar workspace-sidebar" aria-label="工作台导航" hidden>
+      <div>
+        <a class="brand" href="/">金颜 <span>Agent</span></a>
+        <nav class="console-workspace-links" aria-label="工作空间">
+          <a href="/">爆款复刻</a>
+          <a href="/trending">爆款库</a>
+          <a href="/atlas">参考图库</a>
+          <a href="/history">任务记录</a>
+          <a href="/people">我的人物</a>
+          <a href="/scenes">场景库</a>
+        </nav>
+      </div>
+      <div id="console-managed-nav" class="management-dock"></div>
+    </aside>
+    <div class="console-main">
+  <header id="login-brand" class="top"><a class="brand" href="/">金颜 <span>Agent</span></a></header>
   <main>
     <section id="login-page" class="login card" hidden>
       <h1>登录金颜</h1>
@@ -31,6 +39,7 @@
     <section id="account-page" hidden>
       <h1>我的账号</h1>
       <p id="account-name"></p>
+      <button type="button" id="logout">退出登录</button>
       <div class="grid">
         <section class="card">
           <h2>公告</h2>
@@ -42,6 +51,11 @@
             <button class="primary">修改密码</button>
             <p class="message" role="status"></p>
           </form>
+        </section>
+        <section class="card">
+          <h2>我的积分</h2>
+          <p id="account-credit-balance"></p>
+          <div id="account-credit-records"></div>
         </section>
         <section class="card">
           <h2>反馈</h2>
@@ -57,21 +71,20 @@
       </div>
     </section>
     <section id="admin-page" hidden>
-      <h1>管理后台</h1>
+      <h1 id="admin-title">后台配置</h1>
       <nav id="admin-nav" class="tabs" aria-label="管理分区">
         <button type="button" data-tab="overview">运行总览</button>
         <button type="button" data-tab="settings">生成配置</button>
         <button type="button" data-tab="jobs">全部任务</button>
         <button type="button" data-tab="templates">复刻模板</button>
         <button type="button" data-tab="assets">素材管理</button>
-        <button type="button" data-tab="users">账号</button>
-        <button type="button" data-tab="community">公告与反馈</button>
-        <button type="button" data-tab="operations">操作与请求</button>
       </nav>
       <p id="admin-message" class="message" role="status"></p>
       <div id="admin-content"></div>
     </section>
   </main>
+    </div>
+  </div>
   <script type="module" src="/console.js"></script>
 </body>
 </html>

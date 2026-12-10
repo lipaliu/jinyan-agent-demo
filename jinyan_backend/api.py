@@ -19,10 +19,11 @@ from .worker import view_job
 
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
-    "console.css", "console.js",
+    "console.css", "console.js", "management-nav.js", "management-nav.css",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
-CONSOLE_VIEWS = {"login", "account", "admin"}
+ADMIN_VIEWS = {"admin", "admin/settings", "admin/billing", "admin/logs", "admin/users", "admin/announcements", "admin/feedback"}
+CONSOLE_VIEWS = {"login", "account"} | ADMIN_VIEWS
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
@@ -211,7 +212,7 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                 return redirect("/")
             if filename != "login" and not user:
                 return redirect("/login")
-            if filename == "admin" and user["role"] != "admin":
+            if filename in ADMIN_VIEWS and user["role"] != "admin":
                 abort(403)
             response = send_from_directory(static_dir, "console.html", max_age=0)
             response.headers["Cache-Control"] = "no-store"

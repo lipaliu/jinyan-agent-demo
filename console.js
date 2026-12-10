@@ -1,4 +1,5 @@
 import { api, el } from './generation.js';
+import { mountManagementNavigation } from './management-nav.js';
 
 const byId = id => document.getElementById(id);
 const runtime = byId('admin-content');
@@ -6,6 +7,15 @@ const adminMessage = byId('admin-message');
 const models = ['seedance-2.0', 'seedance-2.5'];
 const statusOptions = [['', '全部状态'], ['active', '处理中'], ['success', '已完成'],
   ['attention', '待核查'], ['cancelled', '已取消']];
+const adminPages = {
+  '/admin': ['overview', '后台配置'],
+  '/admin/settings': ['overview', '后台配置'],
+  '/admin/billing': ['billing', '积分与计费'],
+  '/admin/logs': ['operations', '日志管理'],
+  '/admin/users': ['users', '用户管理'],
+  '/admin/announcements': ['announcements', '公告管理'],
+  '/admin/feedback': ['feedback', '反馈处理'],
+};
 
 function message(node, text = '', error = false) {
   node.textContent = text;
@@ -361,12 +371,12 @@ async function users(host) {
   }
 }
 
-async function community(host) {
-  const [notices, feedback] = await Promise.all([api('/api/admin/notices'), api('/api/admin/feedback')]);
-  const announcements = card('公告', host);
-  const notice = form(announcements, async () => {
+async function announcements(host) {
+  const notices = await api('/api/admin/notices');
+  const box = card('发布与编辑公告', host);
+  const notice = form(box, async () => {
     await request('/api/admin/notices', values(notice), 'PUT');
-    await showTab('community');
+    await showTab('announcements');
   });
   const id = document.createElement('input'); id.type = 'hidden'; id.name = 'id'; notice.append(id);
   input(notice, '公告标题', 'title', { required: true, maxLength: 80 });
@@ -374,19 +384,134 @@ async function community(host) {
   input(notice, '发布', 'published', { type: 'checkbox' });
   notice.append(action('新建公告', () => { notice.reset(); id.value = ''; }));
   for (const item of notices.items) {
-    row(announcements, item.title, item.published ? '已发布' : '草稿').append(action('编辑', () => setFields(notice, item)));
+    row(box, item.title, item.published ? '已发布' : '草稿').append(action('编辑', () => setFields(notice, item)));
   }
-  const inbox = card('反馈', host);
+}
+
+async function feedbackInbox(host) {
+  const feedback = await api('/api/admin/feedback');
+  const inbox = card('用户反馈', host);
   for (const item of feedback.items) {
     const entry = row(inbox, item.username, [item.message, item.job_id, item.request_id].filter(Boolean).join('\n'));
     const reply = form(entry, async () => {
       await request('/api/admin/feedback/' + encodeURIComponent(item.id), values(reply), 'PATCH');
-      await showTab('community');
+      await showTab('feedback');
     }, '保存回复');
     input(reply, '回复', 'reply', { rows: 3, maxLength: 2000, value: item.reply });
     input(reply, '标记已处理', 'closed', { type: 'checkbox', value: item.state === 'closed' });
   }
   if (!feedback.items.length) inbox.append(element('p', '暂无用户反馈。'));
+}
+
+function money(fen) {
+  return '¥' + (fen / 100).toFixed(2);
+}
+
+function creditHistory(host, entries) {
+  host.replaceChildren();
+  for (const entry of entries) {
+    row(host, (entry.delta > 0 ? '+' : '') + entry.delta + ' 积分',
+      [entry.reason, new Date(entry.created_at * 1000).toLocaleString()].join(' · '));
+  }
+  if (!entries.length) host.append(element('p', '暂无积分流水。'));
+}
+
+function costRow(host, job) {
+  const status = job.amount_fen !== null ? '已核实 ' + money(job.amount_fen)
+    : job.task_id || job.state === 'submit_unknown' ? '待核账' : '尚无方舟计费记录';
+  const usage = job.provider_usage ? Object.entries(job.provider_usage).map(([key, value]) => key + ' ' + value).join('，')
+    : '暂无供应商用量';
+  const item = row(host, job.title, [job.owner || '历史任务', job.model, status, usage].join(' · '));
+  item.append(element('p', '方舟单号 ' + (job.task_id || '—') + ' · 任务编号 ' + job.id));
+
+  if (!job.task_id && !['failed', 'cancelled', 'expired'].includes(job.state)) return;
+  const details = element('details');
+  details.append(element('summary', job.evidence ? '查看或更正费用凭证' : '登记费用凭证'));
+  item.append(details);
+  let revision = job.revision;
+  const record = form(details, async () => {
+    const payload = values(record);
+    if (!/^\d{1,8}(\.\d{1,2})?$/.test(payload.amount)) throw new Error('金额最多保留两位小数。');
+    const [yuan, cents = ''] = payload.amount.split('.');
+    const amount_fen = Number(yuan) * 100 + Number(cents.padEnd(2, '0'));
+    const result = await request('/api/admin/billing/' + encodeURIComponent(job.id),
+      { amount_fen, evidence: payload.evidence, revision }, 'PUT');
+    revision = result.revision;
+    await showTab('billing');
+  }, '确认并登记');
+  input(record, '核实金额（元）', 'amount', {
+    required: true, maxLength: 11, value: job.amount_fen === null ? '' : (job.amount_fen / 100).toFixed(2),
+  });
+  input(record, '账单明细号或零费用依据', 'evidence', { required: true, maxLength: 240, value: job.evidence || '' });
+}
+
+async function billing(host) {
+  const { items: users } = await api('/api/admin/users');
+  const accounts = users.map(user => [user.id, user.username]);
+  const points = card('账号积分', host);
+  const pointsBalance = element('p', '选择账号查看积分余额和流水。');
+  const ledger = element('div');
+  let pending = null;
+  const adjustment = form(points, async () => {
+    const payload = values(adjustment);
+    const key = JSON.stringify(payload);
+    if (!pending || pending.key !== key) pending = { key, id: crypto.randomUUID().replaceAll('-', '') };
+    const reply = await request('/api/admin/credits/' + encodeURIComponent(payload.owner), {
+      delta: payload.delta, reason: payload.reason, request_id: pending.id,
+    });
+    pending = null;
+    adjustment.elements.delta.value = '';
+    adjustment.elements.reason.value = '';
+    await loadCredits();
+    return { message: '调整已登记，余额 ' + reply.balance + ' 积分' };
+  }, '登记积分调整');
+  const account = input(adjustment, '账号', 'owner', { options: [['', '选择账号'], ...accounts], required: true });
+  input(adjustment, '调整积分（正数增加，负数减少）', 'delta', { type: 'number', min: -1000000, max: 1000000, required: true });
+  input(adjustment, '调整原因', 'reason', { required: true, maxLength: 160 });
+  points.append(pointsBalance, ledger);
+  async function loadCredits() {
+    const owner = account.value;
+    if (!owner) {
+      pointsBalance.textContent = '选择账号查看积分余额和流水。';
+      ledger.replaceChildren();
+      return;
+    }
+    const data = await api('/api/admin/credits/' + encodeURIComponent(owner));
+    if (account.value !== owner) return;
+    pointsBalance.textContent = '当前余额 ' + data.balance + ' 积分';
+    creditHistory(ledger, data.entries);
+  }
+  account.onchange = () => loadCredits().catch(error => message(adminMessage, error.message, true));
+
+  const costs = card('供应商费用核账', host);
+  const options = element('form', undefined, 'inline');
+  const filter = input(options, '按账号筛选', 'billOwner', { options: [['', '全部账号'], ...accounts] });
+  options.append(element('button', '查询'));
+  const summary = element('p');
+  const output = element('div');
+  costs.append(options, summary, output);
+  async function loadCosts(offset = 0) {
+    const owner = filter.value;
+    const data = await api('/api/admin/billing?' + new URLSearchParams({ owner, offset }));
+    if (filter.value !== owner) return;
+    const total = data.totals;
+    summary.textContent = [total.tasks + ' 笔任务', total.with_usage + ' 笔有用量', total.pending + ' 笔待核账',
+      total.confirmed ? total.confirmed + ' 笔已确认，共 ' + money(total.confirmed_fen) : '暂无已确认金额'].join(' · ');
+    if (!offset) output.replaceChildren();
+    output.querySelector('[data-load-more]')?.remove();
+    for (const job of data.items) costRow(output, job);
+    if (!offset && !data.items.length) output.append(element('p', '暂无任务费用记录。'));
+    if (data.next_offset !== null) {
+      const more = action('加载更多', () => loadCosts(data.next_offset));
+      more.dataset.loadMore = 'true';
+      output.append(more);
+    }
+  }
+  options.onsubmit = event => {
+    event.preventDefault();
+    loadCosts().catch(error => message(adminMessage, error.message, true));
+  };
+  await loadCosts();
 }
 
 async function operations(host) {
@@ -412,7 +537,7 @@ async function operations(host) {
   await load();
 }
 
-const tabs = { overview, settings, jobs, templates, assets, users, community, operations };
+const tabs = { overview, settings, jobs, templates, assets, users, announcements, feedback: feedbackInbox, operations, billing };
 let requestVersion = 0;
 async function showTab(name) {
   const current = ++requestVersion;
@@ -436,6 +561,9 @@ async function showTab(name) {
 async function loadAccount(user) {
   byId('account-page').hidden = false;
   byId('account-name').textContent = user.username + ' · ' + (user.role === 'admin' ? '管理员' : '用户');
+  const points = await api('/api/account/credits');
+  byId('account-credit-balance').textContent = '当前余额 ' + points.balance + ' 积分';
+  creditHistory(byId('account-credit-records'), points.entries);
   const password = byId('password-form');
   password.onsubmit = async event => {
     event.preventDefault();
@@ -506,14 +634,21 @@ async function start() {
     location.replace('/login');
     return;
   }
-  document.querySelectorAll('[data-signed]').forEach(node => { node.hidden = false; });
-  byId('admin-link').hidden = user.role !== 'admin';
+  byId('console-layout').classList.add('has-sidebar');
+  byId('console-sidebar').hidden = false;
+  byId('login-brand').hidden = true;
+  mountManagementNavigation(byId('console-managed-nav'), user);
   byId('logout').onclick = async () => {
     await request('/api/account/logout', {});
     location.replace('/login');
   };
-  if (location.pathname === '/admin') {
+  if (Object.hasOwn(adminPages, location.pathname)) {
+    const [defaultTab, title] = adminPages[location.pathname];
+    const settingsPage = defaultTab === 'overview';
+    document.title = title + ' · 金颜';
+    byId('admin-title').textContent = title;
     byId('admin-page').hidden = false;
+    byId('admin-nav').hidden = !settingsPage;
     for (const button of document.querySelectorAll('[data-tab]')) {
       button.onclick = () => {
         location.hash = button.dataset.tab;
@@ -521,7 +656,12 @@ async function start() {
     }
     const currentTab = () => {
       const key = location.hash.slice(1);
-      return showTab(Object.hasOwn(tabs, key) ? key : 'overview');
+      const available = ['overview', 'settings', 'jobs', 'templates', 'assets'];
+      if (location.pathname === '/admin') {
+        if (key === 'community') return showTab('announcements');
+        if (Object.hasOwn(tabs, key)) return showTab(key);
+      }
+      return showTab(settingsPage && available.includes(key) ? key : defaultTab);
     };
     addEventListener('hashchange', currentTab);
     await currentTab();

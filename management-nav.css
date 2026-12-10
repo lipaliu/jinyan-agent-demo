@@ -1,0 +1,81 @@
+.workspace-sidebar {
+  min-width: 0;
+}
+.management-dock {
+  margin-top: auto;
+  padding-top: 16px;
+}
+.management-links {
+  display: grid;
+  gap: 2px;
+  margin-bottom: 11px;
+}
+.management-links a, .management-account {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 39px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  color: #51465b;
+  text-decoration: none;
+  font-size: 13px;
+}
+.management-links a:hover, .management-account:hover {
+  background: #f1ecf5;
+}
+.management-links a[aria-current='page'], .management-account[aria-current='page'] {
+  background: #eae3f1;
+  color: #4c355e;
+  font-weight: 650;
+}
+.management-icon {
+  width: 17px;
+  flex: 0 0 17px;
+  text-align: center;
+  color: #6a5879;
+  font-size: 16px;
+  line-height: 1;
+}
+.management-account {
+  border-top: 1px solid #e5dce9;
+  border-radius: 0 0 10px 10px;
+  padding-top: 12px;
+}
+.management-avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #ede6f0;
+  color: #584469;
+}
+.management-account strong, .management-account small {
+  display: block;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.management-account small {
+  color: #6c6373;
+  font-size: 11px;
+}
+@media (min-width: 961px) {
+  .workspace-sidebar {
+    align-self: start;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    height: 100dvh;
+    overflow-y: auto;
+  }
+}
+@media (max-width: 960px) {
+  .management-dock { padding-top: 8px; }
+  .management-links { display: flex; flex-wrap: wrap; margin: 0 0 6px; }
+  .management-links a { min-height: 34px; }
+  .management-account { padding-top: 6px; }
+}

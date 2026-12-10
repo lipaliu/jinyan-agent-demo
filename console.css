@@ -15,6 +15,21 @@ body { margin: 0; }
 .top nav a { padding: 7px; }
 .brand { color: var(--ink); font-weight: 750; text-decoration: none; font-size: 21px; }
 .brand span { color: var(--accent); font-size: 16px; }
+.console-layout.has-sidebar { display: grid; grid-template-columns: 212px minmax(0, 1fr); min-height: 100vh; }
+.console-main { min-width: 0; }
+.console-sidebar {
+  display: flex; flex-direction: column; background: #fbfafc; border-right: 1px solid var(--line); padding: 20px 14px;
+}
+.console-sidebar .brand { display: block; padding: 6px 10px 17px; }
+.console-workspace-links { display: grid; gap: 3px; }
+.console-workspace-links a { padding: 9px 10px; border-radius: 10px; text-decoration: none; font-size: 13px; }
+.console-workspace-links a:hover { background: #f1ecf5; }
+#logout { margin-bottom: 14px; }
+@media (max-width: 960px) {
+  .console-layout.has-sidebar { display: block; }
+  .console-sidebar { border-right: 0; border-bottom: 1px solid var(--line); }
+  .console-workspace-links { display: flex; flex-wrap: wrap; }
+}
 main { margin: 0 auto; max-width: 1186px; padding: 26px 18px 44px; }
 h1 { margin: 0 0 18px; font-size: 28px; }
 h2 { margin: 0 0 13px; font-size: 17px; }

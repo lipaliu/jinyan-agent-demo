@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 
 from .control import Control, migrate
+from .billing import SCHEMA as BILLING_SCHEMA
 
 
 WAITING = ("queued", "provider_queued", "running", "downloading")
@@ -67,6 +68,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_history ON jobs(created_at DESC);
             """)
             migrate(db)
+            db.executescript(BILLING_SCHEMA)
         self.control = Control(self)
 
     @contextmanager

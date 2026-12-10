@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>金颜 · 爆款颜值视频复刻工作台</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/management-nav.css" />
 </head>
 <body>
   <div class="shell">
-    <!-- Mira Left Sidebar -->
-    <aside class="sidebar">
+    <aside class="sidebar workspace-sidebar" aria-label="工作台导航">
       <div>
         <a class="brand" href="/" data-route>
           <span class="brand-icon">金</span>
@@ -25,11 +25,8 @@
           <a href="/scenes" data-route><span aria-hidden="true">▦</span>场景库</a>
         </nav>
       </div>
-      <nav class="nav" aria-label="账号" id="managedNav" hidden>
-        <a href="/account">我的账号与反馈</a>
-        <a href="/admin" id="workspaceAdminLink" hidden>管理后台</a>
-      </nav>
-      <div class="sidebar-foot">金颜 Agent</div>
+      <div class="management-dock" id="managedNav" hidden></div>
+      <div class="sidebar-foot" id="demoFooter">金颜 Agent</div>
     </aside>
 
     <!-- Main Workspace -->
