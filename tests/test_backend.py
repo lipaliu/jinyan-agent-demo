@@ -164,6 +164,30 @@ class BackendTests(unittest.TestCase):
                 response.iter_content.return_value = [json.dumps({"code": 200, "data": bad}).encode()]
                 with self.assertRaises(ValueError):
                     resolve(share, "fixture-key")
+
+    def test_legacy_tikhub_wrappers_select_a_single_video_post(self):
+        note_url = "https://xhslink.cn/o/abc"
+        douyin_url = "https://www.douyin.com/video/12345"
+        photo_post = {"aweme_id": "12345", "images": [{}],
+                      "video": {"play_addr": {"url_list": ["https://v.douyinvod.com/photo.mp4"]}}}
+        with patch("jinyan_backend.links.requests.Session") as session:
+            http = session.return_value.__enter__.return_value
+            response = http.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [json.dumps({"code": 200, "data": {"items": [
+                {"note": {"note_id": "f71f980dde31111111111111", "type": "video", "video_info_v2": {
+                    "media": {"stream": {"h264": [{"master_url": "//sns-video.xhscdn.com/source.mp4"}]}},
+                }}},
+            ]}}).encode()]
+            self.assertEqual(resolve(note_url, "fixture-key"), "https://sns-video.xhscdn.com/source.mp4")
+            response.iter_content.return_value = [json.dumps({"code": 200, "data": {"aweme_details": [
+                {**photo_post, "images": [], "video": {"play_addr_h264": "https://v.douyinvod.com/main.mp4"}},
+                {**photo_post, "aweme_id": "98765"},
+            ]}}).encode()]
+            self.assertEqual(resolve(douyin_url, "fixture-key"), "https://v.douyinvod.com/main.mp4")
+            response.iter_content.return_value = [json.dumps({"code": 200, "data": {"aweme_detail": photo_post}}).encode()]
+            with self.assertRaisesRegex(ValueError, "单条视频"):
+                resolve(douyin_url, "fixture-key")
     def test_existing_http_share_text_keeps_query_on_https(self):
         self.assertEqual(share_address("打开 http://xhslink.cn/o/abc?from=app#tip，看看视频"),
                          "https://xhslink.cn/o/abc?from=app")

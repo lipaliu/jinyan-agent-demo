@@ -309,13 +309,12 @@ async function routing(host) {
     } else {
       input(connection, 'API Key', 'key', { type: 'password', required: true, autocomplete: 'new-password' });
     }
-    if (service !== 'links') {
-      connection.append(action('只测试连接', async () => {
-        if (!connection.reportValidity()) return;
-        const result = await request(path, { ...values(connection), save: false });
-        message(connection.querySelector('.message'), result.message);
-      }));
-    } else {
+    connection.append(action('只测试连接', async () => {
+      if (!connection.reportValidity()) return;
+      const result = await request(path, { ...values(connection), save: false });
+      message(connection.querySelector('.message'), result.message);
+    }));
+    if (service === 'links') {
       connection.querySelector('button').textContent = '保存解析凭据';
       box.append(element('p', '当前支持抖音、小红书和快手。保存凭据后，在生成配置中开启公开链接解析。'));
     }

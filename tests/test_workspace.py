@@ -567,9 +567,10 @@ class WorkspaceTests(unittest.TestCase):
         url = "https://www.douyin.com/video/123"
         self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 403)
         self.settings(links_enabled=True)
-        self.assertEqual(self.admin.post("/api/admin/connection/links", json={
-            "key": "offline-tikhub-key", "save": True,
-        }).status_code, 200)
+        with patch("jinyan_backend.console.links.check_account"):
+            self.assertEqual(self.admin.post("/api/admin/connection/links", json={
+                "key": "offline-tikhub-key", "save": True,
+            }).status_code, 200)
         with patch("jinyan_backend.console.links.resolve", return_value="https://v.douyinvod.com/reference.mp4") as call:
             self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 200)
             call.assert_called_once_with(url, "offline-tikhub-key")
@@ -589,6 +590,26 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(client.get.call_args.kwargs["allow_redirects"])
             with self.assertRaises(ValueError):
                 resolve("https://www.douyin.com/video/456", "offline-tikhub-key")
+
+    def test_tikhub_account_check_precedes_credential_save(self):
+        key = "offline-tikhub-account-key"
+        path = "/api/admin/connection/links"
+        with patch("jinyan_backend.links.requests.Session") as session:
+            client = session.return_value.__enter__.return_value
+            response = client.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b'{"code":200,"user_data":{"account_disabled":true}}']
+            self.assertEqual(self.admin.post(path, json={"key": key, "save": True}).status_code, 400)
+            self.assertIsNone(self.store.control.secret("links"))
+            response.iter_content.return_value = [b'{"code":200,"user_data":{"is_active":true}}']
+            self.assertEqual(self.admin.post(path, json={"key": key, "save": False}).status_code, 200)
+            self.assertIsNone(self.store.control.secret("links"))
+            saved = self.admin.post(path, json={"key": key, "save": True})
+            self.assertEqual(saved.status_code, 200, saved.json)
+            self.assertNotIn(key.encode(), saved.data)
+            self.assertEqual(self.store.control.secret("links"), {"key": key})
+            self.assertEqual(client.get.call_args.args,
+                             ("https://api.tikhub.io/api/v1/tikhub/user/get_user_info",))
 
 
 if __name__ == "__main__":

@@ -345,14 +345,14 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
                         worker.storage = storage
                     detail = "TOS Bucket 检查通过"
                 elif service == "links":
-                    if not save:
-                        abort(400, "保存后可在复刻页使用一条公开作品链接验证解析能力。")
                     key = field(body, "key", 256)
                     if not KEY_FORMAT.fullmatch(key):
                         raise ValueError("请填写有效的链接解析 Key。")
-                    control.save_secret("links", {"key": key})
-                    worker.share_resolver = links.ShareResolver(key)
-                    detail = "凭据已保存，尚未发起解析调用"
+                    links.check_account(key)
+                    if save:
+                        control.save_secret("links", {"key": key})
+                        worker.share_resolver = links.ShareResolver(key)
+                    detail = "TikHub 账户校验通过"
                 else:
                     abort(404)
             audit("connection_save" if save else "connection_test", service)
