@@ -290,7 +290,7 @@ function renderPoseAtlas() {
   const end = state.poseImages.end?.title || builtinPoses.end.name;
   document.getElementById('poseStateText').textContent = isNone ? '可选 · 跟随原视频动作' : isDyn ? `${start} → ${end}` : start;
   const activeSlot = currentPoseSlot();
-  document.getElementById('poseTargetHint').textContent = '点缩略图设为' + poseSlotName[activeSlot] + '。';
+  document.getElementById('poseTargetHint').textContent = '点缩略图预览，再选择起始或结束姿势。';
   document.getElementById('pickPoseImage').textContent = '上传' + poseSlotName[activeSlot] + '图';
   for (const endpoint of poseEndpoints) {
     const slot = endpoint.dataset.poseEndpoint;

@@ -5,8 +5,8 @@ const portraitOrigin = 'https://ai-portrait-gallery.pages.dev/';
 const atlasRequests = new Map();
 const kinds = {
   pose: { index: 'poses', page: '' },
-  costume: { index: 'costumes', page: 'costume.html', hash: 'costume', action: '用作穿搭参考' },
-  portrait: { index: 'faces', page: 'face.html', hash: 'portrait', action: '带入人物描述' },
+  costume: { index: 'costumes', page: 'costume.html', action: '用作穿搭参考' },
+  portrait: { index: 'faces', page: 'face.html', action: '带入人物描述' },
 };
 const poseSlots = { start: '起始', end: '结束' };
 const colors = {
@@ -81,14 +81,9 @@ function readIndex(kind, source) {
   return { filters: [section, hair], items };
 }
 
-function sourceUrl(kind, item) {
-  const info = kinds[kind];
-  const url = new URL(info.page, atlasOrigin);
+function sourceUrl(kind) {
+  const url = new URL(kinds[kind].page, atlasOrigin);
   url.searchParams.set('lang', 'zh');
-  if (item) {
-    const params = new URLSearchParams({ [info.hash]: item.id });
-    url.hash = params.toString();
-  }
   return url.href;
 }
 
@@ -117,7 +112,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     node.id = root.id + node.dataset.atlasPart;
     return [node.dataset.atlasPart, node];
   }));
-  const { Dialog: dialog, FullImage: full, Use: use, Status: status,
+  const { Dialog: dialog, FullImage: full, Use: use, AlternateUse: alternateUse, Status: status,
     UseStatus: useStatus, Search: search, Filters: filters, Grid: grid, Flat: flat } = parts;
   dialog.setAttribute('aria-labelledby', parts.ItemTitle.id);
   let kind;
@@ -133,7 +128,11 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       button.setAttribute('aria-pressed', String(current[button.dataset.slot] === url));
     }
     const thumbnail = card.querySelector('.atlas-pose-thumbnail');
-    thumbnail.setAttribute('aria-label', '设为' + poseSlots[current.activeSlot] + '姿势 · ' + card.dataset.poseTitle);
+    thumbnail.setAttribute('aria-label', '预览姿势 · ' + card.dataset.poseTitle);
+  }
+
+  function usePose(item, image, slot) {
+    onUse({ kind: 'pose', slot, title: item.title + ' · ' + image.label, thumb: image.thumb, full: image.full });
   }
 
   function poseCard(item, image, singleView) {
@@ -151,20 +150,17 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     views.forEach((view, index) => angle.add(new Option(view.label, String(index))));
     angle.disabled = views.length < 2;
     const controls = el('div', 'atlas-pose-actions');
-    const choose = (slot) => {
-      const view = views[Number(angle.value)];
-      onUse({ kind: 'pose', slot, title: item.title + ' · ' + view.label, thumb: view.thumb, full: view.full });
-    };
+    const activeView = () => views[Number(angle.value)];
     for (const [slot, label] of Object.entries(poseSlots)) {
       const button = el('button', 'btn-secondary', '设为' + label);
       button.type = 'button';
       button.dataset.slot = slot;
-      button.addEventListener('click', () => choose(slot));
+      button.addEventListener('click', () => usePose(item, activeView(), slot));
       controls.append(button);
     }
     card.append(thumbnail, el('strong', '', item.title), angle, controls);
     const showView = () => {
-      const view = views[Number(angle.value)];
+      const view = activeView();
       card.dataset.poseUrl = view.full;
       card.dataset.poseTitle = item.title + ' · ' + view.label;
       thumb.src = view.thumb;
@@ -175,7 +171,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       || views.find((view) => view.full === current.start || view.full === current.end);
     angle.value = String(views.indexOf(selectedView || image));
     angle.addEventListener('change', showView);
-    thumbnail.addEventListener('click', () => choose(poseSelection().activeSlot));
+    thumbnail.addEventListener('click', () => preview(item, activeView()));
     showView();
     return card;
   }
@@ -206,11 +202,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       thumb.loading = 'lazy';
       thumb.decoding = 'async';
       card.append(thumb, el('strong', '', item.title), el('small', '', item.tags.join(' · ')));
-      card.addEventListener('click', () => {
-        selection = { item, image };
-        updateDialog();
-        dialog.showModal();
-      });
+      card.addEventListener('click', () => preview(item, image));
       return card;
     });
     grid.replaceChildren(...(cards.length ? cards : [el('p', 'empty-state', '没有匹配的参考图。')]));
@@ -220,23 +212,42 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     parts.PageText.textContent = `第 ${page + 1} / ${pages} 页`;
   }
 
-  function updateDialog() {
-    const { item, image } = selection;
-    parts.ItemTitle.textContent = item.title;
+  function preview(item, image) {
+    const slot = kind === 'pose' ? poseSelection().activeSlot : null;
+    const title = slot ? item.title + ' · ' + image.label : item.title;
+    selection = { item, image, kind, slot, title };
+    parts.ItemTitle.textContent = title;
     parts.ItemInfo.textContent = [item.id, ...item.tags.filter((tag) => tag !== item.id)].join(' · ');
-    use.textContent = kinds[kind].action;
-    useStatus.textContent = kind === 'portrait' ? '带入可编辑的发型和风格描述。要固定人物，请填写方舟可信或已授权的人像素材 ID。' : '';
+    const alternateSlot = slot === 'start' ? 'end' : 'start';
+    use.textContent = slot ? '设为' + poseSlots[slot] + '姿势' : kinds[kind].action;
+    use.disabled = false;
+    alternateUse.hidden = !slot;
+    if (slot) {
+      alternateUse.textContent = '设为' + poseSlots[alternateSlot] + '姿势';
+      alternateUse.dataset.slot = alternateSlot;
+    }
+    useStatus.textContent = '';
     useStatus.classList.remove('warn');
-    full.alt = item.title;
+    full.alt = title;
     full.hidden = false;
     parts.ImageError.hidden = true;
     full.src = image.full;
-    parts.ItemSource.href = sourceUrl(kind, item);
+    dialog.showModal();
+  }
+
+  function closePreview() {
+    if (!dialog.open) return;
+    transfer?.abort();
+    transfer = null;
+    selection = null;
+    dialog.close();
+    full.removeAttribute('src');
   }
 
   async function open(requested, reset = false) {
     const next = Object.hasOwn(kinds, requested) ? requested : 'pose';
     if (kind === next && model && !reset) return;
+    closePreview();
     const request = ++loadId;
     kind = next;
     model = null;
@@ -302,13 +313,29 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     full.hidden = true;
     parts.ImageError.hidden = false;
   });
-  dialog.addEventListener('close', () => {
-    transfer?.abort();
-    full.removeAttribute('src');
+  parts.Close.addEventListener('click', closePreview);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    closePreview();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog) return;
+    const { left, top, right, bottom } = dialog.getBoundingClientRect();
+    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) closePreview();
+  });
+  alternateUse.addEventListener('click', () => {
+    if (selection?.kind !== 'pose') return;
+    usePose(selection.item, selection.image, alternateUse.dataset.slot);
+    closePreview();
   });
   use.addEventListener('click', async () => {
-    const { item, image } = selection;
-    const selectedKind = kind;
+    if (!selection) return;
+    const { item, image, kind: selectedKind, slot, title } = selection;
+    if (selectedKind === 'pose') {
+      usePose(item, image, slot);
+      closePreview();
+      return;
+    }
     const controller = new AbortController();
     transfer = controller;
     use.disabled = true;
@@ -317,8 +344,8 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     try {
       const file = selectedKind === 'costume' ? await fetchAtlasImage(image.full, controller.signal) : undefined;
       if (controller.signal.aborted) return;
-      onUse({ kind: selectedKind, id: item.id, title: full.alt, thumb: image.thumb, file, description: item.description });
-      dialog.close();
+      onUse({ kind: selectedKind, id: item.id, title, thumb: image.thumb, file, description: item.description });
+      closePreview();
     } catch (error) {
       if (!controller.signal.aborted) {
         useStatus.textContent = error instanceof TypeError || error.name === 'TimeoutError'
@@ -326,10 +353,12 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
         useStatus.classList.add('warn');
       }
     } finally {
-      transfer = null;
-      use.disabled = false;
+      if (transfer === controller) {
+        transfer = null;
+        use.disabled = false;
+      }
     }
   });
 
-  return { open, close: () => { if (dialog.open) dialog.close(); } };
+  return { open, close: closePreview };
 }

@@ -1500,12 +1500,20 @@ details.mira-details > summary:hover {
 }
 
 .atlas-dialog {
+  position: fixed;
+  inset: 0;
   width: min(760px, calc(100% - 24px));
   max-height: calc(100dvh - 24px);
+  margin: auto;
   padding: 16px;
   border: 1px solid var(--hair);
   border-radius: 16px;
   color: inherit;
+}
+
+.atlas-preview {
+  width: min(640px, calc(100% - 24px));
+  overflow: auto;
 }
 
 .atlas-dialog::backdrop {
@@ -1528,8 +1536,7 @@ details.mira-details > summary:hover {
 
 .atlas-dialog-content {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-  gap: 16px;
+  gap: 12px;
 }
 
 .atlas-full {
@@ -1544,20 +1551,34 @@ details.mira-details > summary:hover {
 .atlas-full img {
   display: block;
   max-width: 100%;
-  max-height: min(64dvh, 590px);
+  max-height: min(70dvh, 660px);
   object-fit: contain;
 }
 
 .atlas-detail {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 
 .atlas-detail p {
-  margin: 0;
   overflow-wrap: anywhere;
+}
+
+.atlas-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.atlas-detail [role="status"] {
+  flex-basis: 100%;
+}
+
+.atlas-detail [role="status"]:empty {
+  display: none;
 }
 
 .selected-atlas-thumb {
@@ -1575,12 +1596,8 @@ details.mira-details > summary:hover {
     gap: 10px;
   }
 
-  .atlas-dialog-content {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .atlas-full img {
-    max-height: 49dvh;
+    max-height: 56dvh;
   }
 }
 

@@ -449,17 +449,19 @@
             <span data-atlas-part="PageText"></span>
             <button class="btn-secondary" data-atlas-part="Next" type="button">下一页</button>
           </nav>
-          <dialog class="atlas-dialog" data-atlas-part="Dialog">
+          <dialog class="atlas-dialog atlas-preview" data-atlas-part="Dialog">
             <div class="atlas-dialog-header">
               <h2 data-atlas-part="ItemTitle"></h2>
-              <form method="dialog"><button class="btn-secondary">关闭</button></form>
+              <button type="button" class="btn-secondary" data-atlas-part="Close">关闭</button>
             </div>
             <div class="atlas-dialog-content">
               <div class="atlas-full"><img data-atlas-part="FullImage" alt="" /><p class="field-hint warn" data-atlas-part="ImageError" hidden>原图暂时无法显示。</p></div>
               <div class="atlas-detail">
                 <p class="atlas-item-info" data-atlas-part="ItemInfo"></p>
-                <button type="button" class="btn-submit" data-atlas-part="Use"></button>
-                <a class="link-btn" data-atlas-part="ItemSource" target="_blank" rel="noopener noreferrer">在源站查看这张图</a>
+                <div class="atlas-preview-actions">
+                  <button type="button" class="btn-secondary" data-atlas-part="AlternateUse" hidden></button>
+                  <button type="button" class="btn-submit" data-atlas-part="Use"></button>
+                </div>
                 <p class="field-hint" data-atlas-part="UseStatus" role="status"></p>
               </div>
             </div>
