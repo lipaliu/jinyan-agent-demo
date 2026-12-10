@@ -9,7 +9,7 @@ from uuid import uuid4
 from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
-from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_routing, upgrade_scenes, upgrade_wallet
+from .database import DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_routing, upgrade_scenes, upgrade_wallet
 from .seedance import MODELS
 
 
@@ -90,6 +90,8 @@ class Store:
                 upgrade_routing(db)
             if version < 4:
                 upgrade_scenes(db)
+            if version < 5:
+                upgrade_account_directory(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 

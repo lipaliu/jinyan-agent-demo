@@ -1,10 +1,15 @@
 import { api, el } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
+import { mountUserDirectory } from './admin-directory.js';
+import { button, count, drawer, empty, filteredTable, labelled, metrics, node, pill, rowCells, section,
+  statusLine, submitForm, table, timestamp } from './admin-ui.js';
 
 const byId = id => document.getElementById(id);
 const runtime = byId('admin-content');
 const adminMessage = byId('admin-message');
 let superAdmin = false;
+let actor;
+let billingSection = null;
 const models = ['seedance-2.0', 'seedance-2.5'];
 const statusOptions = [['', '全部状态'], ['active', '处理中'], ['success', '已完成'],
   ['attention', '待核查'], ['cancelled', '已取消']];
@@ -16,6 +21,18 @@ const adminPages = {
   '/admin/users': ['users', '用户管理'],
   '/admin/announcements': ['announcements', '公告管理'],
   '/admin/feedback': ['feedback', '反馈处理'],
+};
+const tabHeadings = {
+  overview: ['后台配置', '查看运行状态、任务容量和供应商连接。'],
+  settings: ['生成配置', '设置新任务的模型、并发、队列和重试策略。'],
+  jobs: ['全部任务', '按账号、状态和原供应商单号查找任务。'],
+  templates: ['复刻模板', '维护创作端爆款库可使用的模板。'],
+  assets: ['素材管理', '查看和管理共享场景与人物授权记录。'],
+  users: ['用户管理', '查找账号、查看任务与积分，并管理登录和访问权限。'],
+  billing: ['积分与计费', '查看账号积分、生成费率与供应商结算。'],
+  operations: ['日志管理', '按账号、操作和请求编号追踪后台与任务事件。'],
+  announcements: ['公告管理', '编辑公告、发布变更或下架过期内容。'],
+  feedback: ['反馈处理', '查看用户反馈、定位关联任务并回复。'],
 };
 
 function message(node, text = '', error = false) {
@@ -74,7 +91,7 @@ function input(f, label, name, spec = {}) {
   }
   if (control.tagName === 'INPUT') control.type = spec.type || 'text';
   if (spec.rows) control.rows = spec.rows;
-  for (const key of ['required', 'maxLength', 'min', 'max', 'autocomplete']) {
+  for (const key of ['required', 'maxLength', 'minLength', 'min', 'max', 'autocomplete', 'placeholder']) {
     if (spec[key] !== undefined) control[key] = spec[key];
   }
   if (spec.type === 'checkbox') control.checked = Boolean(spec.value);
@@ -195,22 +212,37 @@ function jobLine(host, job) {
 
 async function overview(host) {
   const state = await api('/api/admin/overview');
-  const summary = card('服务状态', host);
-  const badges = element('div', undefined, 'stats');
   const labels = { ark: '方舟', toapis: 'ToAPIs', tos: 'TOS', runninghub: 'RunningHub', links: '链接解析', worker: '任务进程', database: '数据库' };
+  const jobStatus = { queued: '等待执行', preparing: '准备素材', submitting: '提交中', running: '生成中',
+    provider_queued: '上游排队', downloading: '归档中', submit_unknown: '待核对提交', query_failed: '查询待恢复',
+    archive_failed: '归档待恢复', succeeded: '已完成', failed: '失败', cancelled: '已取消', expired: '已过期' };
+  const totalOpen = state.diagnostics.open_jobs.reduce((sum, item) => sum + item.count, 0);
+  host.append(metrics([
+    ['新任务渠道', labels[state.generation_provider], 'violet'],
+    ['待处理与在途', count(totalOpen), 'amber'],
+    ['全站并发上限', count(state.settings.max_active), 'blue'],
+    ['剩余磁盘', (state.disk.free / 2**30).toFixed(1) + ' GiB', 'green'],
+  ]));
+  const summary = card('服务状态', host);
+  const badges = node('div', undefined, 'connection-status');
   for (const [key, ok] of Object.entries(state.services)) {
-    badges.append(element('span', labels[key] + ' · ' + (ok === null ? '未知' : ok ? '就绪' : '未就绪')));
+    const service = node('div', undefined, 'connection-state');
+    service.append(node('strong', labels[key]), pill(ok === null ? '未知' : ok ? '就绪' : '未就绪', ok ? 'green' : 'neutral'));
+    badges.append(service);
   }
-  summary.append(badges, element('p', '新任务渠道 · ' + labels[state.generation_provider]),
-    element('p', '剩余磁盘 ' + (state.disk.free / 2**30).toFixed(1) + ' GiB · 已用 ' + state.diagnostics.disk_used_percent + '%'));
+  summary.append(badges, element('p', '磁盘已用 ' + state.diagnostics.disk_used_percent + '% · 每账号同时执行 '
+    + state.settings.max_active_per_user + ' 单 · 每账号最多等待 ' + state.settings.max_queued_per_user + ' 单'));
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
-  summary.append(element('p', '任务状态 ' + Object.entries(state.jobs).map(([key, value]) => key + ' ' + value).join('，')));
-  summary.append(element('p', '已有供应商单号 ' + state.usage.receipts + '，其中有用量凭证 ' + state.usage.with_usage));
-  for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message'));
-  for (const { provider, state: status, count, oldest } of state.diagnostics.open_jobs) {
-    const minutes = Math.max(0, Math.floor((Date.now() / 1000 - oldest) / 60));
-    summary.append(element('p', labels[provider] + ' · ' + status + ' ' + count + ' 单 · 最早提交于 ' + minutes + ' 分钟前'));
+  if (state.settings.paused) summary.append(pill('已暂停接收新任务', 'amber'));
+  for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message alert-line'));
+  const { panel } = section('队列明细', count(state.usage.receipts) + ' 条供应商回执 · ' + count(state.usage.with_usage) + ' 条用量凭证');
+  host.append(panel);
+  const { wrap, body } = table(['供应商', '阶段', '任务数', '最早提交']);
+  panel.append(wrap);
+  for (const item of state.diagnostics.open_jobs) {
+    rowCells(body, [labels[item.provider] || item.provider, jobStatus[item.state] || item.state, count(item.count), timestamp(item.oldest)]);
   }
+  if (!body.rows.length) empty(body, 4, '暂无排队、执行或待核对的任务。');
   summary.append(element('p', '数据库结构版本 ' + state.schema_version));
   if (!superAdmin) return;
   const databaseResult = element('p', '', 'message');
@@ -224,7 +256,11 @@ async function overview(host) {
   host.append(services);
 
   for (const [service, title] of [['ark', '方舟连接'], ['toapis', 'ToAPIs 连接'], ['tos', 'TOS 对象存储'], ['links', '公开链接解析']]) {
-    const box = card(title, services);
+    const box = node('details', undefined, 'card connection-card');
+    const heading = node('summary');
+    heading.append(node('strong', title), pill(state.services[service] ? '已配置' : '待配置', state.services[service] ? 'green' : 'neutral'));
+    box.append(heading);
+    services.append(box);
     box.append(element('p', state.persisted.includes(service) ? '凭据已保存。提交新值可替换。' : '可使用工作台专用凭据。'));
     const path = '/api/admin/connection/' + service;
     const connection = form(box, async () => {
@@ -302,16 +338,21 @@ async function jobs(host) {
   const box = card('全部任务', host);
   const filters = element('form', undefined, 'inline');
   const query = input(filters, '任务名称或单号', 'q');
+  query.value = new URLSearchParams(location.search).get('q') || '';
   const status = input(filters, '任务状态', 'status', { options: statusOptions });
   const users = (await api('/api/admin/users')).items;
   const owner = input(filters, '账号', 'owner', { options: [['', '全部账号'], ...users.map(user => [user.id, user.username])] });
+  owner.value = new URLSearchParams(location.search).get('owner') || '';
   filters.append(element('button', '查询'));
   const output = element('div');
   box.append(filters, output);
+  let version = 0;
   async function load(offset = 0) {
+    const current = ++version;
     const data = await api('/api/admin/jobs?' + new URLSearchParams({
       q: query.value, status: status.value, owner: owner.value, offset,
     }));
+    if (current !== version) return;
     if (!offset) output.replaceChildren();
     output.querySelector('[data-load-more]')?.remove();
     for (const job of data.items) jobLine(output, job);
@@ -376,64 +417,94 @@ async function assets(host) {
 }
 
 async function users(host) {
-  const box = card('用户与管理员', host);
-  const add = form(box, async () => {
-    await request('/api/admin/users', values(add));
-    await showTab('users');
-  }, '新增账号');
-  input(add, '账号名', 'username', { required: true, maxLength: 32 });
-  input(add, '初始密码', 'password', { type: 'password', required: true, maxLength: 128, autocomplete: 'new-password' });
-  const roles = superAdmin ? [['user', '用户'], ['admin', '管理员'], ['super_admin', '超级管理员']] : [['user', '用户']];
-  input(add, '角色', 'role', { options: roles });
-  const types = [['internal', '内部统计'], ['external', '积分扣费']];
-  if (superAdmin) input(add, '账号计费类型', 'account_type', { options: types });
-  for (const user of (await api('/api/admin/users')).items) {
-    const item = row(box, user.username, user.account_type === 'internal' ? '内部统计' : '积分扣费');
-    if (!superAdmin && user.role === 'admin') continue;
-    const edit = form(item, async () => {
-      const { password, ...payload } = values(edit);
-      if (password) payload.password = password;
-      await request('/api/admin/users/' + encodeURIComponent(user.id), payload, 'PATCH');
-      await showTab('users');
-    });
-    edit.classList.add('two');
-    input(edit, '角色', 'role', { options: roles, value: user.is_super_admin ? 'super_admin' : user.role });
-    if (superAdmin) input(edit, '账号计费类型', 'account_type', { options: types, value: user.account_type });
-    input(edit, '启用账号', 'enabled', { type: 'checkbox', value: user.enabled });
-    input(edit, '重置密码（选填）', 'password', { type: 'password', maxLength: 128, autocomplete: 'new-password' });
-  }
+  await mountUserDirectory(host, actor);
 }
 
 async function announcements(host) {
-  const notices = await api('/api/admin/notices');
-  const box = card('发布与编辑公告', host);
-  const notice = form(box, async () => {
-    await request('/api/admin/notices', values(notice), 'PUT');
-    await showTab('announcements');
+  const { panel, header } = section('公告列表');
+  const add = button('＋ 新建公告', 'primary');
+  const result = node('p', '', 'message panel-message');
+  result.role = 'status';
+  header.append(add);
+  panel.append(result);
+  host.append(panel);
+  const { dialog, title, content } = drawer(host);
+  const list = filteredTable(panel, {
+    labels: ['公告', '状态', '最近更新', '操作'],
+    path: '/api/admin/notices',
+    filters: [['搜索公告', 'q', { type: 'search', placeholder: '标题或正文', maxLength: 120 }],
+      ['状态', 'status', { options: [['', '全部状态'], ['published', '已发布'], ['draft', '草稿']] }]],
+    render(body, item) {
+      const identity = node('div', undefined, 'table-description');
+      identity.append(node('strong', item.title), node('span', item.body, 'line-clamp'));
+      const edit = button('编辑', 'quiet');
+      edit.onclick = () => showEditor(item);
+      rowCells(body, [identity, pill(item.published ? '已发布' : '草稿', item.published ? 'green' : 'neutral'), timestamp(item.updated_at), edit]);
+    },
   });
-  const id = document.createElement('input'); id.type = 'hidden'; id.name = 'id'; notice.append(id);
-  input(notice, '公告标题', 'title', { required: true, maxLength: 80 });
-  input(notice, '正文', 'body', { required: true, rows: 4, maxLength: 3000 });
-  input(notice, '发布', 'published', { type: 'checkbox' });
-  notice.append(action('新建公告', () => { notice.reset(); id.value = ''; }));
-  for (const item of notices.items) {
-    row(box, item.title, item.published ? '已发布' : '草稿').append(action('编辑', () => setFields(notice, item)));
+  function showEditor(item = {}) {
+    title.textContent = item.id ? '编辑公告' : '新建公告';
+    const editor = node('form', undefined, 'fields');
+    const subject = labelled(editor, '公告标题', 'title', { required: true, maxLength: 80, value: item.title || '' });
+    const body = labelled(editor, '正文', 'body', { multiline: true, rows: 7, required: true, maxLength: 3000, value: item.body || '' });
+    const state = labelled(editor, '发布状态', 'state', { options: [['draft', '草稿'], ['published', '已发布']] });
+    state.value = item.published ? 'published' : 'draft';
+    submitForm(editor, '保存公告', async () => {
+      await request('/api/admin/notices', { id: item.id, updated_at: item.updated_at,
+        title: subject.value.trim(), body: body.value.trim(), published: state.value === 'published' }, 'PUT');
+      dialog.close();
+      statusLine(result, '公告已保存。');
+      await list.load();
+    }, { cancel: () => dialog.close() });
+    content.replaceChildren(editor);
+    dialog.showModal();
+    subject.focus();
   }
+  add.onclick = () => showEditor();
+  await list.load(1);
 }
 
 async function feedbackInbox(host) {
-  const feedback = await api('/api/admin/feedback');
-  const inbox = card('用户反馈', host);
-  for (const item of feedback.items) {
-    const entry = row(inbox, item.username, [item.message, item.job_id, item.request_id].filter(Boolean).join('\n'));
-    const reply = form(entry, async () => {
-      await request('/api/admin/feedback/' + encodeURIComponent(item.id), values(reply), 'PATCH');
-      await showTab('feedback');
-    }, '保存回复');
-    input(reply, '回复', 'reply', { rows: 3, maxLength: 2000, value: item.reply });
-    input(reply, '标记已处理', 'closed', { type: 'checkbox', value: item.state === 'closed' });
+  const { panel } = section('反馈列表');
+  const result = node('p', '', 'message panel-message');
+  result.role = 'status';
+  panel.append(result);
+  host.append(panel);
+  const { dialog, title, content } = drawer(host);
+  const list = filteredTable(panel, {
+    labels: ['反馈内容', '提交账号', '状态', '最近更新', '操作'],
+    path: '/api/admin/feedback',
+    filters: [['搜索反馈', 'q', { type: 'search', placeholder: '账号、内容或关联编号', maxLength: 120 }],
+      ['状态', 'status', { options: [['', '全部状态'], ['open', '待处理'], ['closed', '已处理']] }]],
+    render(body, item) {
+      const view = button('查看与回复', 'quiet');
+      view.onclick = () => showFeedback(item);
+      rowCells(body, [node('div', item.message, 'line-clamp'), item.username,
+        pill(item.state === 'closed' ? '已处理' : '待处理', item.state === 'closed' ? 'green' : 'amber'), timestamp(item.updated_at), view]);
+    },
+  });
+  function showFeedback(item) {
+    title.textContent = item.username + '的反馈';
+    content.replaceChildren(node('p', item.message, 'feedback-message'), node('p', '最近更新 · ' + timestamp(item.updated_at)));
+    const links = node('div', undefined, 'actions detail-links');
+    if (item.job_id) links.append(url('/admin/settings?q=' + encodeURIComponent(item.job_id) + '#jobs', '查看关联任务'));
+    if (item.request_id) links.append(url('/admin/logs?q=' + encodeURIComponent(item.request_id) + '&kind=requests', '查看请求日志'));
+    if (links.childElementCount) content.append(links);
+    const editor = node('form', undefined, 'fields drawer-section');
+    const reply = labelled(editor, '回复', 'reply', { multiline: true, rows: 5, maxLength: 2000, value: item.reply });
+    const state = labelled(editor, '处理状态', 'status', { options: [['open', '待处理'], ['closed', '已处理']] });
+    state.value = item.state;
+    submitForm(editor, '保存回复', async () => {
+      await request('/api/admin/feedback/' + encodeURIComponent(item.id),
+        { reply: reply.value.trim(), closed: state.value === 'closed', updated_at: item.updated_at }, 'PATCH');
+      dialog.close();
+      statusLine(result, '反馈已更新。');
+      await list.load();
+    }, { cancel: () => dialog.close() });
+    content.append(editor);
+    dialog.showModal();
   }
-  if (!feedback.items.length) inbox.append(element('p', '暂无用户反馈。'));
+  await list.load(1);
 }
 
 function money(fen) {
@@ -503,6 +574,9 @@ function costRow(host, job, refresh) {
 async function billing(host) {
   const { items: users } = await api('/api/admin/users');
   const accounts = users.map(user => [user.id, user.username]);
+  const nav = node('nav', undefined, 'tabs secondary-tabs');
+  nav.setAttribute('aria-label', '计费分区');
+  host.append(nav);
   const points = card('账号积分', host);
   points.hidden = !superAdmin;
   const pointsBalance = element('p', '选择账号查看积分余额和流水。');
@@ -547,19 +621,25 @@ async function billing(host) {
   ] });
   const query = input(options, '任务名称、单号或凭证', 'billQuery', { maxLength: 160 });
   options.append(element('button', '查询'));
-  const summary = element('p');
+  const summary = node('div', undefined, 'billing-metrics');
   const output = element('div');
   costs.append(options, summary, output);
-  let filters = { owner: '', state: '', q: '' };
+  const selectedOwner = new URLSearchParams(location.search).get('owner') || '';
+  if (accounts.some(([id]) => id === selectedOwner)) {
+    filter.value = account.value = selectedOwner;
+  }
+  let filters = { owner: filter.value, state: '', q: '' };
   let costRequest = 0;
   async function loadCosts(offset = 0) {
     const current = ++costRequest;
     const data = await api('/api/admin/billing?' + new URLSearchParams({ ...filters, offset }));
     if (current !== costRequest) return;
     const total = data.totals;
-    summary.textContent = [total.tasks + ' 笔任务', total.with_usage + ' 笔有用量', total.pending + ' 笔待核账',
-      total.confirmed ? total.confirmed + ' 笔已确认，共 ' + money(total.confirmed_fen) : '暂无已确认金额',
-      '外部结算 ' + total.charged_points + ' 积分', '内部记账 ' + total.internal_points + ' 积分'].join(' · ');
+    summary.replaceChildren(metrics([
+      ['任务数', count(total.tasks), 'violet'], ['待核账', count(total.pending), 'amber'],
+      ['已确认供应商费用', total.confirmed ? money(total.confirmed_fen) : '—', 'blue'],
+      ['外部结算积分', count(total.charged_points), 'green'],
+    ]), element('p', count(total.with_usage) + ' 条有用量 · 内部记账 ' + count(total.internal_points) + ' 积分'));
     if (!offset) output.replaceChildren();
     output.querySelector('[data-load-more]')?.remove();
     for (const job of data.items) costRow(output, job, loadCosts);
@@ -575,8 +655,35 @@ async function billing(host) {
     filters = { owner: filter.value, state: state.value, q: query.value.trim() };
     loadCosts().catch(error => message(adminMessage, error.message, true));
   };
-  await loadCosts();
-  if (superAdmin) await pointManagement(host);
+  if (!superAdmin) {
+    nav.hidden = true;
+    await loadCosts();
+    return;
+  }
+  const management = node('div');
+  host.append(management);
+  const tabs = [['供应商核账', costs, loadCosts], ['账号积分', points, loadCredits], ['费率与套餐', management, () => pointManagement(management)]];
+  const visited = new Set();
+  const controls = tabs.map(([label]) => button(label));
+  function select(index) {
+    billingSection = index;
+    tabs.forEach(([, pane], i) => {
+      pane.hidden = i !== index;
+      if (i === index) controls[i].setAttribute('aria-current', 'page');
+      else controls[i].removeAttribute('aria-current');
+    });
+    if (visited.has(index)) return Promise.resolve();
+    visited.add(index);
+    return tabs[index][2]().catch(error => {
+      visited.delete(index);
+      throw error;
+    });
+  }
+  nav.append(...controls);
+  controls.forEach((control, index) => {
+    control.onclick = () => select(index).catch(error => message(adminMessage, error.message, true));
+  });
+  await select(billingSection ?? (account.value ? 1 : 0));
 }
 
 async function pointManagement(host) {
@@ -658,35 +765,83 @@ async function pointManagement(host) {
 }
 
 async function operations(host) {
-  const box = card('操作记录和请求编号', host);
-  const search = element('form', undefined, 'inline');
-  const query = input(search, '账号、动作或请求编号', 'q');
-  const kind = input(search, '日志分类', 'kind', { options: [
+  const { panel } = section('审计记录');
+  host.append(panel);
+  const search = node('form', undefined, 'filter-bar');
+  const query = labelled(search, '搜索日志', 'q', { type: 'search', maxLength: 120, placeholder: '账号、动作或请求编号' });
+  const kind = labelled(search, '日志分类', 'kind', { options: [
     ['', '全部日志'], ['requests', '异常请求'], ['accounts', '账号与权限'], ['settings', '后台配置'],
     ['billing', '积分与费用'], ['tasks', '任务与素材'], ['communications', '公告与反馈'],
   ] });
-  search.append(element('button', '查询'));
-  const output = element('div');
-  box.append(search, output);
-  async function load(offset = 0) {
-    const response = await api('/api/admin/operations?' + new URLSearchParams({ q: query.value, kind: kind.value, offset }));
-    if (!offset) output.replaceChildren();
-    output.querySelector('[data-load-more]')?.remove();
-    for (const item of response.items) {
-      const timestamp = new Date(item.created_at * 1000).toLocaleString();
-      row(output, [timestamp, item.username || '系统', item.action].join(' · '), [item.target, item.detail].join(' '));
-    }
-    if (!offset && !response.items.length) output.append(element('p', '没有匹配记录。'));
-    if (response.next_offset !== null) {
-      const more = action('更多日志', () => load(response.next_offset));
-      more.dataset.loadMore = 'true';
-      output.append(more);
-    }
-  }
-  search.onsubmit = event => {
-    event.preventDefault();
-    load().catch(error => message(adminMessage, error.message, true));
+  const filters = new URLSearchParams(location.search);
+  query.value = filters.get('q') || '';
+  kind.value = filters.get('kind') || '';
+  const submit = button('查询', 'secondary');
+  submit.type = 'submit';
+  const reset = button('重置', 'quiet');
+  const actions = node('div', undefined, 'actions filter-actions');
+  actions.append(submit, reset);
+  search.append(actions);
+  const { body, wrap } = table(['时间', '操作账号', '操作', '关联编号', '详情']);
+  const footer = node('div', undefined, 'table-footer');
+  const result = node('p');
+  result.role = 'status';
+  const more = button('加载更多');
+  more.hidden = true;
+  footer.append(result, more);
+  panel.append(search, wrap, footer);
+  const { dialog, title, content } = drawer(host);
+  const names = {
+    login: '登录', user_create: '新建账号', user_update: '更新账号', password_change: '修改密码',
+    user_sessions_revoke: '撤销会话', provider_asset_grant: '素材授权', request: '异常请求', settings: '保存生成配置',
+    connection_save: '保存供应商连接', connection_test: '测试供应商连接', template_save: '保存模板',
+    points_adjustment: '调整积分', provider_cost: '核账', model_point_rate: '更新费率', point_package: '保存套餐',
+    point_order_paid: '核款到账', admin_job_access: '查看任务', job_close_no_delivery: '终止未交付任务',
+    notice_save: '保存公告', feedback_reply: '回复反馈',
   };
+  let version = 0;
+  let cursor = null;
+  async function load(before = null) {
+    const current = ++version;
+    const args = new URLSearchParams({ q: query.value.trim(), kind: kind.value });
+    if (before !== null) args.set('before', before);
+    result.textContent = '正在读取…';
+    more.disabled = true;
+    let response;
+    try {
+      response = await api('/api/admin/operations?' + args);
+    } catch (error) {
+      if (current === version) statusLine(result, error.message, true);
+      return;
+    } finally {
+      if (current === version) more.disabled = false;
+    }
+    if (current !== version) return;
+    if (before === null) body.replaceChildren();
+    for (const item of response.items) {
+      const label = names[item.action] || item.action;
+      const view = button('查看', 'quiet');
+      view.onclick = () => {
+        title.textContent = label;
+        content.replaceChildren(node('p', (item.username || '系统') + ' · ' + timestamp(item.created_at)));
+        if (item.target) content.append(node('p', item.target, 'mono'));
+        let detail = item.detail;
+        try { detail = JSON.stringify(JSON.parse(detail), null, 2); } catch { /* Legacy log detail is plain text. */ }
+        if (detail) content.append(node('pre', detail));
+        dialog.showModal();
+      };
+      rowCells(body, [timestamp(item.created_at), item.username || '系统',
+        pill(label, item.action === 'request' ? 'amber' : 'neutral'), node('span', item.target || '—', 'mono'), view]);
+    }
+    if (!before && !response.items.length) empty(body, 5, '没有符合当前条件的日志。');
+    cursor = response.next_before;
+    more.hidden = cursor === null;
+    statusLine(result, response.items.length ? '已加载 ' + count(body.rows.length) + ' 条' : '没有更多日志');
+  }
+  search.onsubmit = event => { event.preventDefault(); void load(); };
+  kind.onchange = () => load();
+  reset.onclick = () => { search.reset(); void load(); };
+  more.onclick = () => load(cursor);
   await load();
 }
 
@@ -696,6 +851,13 @@ async function showTab(name) {
   const current = ++requestVersion;
   const tab = tabs[name] || overview;
   const panel = document.createElement('div');
+  const [title, subtitle] = tabHeadings[name] || tabHeadings.overview;
+  byId('admin-title').textContent = title;
+  byId('admin-subtitle').textContent = subtitle;
+  byId('workspace-location').textContent = title;
+  document.title = title + ' · 金颜';
+  runtime.replaceChildren();
+  runtime.setAttribute('aria-busy', 'true');
   message(adminMessage, '正在读取…');
   for (const button of document.querySelectorAll('[data-tab]')) {
     if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
@@ -708,6 +870,8 @@ async function showTab(name) {
     message(adminMessage);
   } catch (error) {
     if (current === requestVersion) message(adminMessage, error.message, true);
+  } finally {
+    if (current === requestVersion) runtime.removeAttribute('aria-busy');
   }
 }
 
@@ -827,9 +991,17 @@ async function start() {
     return;
   }
   superAdmin = Boolean(user.is_super_admin);
+  actor = user;
   byId('console-layout').classList.add('has-sidebar');
   byId('console-sidebar').hidden = false;
   byId('login-brand').hidden = true;
+  byId('workspace-topbar').hidden = false;
+  byId('workspace-user').textContent = user.username;
+  const navToggle = byId('workspace-nav-toggle');
+  navToggle.onclick = () => {
+    const open = byId('console-layout').classList.toggle('nav-open');
+    navToggle.setAttribute('aria-expanded', String(open));
+  };
   mountManagementNavigation(byId('console-managed-nav'), user);
   byId('logout').onclick = async () => {
     await request('/api/account/logout', {});
@@ -859,7 +1031,16 @@ async function start() {
     addEventListener('hashchange', currentTab);
     await currentTab();
   } else {
+    byId('workspace-location').textContent = '账户与安全';
     await loadAccount(user);
   }
 }
-start().catch(error => message(document.querySelector('main .message:not([hidden])'), error.message, true));
+start().catch(error => {
+  if (location.pathname === '/login') {
+    byId('login-page').hidden = false;
+    message(byId('login-message'), error.message, true);
+  } else {
+    byId('admin-page').hidden = false;
+    message(adminMessage, error.message, true);
+  }
+});

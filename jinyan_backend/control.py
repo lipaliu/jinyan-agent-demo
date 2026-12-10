@@ -86,10 +86,22 @@ def migrate(db):
 def record_operation(db, actor, action, target, detail):
     db.execute("INSERT INTO operations(created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
                (time.time(), actor, action, target, detail))
+    db.execute("DELETE FROM operations WHERE id <= (SELECT max(id)-10000 FROM operations)")
 
 
 def safe_user(row):
     return {key: row[key] for key in ("id", "username", "role", "enabled", "created_at", "account_type", "is_super_admin")}
+
+
+def account_entry(row):
+    return {**safe_user(row), "revision": row["revision"], "last_login_at": row["last_login_at"]}
+
+
+def active_operator(db, actor):
+    row = db.execute("SELECT role,enabled,is_super_admin FROM users WHERE id=?", (actor,)).fetchone()
+    if not row or not row["enabled"] or row["role"] != "admin":
+        raise PermissionError("当前账号的管理权限已变更。")
+    return bool(row["is_super_admin"])
 
 
 def check_username(value):
@@ -130,26 +142,86 @@ class Control:
             row = db.execute("SELECT id FROM users WHERE username=? AND role='admin'", (check_username(username),)).fetchone()
             if not row:
                 raise ValueError("找不到该管理员账号。")
-            db.execute("UPDATE users SET password_hash=?, enabled=1 WHERE id=?", (encoded, row["id"]))
+            db.execute("UPDATE users SET password_hash=?, enabled=1, revision=revision+1 WHERE id=?", (encoded, row["id"]))
             db.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
 
-    def create_user(self, username, password, role, *, account_type="internal"):
+    def browse_users(self, *, query, role, account_type, enabled, offset, limit):
+        clauses = []
+        params = []
+        if query:
+            clauses.append("(instr(lower(username),lower(?))>0 OR id=?)")
+            params.extend((query, query))
+        if role:
+            clauses.append({
+                "user": "role='user'", "admin": "role='admin' AND is_super_admin=0",
+                "super_admin": "is_super_admin=1",
+            }[role])
+        if account_type:
+            clauses.append("account_type=?")
+            params.append(account_type)
+        if enabled is not None:
+            clauses.append("enabled=?")
+            params.append(enabled)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.store.connection() as db:
+            db.execute("BEGIN")
+            summary = dict(db.execute("""SELECT count(*) AS total, COALESCE(sum(enabled),0) AS enabled,
+                         count(*) FILTER (WHERE role='admin') AS admins,
+                         count(*) FILTER (WHERE account_type='external') AS external FROM users""").fetchone())
+            total = db.execute("SELECT count(*) FROM users" + where, params).fetchone()[0] if clauses else summary["total"]
+            members = db.execute("SELECT * FROM users" + where + " ORDER BY username,id LIMIT ? OFFSET ?",
+                                 (*params, limit, offset))
+            return {"items": [account_entry(row) for row in members], "total": total, "summary": summary}
+
+    def account_details(self, ident):
+        with self.store.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone()
+            if not row:
+                return None
+            usage = db.execute("""SELECT count(*) AS tasks, count(*) FILTER (WHERE state='succeeded') AS completed
+                                  FROM jobs WHERE owner_id=?""", (ident,)).fetchone()
+            sessions = db.execute("SELECT count(*) FROM sessions WHERE user_id=? AND expires_at>?", (ident, time.time())).fetchone()[0]
+            return {**account_entry(row), "usage": dict(usage), "sessions": sessions}
+
+    def revoke_user_sessions(self, ident, actor):
+        with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            privileged = active_operator(db, actor)
+            target = db.execute("SELECT role FROM users WHERE id=?", (ident,)).fetchone()
+            if target is None:
+                return None
+            if ident == actor or target["role"] == "admin" and not privileged:
+                raise PermissionError("不可在此撤销当前账号或上级管理员的会话。")
+            changed = db.execute("DELETE FROM sessions WHERE user_id=? AND expires_at>?", (ident, time.time())).rowcount
+            record_operation(db, actor, "user_sessions_revoke", ident, json.dumps({"sessions": changed}))
+            return changed
+
+    def create_user(self, username, password, role, *, account_type="internal", actor=None):
         if role not in ("super_admin", "admin", "user") or account_type not in ("internal", "external"):
             raise ValueError("请选择有效的账号角色。")
         ident = uuid4().hex
+        username = check_username(username)
+        encoded = password_hash(password)
         try:
             with self.store.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if actor and not active_operator(db, actor) and (role != "user" or account_type != "internal"):
+                    raise PermissionError("需要超级管理员权限。")
                 db.execute(
                     """INSERT INTO users(id,username,password_hash,role,enabled,created_at,account_type,is_super_admin)
                        VALUES (?,?,?,?,1,?,?,?)""",
-                    (ident, check_username(username), password_hash(password),
+                    (ident, username, encoded,
                      "admin" if role == "super_admin" else role, time.time(), account_type, role == "super_admin"),
                 )
-                return safe_user(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
+                if actor:
+                    record_operation(db, actor, "user_create", ident,
+                                     json.dumps({"role": role, "account_type": account_type}))
+                return account_entry(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
         except sqlite3.IntegrityError:
             raise SettingsConflict("该账号名已存在。") from None
 
-    def set_user(self, ident, *, role, enabled, password=None, account_type=None, privileged=True):
+    def set_user(self, ident, *, role, enabled, password=None, account_type=None, privileged=True, revision=None, actor=None):
         if role not in ("super_admin", "admin", "user") or type(enabled) is not bool:
             raise ValueError("角色或启用状态无效。")
         if account_type is not None and account_type not in ("internal", "external"):
@@ -157,23 +229,39 @@ class Control:
         encoded = password_hash(password) if password is not None else None
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if actor:
+                privileged = active_operator(db, actor)
             row = db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone()
             if not row:
                 return None
             if not privileged and (role != "user" or row["role"] != "user" or account_type not in (None, row["account_type"])):
                 raise PermissionError("仅超级管理员可修改管理员或账号计费类型。")
+            if revision is not None and revision != row["revision"]:
+                raise SettingsConflict("账号刚被其他管理员修改，请重新打开后再保存。")
             super_admin = role == "super_admin"
             role = "admin" if super_admin else role
             if row["is_super_admin"] and row["enabled"] and (not super_admin or not enabled):
                 count = db.execute("SELECT count(*) FROM users WHERE is_super_admin=1 AND enabled=1").fetchone()[0]
                 if count == 1:
                     raise SettingsConflict("至少保留一个已启用的超级管理员。")
+            if actor == ident:
+                raise PermissionError("当前账号请在「账户与安全」修改密码。")
+            account_type = account_type or row["account_type"]
+            changes = {key: value for key, value in {"role": role, "enabled": enabled, "account_type": account_type,
+                       "is_super_admin": super_admin}.items() if row[key] != value}
+            if not changes and encoded is None:
+                return account_entry(row)
             db.execute("""UPDATE users SET role=?,enabled=?,password_hash=COALESCE(?,password_hash),
-                          account_type=COALESCE(?,account_type),is_super_admin=? WHERE id=?""",
+                          account_type=?,is_super_admin=?,revision=revision+1 WHERE id=?""",
                        (role, enabled, encoded, account_type, super_admin, ident))
-            if encoded is not None or not enabled or row["role"] != role or row["is_super_admin"] != super_admin:
+            if encoded is not None or changes.keys() & {"enabled", "role", "is_super_admin"}:
                 db.execute("DELETE FROM sessions WHERE user_id=?", (ident,))
-            return safe_user(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
+            if encoded is not None:
+                db.execute("DELETE FROM login_limits WHERE username=?", (row["username"].lower(),))
+                changes["password_reset"] = True
+            if actor:
+                record_operation(db, actor, "user_update", ident, json.dumps(changes))
+            return account_entry(db.execute("SELECT * FROM users WHERE id=?", (ident,)).fetchone())
 
     def login(self, name, password):
         name = check_username(name)
@@ -200,6 +288,8 @@ class Control:
             db.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
             db.execute("DELETE FROM login_limits WHERE username=?", (name.lower(),))
             db.execute("INSERT INTO sessions VALUES (?,?,?)", (token_hash(token), row["id"], now + 43200))
+            db.execute("UPDATE users SET last_login_at=max(COALESCE(last_login_at,0),?) WHERE id=?", (now, row["id"]))
+            record_operation(db, row["id"], "login", "", "")
             return safe_user(current), token
 
     def session(self, token):
@@ -226,7 +316,7 @@ class Control:
             raise ValueError("当前密码不正确。")
         encoded = password_hash(replacement)
         with self.store.connection() as db:
-            result = db.execute("UPDATE users SET password_hash=? WHERE id=? AND enabled=1 AND password_hash=?",
+            result = db.execute("UPDATE users SET password_hash=?, revision=revision+1 WHERE id=? AND enabled=1 AND password_hash=?",
                                 (encoded, ident, row["password_hash"]))
             if not result.rowcount:
                 raise SettingsConflict("密码已变化，请重新登录。")
@@ -308,4 +398,3 @@ class Control:
     def log(self, actor, action, target="", detail=""):
         with self.store.connection() as db:
             record_operation(db, actor, action, target, detail)
-            db.execute("DELETE FROM operations WHERE id <= (SELECT max(id)-10000 FROM operations)")

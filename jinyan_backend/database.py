@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -78,6 +78,15 @@ def upgrade_scenes(db):
                   ON scene_folders(COALESCE(owner_id,''), COALESCE(parent_id,''), name COLLATE NOCASE)""")
 
 
+def upgrade_account_directory(db):
+    db.execute("ALTER TABLE users ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE users ADD COLUMN last_login_at REAL")
+    db.execute("""UPDATE users SET last_login_at=(SELECT max(created_at) FROM operations WHERE action='login' AND actor=users.id)
+                  WHERE id IN (SELECT actor FROM operations WHERE action='login')""")
+    db.execute("CREATE INDEX IF NOT EXISTS sessions_user_expiry ON sessions(user_id, expires_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS operations_account ON operations(target,id DESC)")
+
+
 def open_readonly(path):
     if not path.is_file():
         raise ValueError("找不到金颜数据库。")
@@ -103,6 +112,10 @@ def check_database(path):
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
+        if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
+            column[1] for column in db.execute("PRAGMA table_info(users)")
+        }:
+            raise ValueError("当前版本的数据库缺少账号管理字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,

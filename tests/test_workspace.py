@@ -128,6 +128,66 @@ class WorkspaceTests(unittest.TestCase):
         self.admin.patch("/api/admin/users/" + self.user["id"], json={"role": "user", "enabled": False})
         self.assertEqual(self.creator.get("/api/jobs").status_code, 401)
 
+    def test_admin_directory_filters_pages_and_preserves_account_privacy(self):
+        self.store.control.create_user("external-fixture", PASSWORD, "user", account_type="external")
+        first = self.admin.get("/api/admin/users?page_size=2").json
+        second = self.admin.get("/api/admin/users?page_size=2&page=2").json
+        self.assertEqual(first["summary"], {"total": 4, "enabled": 4, "admins": 1, "external": 1})
+        self.assertEqual(len({user["id"] for user in first["items"] + second["items"]}), 4)
+        filtered = self.admin.get("/api/admin/users?q=EXTERNAL&role=user&account_type=external&status=enabled").json
+        self.assertEqual([user["username"] for user in filtered["items"]], ["external-fixture"])
+        self.assertEqual(self.admin.get("/api/admin/users?page_size=1000").status_code, 400)
+        self.assertEqual(self.creator.get("/api/admin/users?page=1").status_code, 403)
+        detail = self.admin.get("/api/admin/users/" + self.user["id"]).json
+        self.assertTrue(detail["last_login_at"])
+        self.assertEqual(detail["sessions"], 1)
+        self.assertNotIn("password_hash", detail)
+
+    def test_account_edits_check_revision_and_operator_and_audit_session_changes(self):
+        member = "/api/admin/users/" + self.user["id"]
+        staff = self.store.control.create_user("staff-operator", PASSWORD, "admin")
+        staff_client = self.login("staff-operator")
+        admin_id = self.admin.get("/api/account/session").json["user"]["id"]
+        self.assertEqual(staff_client.post("/api/admin/users/" + admin_id + "/revoke-sessions", json={}).status_code, 403)
+        self.assertEqual(self.admin.post(member + "/revoke-sessions", json={}).json, {"revoked": 1})
+        self.assertEqual(self.creator.get("/api/jobs").status_code, 401)
+        disabled = self.admin.patch(member, json={"role": "user", "enabled": False, "revision": 0})
+        self.assertEqual(disabled.status_code, 200, disabled.json)
+        self.assertEqual(disabled.json["revision"], 1)
+        self.assertEqual(self.admin.patch(member, json={"role": "user", "enabled": True, "revision": 0}).status_code, 409)
+        self.assertEqual(self.admin.get(member).json["enabled"], 0)
+        events = self.admin.get("/api/admin/operations?kind=accounts&q=" + self.user["id"]).json["items"]
+        self.assertTrue({"user_update", "user_sessions_revoke"} <= {event["action"] for event in events})
+        self.assertEqual(staff_client.patch("/api/admin/users/" + staff["id"],
+                                           json={"role": "admin", "enabled": False}).status_code, 403)
+
+    def test_communication_lists_and_writes_avoid_overwriting_newer_edits(self):
+        notice_id = self.admin.put("/api/admin/notices", json={"title": "新版公告", "body": "详情", "published": False}).json["id"]
+        listing = self.admin.get("/api/admin/notices?status=draft&q=新版").json
+        notice = listing["items"][0]
+        update = {"id": notice_id, "title": "新版公告", "body": "详情", "published": True, "updated_at": notice["updated_at"]}
+        self.assertEqual(self.admin.put("/api/admin/notices", json=update).status_code, 200)
+        self.assertEqual(self.admin.put("/api/admin/notices", json=update).status_code, 409)
+        self.creator.post("/api/feedback", json={"message": "发布验收反馈"})
+        data = self.admin.get("/api/admin/feedback?status=open&q=creator-one").json
+        feedback = data["items"][0]
+        url = "/api/admin/feedback/" + feedback["id"]
+        reply = {"reply": "已处理", "closed": True, "updated_at": feedback["updated_at"]}
+        self.assertEqual(self.admin.patch(url, json=reply).status_code, 200)
+        self.assertEqual(self.admin.patch(url, json=reply).status_code, 409)
+        self.assertEqual(self.admin.get("/api/admin/feedback?status=closed").json["total"], 1)
+
+    def test_audit_cursor_keeps_its_place_when_new_events_arrive(self):
+        for index in range(53):
+            self.store.control.log(self.user["id"], "request", "cursor-" + str(index))
+        first = self.admin.get("/api/admin/operations?q=cursor-&kind=requests").json
+        self.assertEqual(len(first["items"]), 50)
+        self.store.control.log(self.user["id"], "request", "cursor-new")
+        suffix = "&before=" + str(first["next_before"])
+        second = self.admin.get("/api/admin/operations?q=cursor-&kind=requests" + suffix).json
+        self.assertEqual([entry["target"] for entry in second["items"]], ["cursor-2", "cursor-1", "cursor-0"])
+        self.assertIsNone(second["next_before"])
+
     def test_change_password_revokes_other_sessions(self):
         second_session = self.login("creator-one")
         self.assertEqual(self.creator.post("/api/account/password", json={

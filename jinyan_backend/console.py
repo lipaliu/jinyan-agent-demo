@@ -11,7 +11,7 @@ from flask import Blueprint, abort, g, jsonify, request
 from . import links, wallet
 from .toapis import ToApis
 from .billing import Billing
-from .control import safe_user
+from .control import SettingsConflict, record_operation, safe_user
 from .database import DB_FILENAME, SCHEMA_VERSION, check_database
 from .media import DEFAULT_TOS_REGION, TosStorage
 from .seedance import MODELS, Ark, ArkError, create_payload
@@ -111,6 +111,32 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             abort(400, "分页偏移量无效。")
         return offset
 
+    def bounded_number(name, default, minimum, maximum):
+        raw = request.args.get(name)
+        if raw is None:
+            return default
+        if not re.fullmatch(r"[0-9]{1,18}", raw) or not minimum <= int(raw) <= maximum:
+            abort(400, "分页参数无效。")
+        return int(raw)
+
+    def page_of_request():
+        return bounded_number("page", 1, 1, 1000000), bounded_number("page_size", 25, 1, 100)
+
+    def query_filter(limit=120):
+        query = request.args.get("q", "").strip()
+        if len(query) > limit:
+            abort(400, "搜索内容超出允许长度。")
+        return query
+
+    def paginated_records(source, fields, ordering, filters, args):
+        page, size = page_of_request()
+        with store.connection() as db:
+            db.execute("BEGIN")
+            total = db.execute("SELECT count(*) FROM " + source + filters, args).fetchone()[0]
+            items = db.execute("SELECT " + fields + " FROM " + source + filters + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
+                               (*args, size, (page - 1) * size))
+            return jsonify(items=[dict(row) for row in items], total=total, page=page, page_size=size)
+
     @console.get("/api/account/session")
     def account_session():
         return jsonify(enabled=True, user=g.user)
@@ -128,7 +154,6 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         response = jsonify(user=user)
         response.set_cookie(COOKIE, token, max_age=43200, httponly=True, secure=secure_cookie or request.is_secure,
                             samesite="Strict", path="/")
-        control.log(user["id"], "login")
         return response
 
     @console.post("/api/account/logout")
@@ -249,7 +274,34 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.get("/api/admin/users")
     def users():
-        return jsonify(items=[safe_user(row) for row in rows("SELECT * FROM users ORDER BY username")])
+        if not request.args:
+            return jsonify(items=[safe_user(row) for row in rows("SELECT * FROM users ORDER BY username")])
+        role = request.args.get("role", "")
+        account_type = request.args.get("account_type", "")
+        status = request.args.get("status", "")
+        if role not in ("", "user", "admin", "super_admin") or account_type not in ("", "internal", "external") or status not in ("", "enabled", "disabled"):
+            abort(400, "账号筛选条件无效。")
+        page, size = page_of_request()
+        result = control.browse_users(query=query_filter(), role=role, account_type=account_type,
+                                      enabled=None if not status else status == "enabled", offset=(page - 1) * size, limit=size)
+        return jsonify(**result, page=page, page_size=size)
+
+    @console.get("/api/admin/users/<ident>")
+    def account_details(ident):
+        user = control.account_details(ident)
+        if user is None:
+            abort(404, "账号不存在。")
+        return jsonify(user)
+
+    @console.post("/api/admin/users/<ident>/revoke-sessions")
+    def revoke_sessions(ident):
+        try:
+            removed = control.revoke_user_sessions(ident, g.user["id"])
+        except PermissionError as error:
+            abort(403, str(error))
+        if removed is None:
+            abort(404, "账号不存在。")
+        return jsonify(revoked=removed)
 
     @console.get("/api/admin/users/<owner>/provider-assets")
     def provider_asset_grants(owner):
@@ -287,21 +339,24 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         account_type = body.get("account_type", "internal")
         if role != "user" or account_type != "internal":
             require_super_admin()
-        user = control.create_user(body.get("username"), body.get("password"), role, account_type=account_type)
-        audit("user_create", user["id"])
+        try:
+            user = control.create_user(body.get("username"), body.get("password"), role,
+                                       account_type=account_type, actor=g.user["id"])
+        except PermissionError as error:
+            abort(403, str(error))
         return jsonify(user), 201
 
     @console.patch("/api/admin/users/<ident>")
     def update_user(ident):
         body = data()
+        revision = revision_of(body) if "revision" in body else None
         try:
             user = control.set_user(ident, role=body.get("role"), enabled=body.get("enabled"), password=body.get("password"),
-                                    account_type=body.get("account_type"), privileged=bool(g.user["is_super_admin"]))
+                                    account_type=body.get("account_type"), revision=revision, actor=g.user["id"])
         except PermissionError as error:
             abort(403, str(error))
         if not user:
             abort(404, "账号不存在。")
-        audit("user_update", ident)
         return jsonify(user)
 
     @console.get("/api/admin/jobs")
@@ -314,7 +369,9 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
             abort(400, "任务偏移量无效。")
         jobs = store.history(51, offset, states=JOB_GROUPS.get(status, ()),
                              search=request.args.get("q", "")[:160], owner=request.args.get("owner") or None)
-        owners = {row["id"]: row["username"] for row in rows("SELECT id,username FROM users")}
+        ids = tuple({job["owner_id"] for job in jobs[:50] if job["owner_id"]})
+        owners = {row["id"]: row["username"] for row in rows(
+            "SELECT id,username FROM users WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids)}
         return jsonify(items=[{**view_job(job), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
                        next_offset=offset + 50 if len(jobs) > 50 else None)
 
@@ -491,16 +548,31 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.get("/api/admin/notices")
     def all_notices():
-        return jsonify(items=rows("SELECT * FROM notices ORDER BY updated_at DESC LIMIT 100"))
+        query, status = query_filter(), request.args.get("status", "")
+        if status not in ("", "published", "draft"):
+            abort(400, "公告状态无效。")
+        where = " WHERE (?='' OR instr(lower(title),lower(?))>0 OR instr(lower(body),lower(?))>0)"
+        args = [query] * 3
+        if status:
+            where += " AND published=?"
+            args.append(status == "published")
+        return paginated_records("notices", "*", "updated_at DESC,id", where, args)
 
     @console.put("/api/admin/notices")
     def save_notice():
         body = data()
         ident = item_id(body)
         values = (ident, field(body, "title", 80), field(body, "body", 3000), flag(body, "published"), time.time())
-        write("""INSERT INTO notices VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
-                  body=excluded.body,published=excluded.published,updated_at=excluded.updated_at""", values)
-        audit("notice_save", ident)
+        with store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            seen = body.get("updated_at")
+            if seen is not None:
+                row = db.execute("SELECT updated_at FROM notices WHERE id=?", (ident,)).fetchone()
+                if row is None or row[0] != seen:
+                    raise SettingsConflict("这条公告刚被修改，请刷新后重新编辑。")
+            db.execute("""INSERT INTO notices VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                          body=excluded.body,published=excluded.published,updated_at=excluded.updated_at""", values)
+            record_operation(db, g.user["id"], "notice_save", ident, json.dumps({"published": values[3]}))
         return jsonify(id=ident)
 
     @console.get("/api/feedback")
@@ -524,28 +596,43 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.get("/api/admin/feedback")
     def all_feedback():
-        return jsonify(items=rows("SELECT feedback.*,users.username FROM feedback JOIN users ON users.id=owner_id "
-                                  "ORDER BY updated_at DESC LIMIT 100"))
+        query, status = query_filter(), request.args.get("status", "")
+        if status not in ("", "open", "closed"):
+            abort(400, "反馈状态无效。")
+        where = """ WHERE (?='' OR instr(lower(users.username),lower(?))>0 OR instr(lower(feedback.message),lower(?))>0
+                    OR feedback.job_id=? OR feedback.request_id=?)"""
+        args = [query] * 5
+        if status:
+            where += " AND feedback.state=?"
+            args.append(status)
+        return paginated_records("feedback JOIN users ON users.id=feedback.owner_id", "feedback.*,users.username",
+                                 "feedback.updated_at DESC,feedback.id", where, args)
 
     @console.patch("/api/admin/feedback/<ident>")
     def reply(ident):
         body = data()
         state = "closed" if flag(body, "closed") else "open"
-        if not write("UPDATE feedback SET reply=?,state=?,updated_at=? WHERE id=?",
-                     (field(body, "reply", 2000, required=False), state, time.time(), ident)):
-            abort(404)
-        audit("feedback_reply", ident)
+        reply_text = field(body, "reply", 2000, required=False)
+        with store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT updated_at FROM feedback WHERE id=?", (ident,)).fetchone()
+            if row is None:
+                abort(404, "反馈不存在。")
+            if "updated_at" in body and body["updated_at"] != row[0]:
+                raise SettingsConflict("这条反馈刚被修改，请刷新后重新处理。")
+            db.execute("UPDATE feedback SET reply=?,state=?,updated_at=? WHERE id=?", (reply_text, state, time.time(), ident))
+            record_operation(db, g.user["id"], "feedback_reply", ident, json.dumps({"state": state}))
         return jsonify(ok=True)
 
     @console.get("/api/admin/operations")
     def operations():
-        target = request.args.get("q", "")[:120]
+        target = query_filter()
         kind = request.args.get("kind", "")
         categories = {
-            "": (), "requests": ("request",), "accounts": ("login", "user_create", "user_update", "password_change"),
+            "": (), "requests": ("request",), "accounts": ("login", "user_create", "user_update", "password_change", "user_sessions_revoke", "provider_asset_grant"),
             "settings": ("settings", "connection_save", "connection_test", "scene_visibility", "template_save"),
             "billing": ("points_adjustment", "provider_cost", "model_point_rate", "point_package", "point_order_paid"),
-            "tasks": ("admin_job_access", "link_resolved", "job_close_no_delivery"),
+            "tasks": ("admin_job_access", "admin_scene_access", "link_resolved", "job_close_no_delivery"),
             "communications": ("notice_save", "feedback_reply"),
         }
         if kind not in categories:
@@ -553,13 +640,18 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         actions = categories[kind]
         sql_filter = " AND action IN (" + ",".join("?" for _ in actions) + ")" if actions else ""
         offset = offset_of_request()
+        before = bounded_number("before", None, 1, 2**63 - 1)
+        if before is not None:
+            sql_filter += " AND operations.id<?"
+        needle = target.lower()
         result = rows(
             "SELECT operations.*,users.username FROM operations LEFT JOIN users ON users.id=actor "
-            "WHERE (?='' OR instr(target,?)>0 OR instr(action,?)>0 OR instr(COALESCE(users.username,''),?)>0)"
+            "WHERE (?='' OR instr(lower(target),?)>0 OR instr(lower(action),?)>0 OR instr(lower(COALESCE(users.username,'')),?)>0 OR operations.actor=?)"
             + sql_filter + " ORDER BY operations.id DESC LIMIT 51 OFFSET ?",
-            (target, target, target, target, *actions, offset),
+            (needle, needle, needle, needle, needle, *actions, *((before,) if before is not None else ()), offset),
         )
-        return jsonify(items=result[:50], next_offset=offset + 50 if len(result) > 50 else None)
+        return jsonify(items=result[:50], next_offset=offset + 50 if len(result) > 50 else None,
+                       next_before=result[49]["id"] if len(result) > 50 else None)
 
     @console.get("/api/admin/assets")
     def assets():

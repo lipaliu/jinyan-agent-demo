@@ -25,6 +25,13 @@
     </aside>
     <div class="console-main">
   <header id="login-brand" class="top"><a class="brand" href="/">金颜 <span>Agent</span></a></header>
+  <header id="workspace-topbar" class="workspace-topbar" hidden>
+    <div class="workspace-location">
+      <button id="workspace-nav-toggle" type="button" aria-expanded="false" aria-controls="console-sidebar">菜单</button>
+      <a href="/">工作台</a><span aria-hidden="true">/</span><strong id="workspace-location"></strong>
+    </div>
+    <a id="workspace-user" class="user-chip" href="/account"></a>
+  </header>
   <main>
     <section id="login-page" class="login card" hidden>
       <h1>登录金颜</h1>
@@ -76,7 +83,10 @@
       </div>
     </section>
     <section id="admin-page" hidden>
-      <h1 id="admin-title">后台配置</h1>
+      <div class="page-heading">
+        <h1 id="admin-title">后台配置</h1>
+        <p id="admin-subtitle"></p>
+      </div>
       <nav id="admin-nav" class="tabs" aria-label="管理分区">
         <button type="button" data-tab="overview">运行总览</button>
         <button type="button" data-tab="settings">生成配置</button>
