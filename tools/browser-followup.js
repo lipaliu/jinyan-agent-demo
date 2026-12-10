@@ -1,0 +1,73 @@
+async (page) => {
+  const origin = new URL(page.url()).origin;
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const passed = [];
+  const verify = (value, message) => { if (!value) throw new Error(message); };
+  await page.goto(origin + '/history');
+  await page.getByText('图片任务历史', { exact: true }).click();
+  await page.locator('#imageHistoryOperation').selectOption('flat-lay');
+  const history = page.locator('#imageHistoryItems');
+  await history.getByRole('link', { name: '下载图片' }).first().waitFor();
+  const image = history.getByRole('img').first();
+  await image.evaluate(element => element.decode());
+  passed.push('image-history');
+  await page.locator('#imageHistory').getByText('图片任务历史', { exact: true }).click();
+  const item = page.locator('#runsStrip article').filter({ has: page.getByText('预览成片', { exact: true }) }).first();
+  await item.getByText('预览成片', { exact: true }).click();
+  const video = item.locator('video');
+  await video.evaluate(element => new Promise(resolve => {
+    if (element.getAttribute('src')) return resolve();
+    new MutationObserver((_, observer) => { observer.disconnect(); resolve(); }).observe(element, { attributes: true, attributeFilter: ['src'] });
+  }));
+  await video.evaluate(element => element.dispatchEvent(new Event('error')));
+  await item.getByRole('button', { name: '生成兼容预览' }).click();
+  await page.waitForFunction(() => document.querySelector('#runsStrip video')?.src.endsWith('/preview/video'));
+  verify((await page.request.get(new URL(await video.getAttribute('src'), origin).href, { headers: { Range: 'bytes=0-255' } })).status() === 206,
+    '兼容预览缺少 Range 服务');
+  await item.getByText('预览成片', { exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('#runsStrip video')?.getAttribute('src'));
+  const refresh = page.waitForResponse(response => response.url().includes('/preview?compat=1')
+    && response.request().method() === 'POST');
+  await item.getByText('预览成片', { exact: true }).click();
+  verify((await refresh).ok(), '重新打开时未向服务端验证预览');
+  passed.push('compatible-preview');
+  await item.getByText('任务详情', { exact: true }).click();
+  const original = await item.locator('.run-heading strong').textContent();
+  await page.evaluate(() => { window.confirm = () => true; });
+  await item.getByRole('button', { name: '载入原参数编辑' }).click();
+  await page.waitForURL(origin + '/');
+  await page.waitForFunction(label => document.getElementById('jobTitle').value === label, original);
+  await page.locator('#jobTitle').fill(original + ' · 编辑');
+  await page.locator('#historyText summary').click();
+  await page.locator('#historyText [name=garment]').fill('验收编辑穿搭');
+  passed.push('editable-history');
+  const sample = await page.request.get(origin + '/_fixture/reference.mp4');
+  await page.locator('#videoFileInput').setInputFiles({ name: '可取消参考.mp4', mimeType: 'video/mp4', buffer: await sample.body() });
+  let entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  let release;
+  const paused = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/assets', async route => {
+    entered();
+    await paused;
+    await route.abort().catch(() => {});
+  });
+  await page.locator('#submitBtn').click();
+  await waiting;
+  await page.getByRole('button', { name: '取消素材上传' }).click();
+  release();
+  await page.getByText('已取消素材上传。', { exact: true }).waitFor();
+  await page.unroute('**/api/assets');
+  passed.push('cancel-upload');
+  await page.goto(origin + '/admin/billing');
+  await page.getByText('超时积分预留', { exact: true }).first().waitFor();
+  await page.getByRole('button', { name: '超时积分预留', exact: true }).click();
+  await page.getByText('当前无超过 6 小时的待核对积分预留。', { exact: true }).waitFor();
+  await page.goto(origin + '/admin/billing#pricing');
+  await page.getByText('模型积分定价', { exact: true }).waitFor();
+  await page.getByText('4K 每秒积分', { exact: true }).first().waitFor();
+  passed.push('billing-ui');
+  verify(errors.length === 0, errors.join('; '));
+  return { passed };
+}

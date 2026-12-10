@@ -18,53 +18,16 @@ export function computeIsoMeasurements(body) {
   };
 }
 
-// 生成 PoseAtlas 卡片用的轻量骨骼缩略图 SVG
-export function renderMiniPoseSvg(pose) {
-  const tilt = pose.torsoTilt * 22;
-  const hipX = 32 + pose.hipShift * 14;
-  const neck = { x: 32 + tilt * 0.8, y: 16 };
-  const waist = { x: 32 + tilt * 0.25 + pose.hipShift * 4, y: 34 };
-  const pelvis = { x: hipX, y: 44 };
-
-  const lSh = { x: neck.x - 10, y: 19 };
-  const rSh = { x: neck.x + 10, y: 19 };
-  const lEl = { x: lSh.x - 4 + pose.leftArm[0] * 12, y: lSh.y + 13 - Math.abs(pose.leftArm[1]) * 4 };
-  const lHa = { x: lEl.x - 2 + pose.leftArm[0] * 8, y: lEl.y + 12 - pose.leftArm[1] * 14 };
-  const rEl = { x: rSh.x + 4 + pose.rightArm[0] * 11, y: rSh.y + 13 - Math.abs(pose.rightArm[1]) * 5 };
-  const rHa = { x: rEl.x + 2 + pose.rightArm[0] * 5, y: rEl.y + 12 - pose.rightArm[1] * 18 };
-
-  const lHip = { x: pelvis.x - 6, y: 45 };
-  const rHip = { x: pelvis.x + 6, y: 45 };
-  const lKn = { x: lHip.x + pose.leftLeg[0] * 12, y: 60 - pose.leftLeg[1] * 7 };
-  const lAn = { x: lKn.x + pose.leftLeg[0] * 6, y: 74 - pose.leftLeg[1] * 5 };
-  const rKn = { x: rHip.x + pose.rightLeg[0] * 12, y: 60 - pose.rightLeg[1] * 7 };
-  const rAn = { x: rKn.x + pose.rightLeg[0] * 6, y: 74 - pose.rightLeg[1] * 5 };
-
-  const line = (a, b, c = '#7cc4fa') =>
-    `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${c}" stroke-width="2.2" stroke-linecap="round"/>`;
-  const dot = (p, r = 2.1, c = '#d4af7a') =>
-    `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${c}"/>`;
-
-  return `
-    <svg viewBox="0 0 64 80" width="44" height="56" aria-hidden="true">
-      <circle cx="${neck.x.toFixed(1)}" cy="8.5" r="4.5" fill="rgba(255,255,255,0.16)" stroke="rgba(255,255,255,0.4)" stroke-width="1"/>
-      ${line(lSh, rSh, '#d4af7a')}
-      ${line(neck, waist, '#d4af7a')}
-      ${line(waist, pelvis, '#d4af7a')}
-      ${line(lHip, rHip, '#d4af7a')}
-      ${line(lSh, lEl)}${line(lEl, lHa)}
-      ${line(rSh, rEl)}${line(rEl, rHa)}
-      ${line(lHip, lKn)}${line(lKn, lAn)}
-      ${line(rHip, rKn)}${line(rKn, rAn)}
-      ${dot(lSh)}${dot(rSh)}${dot(waist)}${dot(lEl, 1.8)}${dot(rEl, 1.8)}${dot(lKn, 1.8)}${dot(rKn, 1.8)}
-    </svg>
-  `;
-}
+export { renderMiniPoseSvg } from "./pose-sketch.js";
 
 export class ParametricMannequinRenderer {
-  constructor(canvas, onTimelineUpdate = null) {
+  constructor(canvas, onTimelineUpdate = null, { manual = false } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    this.manual = manual;
+    this.visible = false;
+    this.frame = null;
+    this.settlingFrames = 0;
     this.onTimelineUpdate = onTimelineUpdate;
     this.yaw = -0.25;
     this.targetYaw = -0.25;
@@ -111,8 +74,17 @@ export class ParametricMannequinRenderer {
       name: 'Prada 修身双板雪服'
     };
 
-    this.bindEvents();
-    this.startLoop();
+    if (!manual) {
+      this.bindEvents();
+      new IntersectionObserver(([entry]) => {
+        this.visible = entry.isIntersecting;
+        if (this.visible) this.invalidate();
+      }).observe(canvas);
+      new ResizeObserver(() => this.invalidate()).observe(canvas);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) this.invalidate();
+      });
+    }
   }
 
   bindEvents() {
@@ -126,14 +98,16 @@ export class ParametricMannequinRenderer {
       const dx = e.clientX - this.lastX;
       this.lastX = e.clientX;
       this.targetYaw += dx * 0.012;
+      this.invalidate();
     });
-    this.canvas.addEventListener('pointerup', () => {
+    this.canvas.addEventListener('lostpointercapture', () => {
       this.dragging = false;
     });
   }
 
   setBody(body) {
     this.targetBody = { ...this.targetBody, ...body };
+    this.invalidate();
   }
 
   clonePose(poseObj) {
@@ -151,6 +125,7 @@ export class ParametricMannequinRenderer {
     if (this.motionMode === 'static' && !this.dragging) {
       this.targetYaw = poseObj.yawOffset ?? -0.25;
     }
+    this.invalidate();
   }
 
   setMotionMode(mode) {
@@ -162,15 +137,18 @@ export class ParametricMannequinRenderer {
     } else {
       this.isPlaying = false;
     }
+    this.invalidate();
   }
 
   setDynamicKeyframes(startPoseObj, endPoseObj) {
     this.startPose = this.clonePose(startPoseObj);
     this.endPose = this.clonePose(endPoseObj);
+    this.invalidate();
   }
 
   setPlaying(playing) {
     this.isPlaying = playing;
+    this.invalidate();
   }
 
   setSpeed(speed) {
@@ -179,22 +157,27 @@ export class ParametricMannequinRenderer {
 
   setTimelineProgress(t) {
     this.timelineT = Math.max(0, Math.min(1, t));
+    this.invalidate();
   }
 
   setGarment(garment) {
     this.garment = garment;
+    this.invalidate();
   }
 
   setMode(mode) {
     this.mode = mode;
+    this.invalidate();
   }
 
   setHeadless(headless) {
     this.headless = headless;
+    this.invalidate();
   }
 
   setCameraPreset(angleRad) {
     this.targetYaw = angleRad;
+    this.invalidate();
   }
 
   lerp(a, b, t) {
@@ -225,29 +208,8 @@ export class ParametricMannequinRenderer {
         }
       }
 
-      const e = this.easeInOutCubic(this.timelineT);
-      const breath = Math.sin(now * 0.003) * 0.015;
-      this.targetPose = {
-        torsoTilt: this.lerp(this.startPose.torsoTilt, this.endPose.torsoTilt, e) + breath,
-        hipShift: this.lerp(this.startPose.hipShift, this.endPose.hipShift, e),
-        leftArm: [
-          this.lerp(this.startPose.leftArm[0], this.endPose.leftArm[0], e),
-          this.lerp(this.startPose.leftArm[1], this.endPose.leftArm[1], e)
-        ],
-        rightArm: [
-          this.lerp(this.startPose.rightArm[0], this.endPose.rightArm[0], e),
-          this.lerp(this.startPose.rightArm[1], this.endPose.rightArm[1], e)
-        ],
-        leftLeg: [
-          this.lerp(this.startPose.leftLeg[0], this.endPose.leftLeg[0], e),
-          this.lerp(this.startPose.leftLeg[1], this.endPose.leftLeg[1], e)
-        ],
-        rightLeg: [
-          this.lerp(this.startPose.rightLeg[0], this.endPose.rightLeg[0], e),
-          this.lerp(this.startPose.rightLeg[1], this.endPose.rightLeg[1], e)
-        ],
-        yawOffset: this.lerp(this.startPose.yawOffset ?? 0, this.endPose.yawOffset ?? 0, e)
-      };
+      this.targetPose = this.poseAt(this.timelineT);
+      if (this.isPlaying) this.targetPose.torsoTilt += Math.sin(now * 0.003) * 0.015;
 
       if (!this.dragging) {
         this.targetYaw = this.targetPose.yawOffset;
@@ -267,6 +229,26 @@ export class ParametricMannequinRenderer {
       this.currentPose.leftLeg[i] = this.lerp(this.currentPose.leftLeg[i], this.targetPose.leftLeg[i], t);
       this.currentPose.rightLeg[i] = this.lerp(this.currentPose.rightLeg[i], this.targetPose.rightLeg[i], t);
     }
+  }
+
+  poseAt(progress) {
+    const { startPose: start, endPose: end } = this;
+    const t = this.easeInOutCubic(progress);
+    const limb = (key) => start[key].map((value, index) => this.lerp(value, end[key][index], t));
+    return {
+      torsoTilt: this.lerp(start.torsoTilt, end.torsoTilt, t),
+      hipShift: this.lerp(start.hipShift, end.hipShift, t),
+      leftArm: limb('leftArm'), rightArm: limb('rightArm'),
+      leftLeg: limb('leftLeg'), rightLeg: limb('rightLeg'),
+      yawOffset: this.lerp(start.yawOffset ?? 0, end.yawOffset ?? 0, t),
+    };
+  }
+
+  renderExportFrame(progress) {
+    this.currentBody = { ...this.targetBody };
+    this.currentPose = this.poseAt(progress);
+    this.yaw = this.currentPose.yawOffset;
+    this.render(true);
   }
 
   project(x, y, z, cx, cy, scale) {
@@ -334,8 +316,8 @@ export class ParametricMannequinRenderer {
     }
   }
 
-  render() {
-    const dpr = window.devicePixelRatio || 1;
+  render(exportFrame = false) {
+    const dpr = exportFrame ? 1 : window.devicePixelRatio || 1;
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(80, Math.floor(rect.width || this.canvas.width || 120));
     const h = Math.max(120, Math.floor(rect.height || this.canvas.height || 160));
@@ -349,6 +331,10 @@ export class ParametricMannequinRenderer {
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
+    if (exportFrame) {
+      ctx.fillStyle = '#20242c';
+      ctx.fillRect(0, 0, w, h);
+    }
 
     const b = this.currentBody;
     const p = this.currentPose;
@@ -631,7 +617,7 @@ export class ParametricMannequinRenderer {
     }
 
     // Bottom drag hint (only when wide enough)
-    if (w >= 165) {
+    if (!exportFrame && w >= 165) {
       ctx.font = '10px -apple-system, sans-serif';
       ctx.fillStyle = 'rgba(81, 67, 94, 0.55)';
       ctx.fillText('拖拽 360° 旋转预览', 12, h - 10);
@@ -640,12 +626,21 @@ export class ParametricMannequinRenderer {
     ctx.restore();
   }
 
-  startLoop() {
+  invalidate() {
+    if (this.manual) return;
+    this.settlingFrames = 36;
+    if (!this.visible || document.hidden || this.frame !== null) return;
+    this.lastFrameTime = performance.now();
     const tick = (now) => {
+      this.frame = null;
+      if (!this.visible || document.hidden) return;
       this.stepInterpolation(now);
       this.render();
-      requestAnimationFrame(tick);
+      this.settlingFrames = Math.max(0, this.settlingFrames - 1);
+      if (this.settlingFrames || (this.motionMode === 'dynamic' && this.isPlaying)) {
+        this.frame = requestAnimationFrame(tick);
+      }
     };
-    requestAnimationFrame(tick);
+    this.frame = requestAnimationFrame(tick);
   }
 }

@@ -4,86 +4,134 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>金颜 · 爆款颜值视频复刻工作台</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/console.css" />
+  <link rel="stylesheet" href="/management-nav.css" />
 </head>
 <body>
   <div class="shell">
-    <!-- Mira Left Sidebar -->
-    <aside class="sidebar">
+    <aside class="sidebar workspace-sidebar" id="creative-sidebar" aria-label="工作台导航">
       <div>
-        <a class="brand" href="#">
+        <a class="brand" href="/" data-route>
           <span class="brand-icon">金</span>
           <strong>金颜</strong>
         </a>
         <p class="nav-label">工作空间</p>
         <nav class="nav">
-          <a href="#" class="active"><span>＋</span>爆款复刻</a>
-          <a href="#"><span>▤</span>爆款库</a>
-          <a href="#"><span>◷</span>任务记录</a>
-          <a href="#"><span>♙</span>我的人物</a>
-          <a href="#"><span>▦</span>场景库</a>
+          <a href="/" data-route><span aria-hidden="true">＋</span>爆款复刻</a>
+          <a href="/trending" data-route><span aria-hidden="true">▤</span>爆款库</a>
+          <a href="/history" data-route><span aria-hidden="true">◷</span>创作记录</a>
+          <a href="/atlas" data-route data-asset-group><span aria-hidden="true">▦</span>资产与主体</a>
+          <div class="asset-navigation" aria-label="资产与主体" hidden>
+            <a href="/atlas" data-route>参考图库</a>
+            <a href="/people" data-route>我的人物</a>
+            <a href="/scenes" data-route>场景库</a>
+          </div>
         </nav>
       </div>
-      <div class="sidebar-foot">金颜 Agent · by mira</div>
+      <div class="management-dock" id="managedNav" hidden></div>
+      <div class="sidebar-foot" id="demoFooter">金颜 Agent</div>
     </aside>
 
+    <button type="button" class="sidebar-backdrop" aria-label="关闭导航" hidden></button>
     <!-- Main Workspace -->
     <div class="main-col">
       <header class="header">
         <div class="header-left">
-          <p>「复刻爆款颜值视频，让人人都能拍出颜值大片」</p>
-          <span>爆款复刻</span>
+          <button type="button" id="creative-menu" class="btn-secondary" aria-expanded="false" aria-controls="creative-sidebar">菜单</button>
+          <span id="viewTitle">爆款复刻</span>
         </div>
-        <a class="header-right" href="#runsStrip">任务记录 (<span id="runCount">0</span>)</a>
+        <a class="header-right" href="/history" data-route>创作记录</a>
       </header>
 
       <main class="content">
+        <section id="workView" data-view="/" tabindex="-1" aria-label="爆款复刻" hidden>
         <div class="intro">
-          <p class="eyebrow">JINYAN AGENT / BY MIRA</p>
-          <h1>复刻爆款颜值，人人都能拍大片。</h1>
-          <p>选一条心仪的爆款颜值视频，一键替换你的脸、身材、穿搭与场景，轻松拍出同款氛围感大片。</p>
+          <h1>爆款复刻</h1>
+          <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
+        </div>
+        <div class="draft-status">
+          <span id="draftStatus" role="status"></span>
+          <button type="button" id="keepDraft" class="link-btn" hidden>保存本页草稿</button>
+          <button type="button" id="loadDraft" class="link-btn" hidden>载入另一页草稿</button>
+          <button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button>
+        </div>
+        <p id="draftIssues" class="field-hint warn" role="status" hidden></p>
+        <details id="historyText" class="workspace-note" hidden>
+          <summary>原任务描述</summary>
+          <div class="workspace-toolbar">
+            <label>穿搭 <input class="input" name="garment" maxlength="65"></label>
+            <label>人物 <input class="input" name="character" maxlength="65"></label>
+            <label>场景 <input class="input" name="scene" maxlength="65"></label>
+            <label>姿势 <input class="input" name="pose" maxlength="90"></label>
+            <label>动作细节 <textarea class="input" name="pose_guidance" maxlength="320"></textarea></label>
+          </div>
+          <button class="link-btn" id="clearHistoryText" type="button">使用当前面板的描述</button>
+        </details>
+        <div id="appliedTemplate" class="workspace-note" hidden>
+          <span id="appliedTemplateName"></span>
+          <button type="button" class="link-btn" id="clearTemplate">清除模板</button>
         </div>
 
         <!-- 3 Required Cards (Mira Native) -->
         <section class="asset-grid">
-          <!-- 01 参考视频 -->
-          <article class="asset-entry">
+          <!-- 参考视频 -->
+          <article class="asset-entry" id="videoField">
             <div class="asset-heading">
-              <span class="num">01</span>
               <h3>爆款参考视频</h3>
               <small>必填 · 复刻运镜与氛围</small>
             </div>
 
-            <label class="asset-picker" id="videoPicker">
+            <label class="asset-picker" id="videoPicker" role="button" tabindex="0" aria-describedby="videoSourceHint">
               <div class="asset-empty" id="videoEmpty">
                 <b>＋</b>
                 <strong>上传参考视频</strong>
-                <small>或下方粘贴小红书 / 抖音链接</small>
+                <small id="videoSourceHint">支持 MP4 / MOV，或使用下方的文件直链</small>
               </div>
               <div id="videoFilled" style="display:none;width:100%;text-align:left;">
                 <div class="breakdown-title">
                   <span id="videoTitle">二世谷雪夜氛围感·一镜到底</span>
                   <span class="tag" id="videoTypeTag">单人氛围感</span>
                 </div>
-                <p class="field-hint" id="videoMeta">12 秒 · 小红书链接已解析</p>
+                <p class="field-hint" id="videoMeta"></p>
               </div>
-              <input type="file" id="videoFileInput" accept="video/*" hidden />
+              <input type="file" id="videoFileInput" accept=".mp4,.mov,video/mp4,video/quicktime" hidden />
             </label>
 
+            <video class="reference-preview" id="referencePreview" controls playsinline preload="metadata" hidden></video>
             <div class="inline-url-box">
-              <input type="text" class="input" id="videoUrlInput" placeholder="粘贴小红书 / 抖音链接或分享文案" />
-              <button type="button" class="btn-secondary" id="importUrlBtn">导入</button>
+              <input type="text" class="input" id="videoUrlInput" aria-label="分享文案、视频直链或素材 ID" placeholder="抖音、小红书、快手分享文案 / 视频直链 / 素材 ID" maxlength="3000" />
+              <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
+            </div>
+            <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
+            <button class="link-btn" id="checkVideoReference" type="button">预检视频直链</button>
+            <p class="field-hint" id="videoPreflight" role="status"></p>
+            <p class="field-hint warn" id="videoValidation" hidden></p>
+            <a class="link-btn" id="videoConnectionLink" href="/admin/settings#routing" hidden>查看视频渠道配置</a>
+            <div class="white-model-controls">
+              <button type="button" class="btn-secondary" id="submitWhiteModel">转白模</button>
+              <span class="field-hint" id="whiteModelAvailability" hidden></span>
+              <a class="link-btn" id="whiteModelConfig" href="/admin/settings#overview" hidden>查看配置</a>
+              <a class="link-btn" href="/history" data-route id="whiteModelHistory" hidden>查看白模任务</a>
+              <p class="field-hint" id="whiteModelStatus" role="status" hidden></p>
+              <div id="whiteModelResult" hidden>
+                <video id="whiteModelPreview" class="reference-preview" controls playsinline preload="metadata"></video>
+                <a class="link-btn" id="downloadWhiteModel">下载白模 MP4</a>
+                <button type="button" class="btn-secondary" id="useWhiteModel">用作参考视频</button>
+              </div>
             </div>
 
             <div class="asset-footer">
-              <span>示例快速填入：</span>
+              <span>示例</span>
               <div>
                 <button type="button" class="link-btn" id="demoAtmosBtn">氛围感</button>
                 <button type="button" class="link-btn" id="demoTransBtn">转场变装</button>
+                <button type="button" class="link-btn" id="replaceVideo" hidden>更换视频</button>
+                <button type="button" class="link-btn" id="clearVideo" hidden>移除视频</button>
               </div>
             </div>
             <p class="field-hint warn" id="transitionHint" style="display:none;">
-              检测到转场/变装镜头，提交时将自动按转场帧拆段生成。
+              转场或变装的节奏由 Seedance 参考视频生成。
             </p>
           </article>
 
@@ -92,30 +140,35 @@
             <div class="asset-heading">
               <span class="num">02</span>
               <h3>穿搭与身材</h3>
-              <small>必填 · 自动拆成搭配图</small>
+              <small>穿搭描述或参考图</small>
             </div>
 
             <label class="asset-picker filled" id="clothingPicker">
               <div class="breakdown-box">
                 <div class="breakdown-title">
                   <span id="garmentTitle">修身双板滑雪穿搭组</span>
-                  <span class="tag">已自动拆搭配图</span>
+                  <span class="tag" id="garmentSource">示例描述</span>
                 </div>
                 <div class="breakdown-chips" id="garmentParts"></div>
-                <p class="field-hint" style="margin-top:8px;">不限品牌 · 上传任意穿搭图，自动去头/去长发遮挡拆成平铺搭配图</p>
+                <p class="field-hint" style="margin-top:8px;">可上传不含真人面部的 PNG、JPEG 或 WebP 穿搭图。</p>
               </div>
+              <img class="selected-atlas-thumb" id="garmentAtlasThumb" alt="已选衣装" hidden />
               <input type="file" id="garmentFileInput" accept="image/*" hidden />
             </label>
 
             <div class="asset-footer">
-              <span>点击卡片上传新穿搭图</span>
+              <a class="link-btn" href="/atlas?kind=costume" data-route>从衣装图鉴选图</a>
               <button type="button" class="link-btn" id="cycleGarmentBtn">切换示例穿搭</button>
+            </div>
+            <div class="asset-footer" id="garmentEditButtons" hidden>
+              <button type="button" class="btn-secondary" data-image-edit="flat-lay">生成穿搭平铺图</button>
+              <button type="button" class="btn-secondary" data-image-edit="try-on">按体型试衣</button>
             </div>
 
             <!-- Compact Collapsible Body Drawer (Optional) -->
             <details class="mira-details body-mini-drawer" id="bodyDrawer">
               <summary>
-                <span>身材设置（合衣用）</span>
+                <span>身材设置</span>
                 <span class="summary-state" id="bodySummaryText">默认 · 沙漏 168cm / 49kg</span>
               </summary>
               <div class="details-body">
@@ -124,13 +177,32 @@
                   <div>
                     <div class="preset-pills" id="bodyPresetPills"></div>
                     <div class="mini-slider">
-                      <label>身高 <strong id="lblHeight">168 cm</strong></label>
-                      <input type="range" id="slHeight" min="150" max="182" value="168" />
+                      <label for="slHeight">身高 <strong data-body-value="height">168 cm</strong></label>
+                      <input type="range" id="slHeight" data-body-field="height" min="150" max="182" value="168" />
                     </div>
                     <div class="mini-slider" style="margin-bottom:0;">
-                      <label>体重 <strong id="lblWeight">49 kg</strong></label>
-                      <input type="range" id="slWeight" min="38" max="68" value="49" />
+                      <label for="slWeight">体重 <strong data-body-value="weight">49 kg</strong></label>
+                      <input type="range" id="slWeight" data-body-field="weight" min="38" max="68" value="49" />
                     </div>
+                  </div>
+                </div>
+                <p class="field-hint body-shape-hint" id="bodyShapeHint">轮廓用 0–100 的相对值表示。</p>
+                <div class="body-shape-controls" aria-label="体型轮廓">
+                  <div class="mini-slider">
+                    <label for="slShoulder">肩宽 <strong data-body-value="shoulder">48</strong></label>
+                    <input type="range" id="slShoulder" data-body-field="shoulder" aria-describedby="bodyShapeHint" min="0" max="100" value="48" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slBust">胸部 <strong data-body-value="bust">78</strong></label>
+                    <input type="range" id="slBust" data-body-field="bust" aria-describedby="bodyShapeHint" min="0" max="100" value="78" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slWaist">腰部 <strong data-body-value="waist">24</strong></label>
+                    <input type="range" id="slWaist" data-body-field="waist" aria-describedby="bodyShapeHint" min="0" max="100" value="24" />
+                  </div>
+                  <div class="mini-slider">
+                    <label for="slHip">臀部 <strong data-body-value="hip">80</strong></label>
+                    <input type="range" id="slHip" data-body-field="hip" aria-describedby="bodyShapeHint" min="0" max="100" value="80" />
                   </div>
                 </div>
               </div>
@@ -142,32 +214,46 @@
             <div class="asset-heading">
               <span class="num">03</span>
               <h3>人物颜值</h3>
-              <small>必填 · 三视图锁脸 ✓</small>
+              <small>人物风格、图鉴或授权素材</small>
             </div>
 
             <div class="asset-picker filled" id="personPicker">
               <div class="breakdown-box">
                 <div class="breakdown-title">
                   <span id="charTitle">金颜 · 齐刘海温柔纯欲</span>
-                  <span class="tag">三视图已就绪</span>
+                  <span class="tag" id="charSource">人物描述</span>
                 </div>
-                <div class="breakdown-chips">
-                  <span class="part-chip">正面特写</span>
-                  <span class="part-chip">45° 侧颜</span>
-                  <span class="part-chip">后脑发际</span>
-                </div>
-                <p class="field-hint" id="charDesc" style="margin-top:8px;">高可得性温柔纯欲风，锁定资产发型防漂移。</p>
+                <p class="field-hint" id="charDesc" style="margin-top:8px;"></p>
               </div>
+              <img class="selected-atlas-thumb" id="portraitAtlasThumb" alt="已选虚构人像" hidden />
             </div>
 
-            <select class="select" id="charSelect" aria-label="从人物库选择"></select>
+            <select class="select" id="charSelect" aria-label="选择人物风格"></select>
+            <input class="input character-asset" id="atlasCharacterDescription" aria-label="图鉴人物描述" placeholder="填写发型和人物外观" maxlength="65" hidden />
+            <details class="mira-details character-asset" id="characterAssets">
+              <summary><span>指定同一人物</span><span class="summary-state" id="characterAssetCount">可选</span></summary>
+              <div class="details-body portrait-fields">
+                <label>主要视角<input class="input" id="characterAssetInput" maxlength="130" placeholder="方舟可信或已授权的人像素材 ID" /></label>
+                <label>侧面 <span class="field-hint">可选</span><input class="input" id="characterSideInput" maxlength="130" placeholder="同一人的侧面素材 ID" /></label>
+                <label>斜侧 <span class="field-hint">可选</span><input class="input" id="characterThreeQuarterInput" maxlength="130" placeholder="同一人的斜侧素材 ID" /></label>
+                <p class="field-hint">优先填正面。方舟会用这些素材参考同一人的外观。</p>
+              </div>
+            </details>
+            <div id="relayCharacter" hidden>
+              <input class="input character-asset" id="relayCharacterUrl" aria-label="授权人物图片直链" placeholder="可选 · 授权人物图片 HTTPS 直链" />
+              <input class="input character-asset" id="relayCharacterGroup" aria-label="ToAPIs 真人认证组 ID" placeholder="ToAPIs 真人认证组 ID" />
+            </div>
 
             <div class="asset-footer">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input type="checkbox" id="chkLockHair" checked />
-                锁定资产发型
+                保持发型一致
               </label>
-              <button type="button" class="link-btn">管理人物库 ↗</button>
+              <a class="link-btn" id="characterGuide" href="https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh" target="_blank" rel="noopener">素材授权说明</a>
+            </div>
+            <div class="asset-footer">
+              <a class="link-btn" href="/atlas?kind=portrait" data-route>从人像图鉴选风格</a>
+              <button type="button" class="link-btn" id="clearAtlasPortrait" hidden>移除图鉴人像</button>
             </div>
           </article>
         </section>
@@ -186,22 +272,26 @@
                   <input type="checkbox" id="chkEnableScene" />
                   更换场景（关闭时保留原视频场景）
                 </label>
-                <label class="btn-secondary" style="cursor:pointer;">
-                  ＋ 上传新场景并清洗入库
-                  <input type="file" id="addSceneFile" accept="image/*" hidden />
-                </label>
+                <div class="scene-actions">
+                  <a href="/scenes" data-route class="btn-secondary">从场景库选择</a>
+                  <label class="btn-secondary" style="cursor:pointer;">
+                    ＋ 上传场景参考图
+                    <input type="file" id="addSceneFile" accept="image/*" hidden />
+                  </label>
+                </div>
               </div>
 
               <div id="sceneLibraryWrap" style="display:none;">
                 <div class="library-grid" id="sceneLibraryGrid"></div>
+                <button type="button" class="btn-secondary" data-image-edit="scene-cleanup" id="cleanSceneButton" hidden>生成无人空镜</button>
               </div>
             </div>
           </details>
 
-          <!-- 姿势参考 · PoseAtlas（非必选 · 结合场地推荐） -->
+          <!-- 姿势参考 -->
           <details class="mira-details" id="poseDetails">
             <summary>
-              <span>姿势参考 · PoseAtlas</span>
+              <span>姿势参考</span>
               <span class="summary-state" id="poseStateText">可选 · 跟随原视频动作</span>
             </summary>
             <div class="details-body">
@@ -209,21 +299,50 @@
                 <div class="seg-tabs" id="poseModeTabs">
                   <button type="button" class="seg-btn active" data-mode="none">跟随原视频（不选）</button>
                   <button type="button" class="seg-btn" data-mode="static">静态参考 / 起始姿</button>
-                  <button type="button" class="seg-btn" data-mode="dynamic">动态动作 (起→止)</button>
+                  <button type="button" class="seg-btn" data-mode="dynamic">动态动作（起始 → 结束）</button>
                 </div>
-                <span class="field-hint" id="poseSceneHint">全部姿势均可任选 · 自动结合场景标注推荐</span>
               </div>
 
-              <div id="posePickerArea" style="display:none;">
-                <!-- Dynamic Controls -->
-                <div class="dynamic-bar" id="dynamicBar" style="display:none;">
-                  <button type="button" class="btn-secondary" id="playPauseBtn">⏸ 暂停</button>
-                  <button type="button" class="pill-btn active" id="slotStartBtn">起始：<span id="slotStartLbl">PA-089</span></button>
-                  <span>→</span>
-                  <button type="button" class="pill-btn" id="slotEndBtn">结束：<span id="slotEndLbl">PA-014</span></button>
-                  <input type="range" id="timelineSlider" min="0" max="100" value="0" style="flex:1;min-width:110px;accent-color:#8e789f;" />
+              <div id="posePickerArea" hidden>
+                <div class="pose-endpoints">
+                  <div class="pose-endpoint" data-pose-endpoint="start">
+                    <button type="button" class="pose-target" aria-pressed="true">
+                      <span class="pose-target-preview">
+                        <img alt="" hidden />
+                        <span class="pose-target-sketch"></span>
+                      </span>
+                      <span><strong>起始姿势</strong><span class="pose-target-name"></span></span>
+                    </button>
+                    <button type="button" class="link-btn pose-clear" aria-label="移除起始姿势图" hidden>移除图</button>
+                  </div>
+                  <div class="pose-endpoint" data-pose-endpoint="end" hidden>
+                    <button type="button" class="pose-target" aria-pressed="false">
+                      <span class="pose-target-preview">
+                        <img alt="" hidden />
+                        <span class="pose-target-sketch"></span>
+                      </span>
+                      <span><strong>结束姿势</strong><span class="pose-target-name"></span></span>
+                    </button>
+                    <button type="button" class="link-btn pose-clear" aria-label="移除结束姿势图" hidden>移除图</button>
+                  </div>
                 </div>
+                <div class="pose-image-actions">
+                  <p class="field-hint" id="poseTargetHint"></p>
+                  <button type="button" class="btn-secondary" id="pickPoseImage">上传起始姿势图</button>
+                  <input type="file" id="poseImageFile" accept="image/png,image/jpeg,image/webp" hidden />
+                  <p class="field-hint" id="poseImageStatus" role="status"></p>
+                </div>
+              </div>
 
+              <div id="inlinePoseAtlas" class="atlas-inline" aria-label="复刻姿势图鉴"></div>
+
+              <details class="builtin-pose-picker" id="builtinPosePicker" hidden>
+                <summary>内置姿势与 3D 预览</summary>
+                <p class="field-hint" id="poseSceneHint"></p>
+                <div class="dynamic-bar" id="dynamicBar" hidden>
+                  <button type="button" class="btn-secondary" id="playPauseBtn">⏸ 暂停</button>
+                  <input type="range" id="timelineSlider" aria-label="内置动作预览进度" min="0" max="100" value="0" />
+                </div>
                 <div class="pose-layout">
                   <canvas id="posePreviewCanvas" width="180" height="230"></canvas>
                   <div>
@@ -231,7 +350,7 @@
                     <div class="pose-cards" id="poseCardsGrid"></div>
                   </div>
                 </div>
-              </div>
+              </details>
             </div>
           </details>
 
@@ -247,36 +366,333 @@
           </details>
         </section>
 
-        <!-- Bottom Compact Generation Bar (Mira Native) -->
-        <section class="generation-bar">
-          <div class="gen-controls">
-            <select id="modelSelect">
-              <option>Seedance 2.0</option>
-              <option>Seedance 2.5</option>
-            </select>
-            <select id="durationSelect">
-              <option>10 秒</option>
-              <option>15 秒</option>
-              <option>5 秒</option>
-            </select>
-            <label>
-              <input type="checkbox" id="chkSilent" checked />
-              无声生成（防音乐版权）
-            </label>
-            <label>
-              <input type="checkbox" id="chkGrain" checked />
-              胶片颗粒柔化
-            </label>
+        <dialog id="imagePreparationDialog" class="atlas-dialog" aria-labelledby="imagePreparationTitle">
+          <div class="image-preparation-body">
+            <header class="asset-footer">
+              <strong id="imagePreparationTitle"></strong>
+              <form method="dialog"><button type="submit" class="btn-secondary">关闭</button></form>
+            </header>
+            <p class="field-hint" id="imagePreparationNote"></p>
+            <p class="field-hint" id="imagePreparationStatus" role="status"></p>
+            <img id="imagePreparationPreview" alt="处理后的参考图" hidden />
+            <div class="asset-footer">
+              <button type="button" class="btn-secondary" id="runImagePreparation">确认生成</button>
+              <button type="button" class="btn-secondary" id="resumeImagePreparation" hidden>查看上次处理</button>
+              <button type="button" class="btn-secondary" id="usePreparedImage" hidden>用于复刻</button>
+              <a class="link-btn" id="downloadPreparedImage" download hidden>下载图片</a>
+            </div>
           </div>
-          <button type="button" class="btn-submit" id="submitBtn">开始生成</button>
+        </dialog>
+        <div class="creative-fields">
+          <label>任务名称 <input class="input" id="jobTitle" maxlength="160" placeholder="默认使用模板名或参考视频名" /></label>
+          <label>复刻要求 <textarea class="input" id="creativeBrief" rows="2" maxlength="120" placeholder="可选，例如镜头缓慢推进，保留原片的转场节奏"></textarea></label>
+        </div>
+
+        <details class="mira-details" id="submissionReview">
+          <summary>核对本次生成</summary>
+          <div class="details-body"><ul id="submissionSummary"></ul></div>
+        </details>
+
+        <!-- Generation settings -->
+        <section class="generation-bar" aria-label="成片设置">
+          <div class="gen-controls">
+            <div class="gen-specs">
+              <label class="gen-field">模型
+                <select id="modelSelect">
+                  <option value="seedance-2.0">Seedance 2.0</option>
+                  <option value="seedance-2.5">Seedance 2.5</option>
+                </select>
+              </label>
+              <label class="gen-field">时长 <select id="durationSelect"></select></label>
+              <label class="gen-field">清晰度 <select id="resolutionSelect"></select></label>
+              <label class="gen-field">画幅 <select id="ratioSelect"></select></label>
+            </div>
+            <div class="gen-switches">
+              <label><input type="checkbox" id="chkSilent" checked /> 无声生成</label>
+              <label><input type="checkbox" id="chkGrain" checked /> 胶片颗粒</label>
+            </div>
+            <p class="field-hint" id="outputHint" aria-live="polite" hidden></p>
+          </div>
+          <button type="button" class="btn-submit" id="submitBtn" aria-describedby="generationMessage videoValidation" disabled>开始生成</button>
+          <button type="button" class="btn-secondary" id="cancelReferenceUpload" hidden>取消素材上传</button>
+          <p class="field-hint" id="pointsQuote" role="status" hidden></p>
+          <p class="field-hint" id="generationMessage" role="status" tabindex="-1"></p>
+          <a class="link-btn recent-job-link" id="recentJobLink" href="/history" data-route hidden>查看任务进度</a>
+          <a class="link-btn" id="generationFeedback" href="/account#account-feedback" hidden>反馈这次请求</a>
         </section>
 
         <!-- Lightweight Recent Runs -->
-        <section class="runs-strip" id="runsStrip"></section>
+        <form id="arkKeyForm" class="ark-key-form" autocomplete="off" hidden>
+          <label for="arkKeyInput">火山方舟 API Key</label>
+          <div class="inline-url-box">
+            <input class="input" id="arkKeyInput" type="password" maxlength="256" autocomplete="off" required />
+            <button class="btn-secondary" type="submit">验证并启用</button>
+          </div>
+          <p class="field-hint">密钥只供本次后端运行使用。</p>
+        </form>
+        <details class="mira-details connection-details" id="tosDetails">
+          <summary><span>本地视频上传</span><span class="summary-state" id="tosState">尚未配置 TOS</span></summary>
+          <div class="details-body">
+            <form class="tos-form" id="tosForm" autocomplete="off">
+              <label>私有桶名<input class="input" id="tosBucket" maxlength="63" required /></label>
+              <label>桶的地域<select class="select" id="tosRegion">
+                <option value="cn-beijing">华北 2（北京）</option>
+                <option value="cn-shanghai">华东 2（上海）</option>
+              </select></label>
+              <label>Access Key ID<input class="input" id="tosAccess" type="password" maxlength="256" required /></label>
+              <label>Secret Access Key<input class="input" id="tosSecret" type="password" maxlength="256" required /></label>
+              <label>会话 Token（临时凭证时填写）<input class="input" id="tosToken" type="password" maxlength="8192" /></label>
+              <button type="submit" class="btn-secondary">验证 TOS 并启用上传</button>
+              <p class="field-hint">凭据只用于本次后端运行。</p>
+            </form>
+            <p class="field-hint" id="tosMessage" role="status"></p>
+          </div>
+        </details>
+        </section>
+
+        <section id="trendView" data-view="/trending" tabindex="-1" hidden>
+          <div class="intro"><h1>爆款库</h1><p>选择运镜和节奏模板，带回复刻工作台后添加自己的参考视频。</p></div>
+          <div class="workspace-toolbar">
+            <label>类型<select class="select" id="trendFilter"><option value="">全部类型</option><option value="configured">工作台模板</option><option value="atmosphere">氛围感</option><option value="transition">转场变装</option></select></label>
+            <label>搜索模板<input class="input" id="trendSearch" type="search" placeholder="按主题、运镜或布光搜索" /></label>
+          </div>
+          <div class="catalog-grid" id="trendGrid"></div>
+        </section>
+
+        <section id="atlasView" data-view="/atlas" tabindex="-1" aria-labelledby="atlasHeading" hidden>
+          <div class="intro"><h1 id="atlasHeading">参考图库</h1><p>从 RuiC-PoseAtlas 选姿势、衣装或虚构人像，直接带入复刻。</p></div>
+          <nav class="atlas-switch" aria-label="参考图库分类">
+            <a href="/atlas?kind=pose" data-route data-atlas-kind="pose">姿势图鉴</a>
+            <a href="/atlas?kind=costume" data-route data-atlas-kind="costume">衣装图鉴</a>
+            <a href="/atlas?kind=portrait" data-route data-atlas-kind="portrait">人像图鉴</a>
+          </nav>
+          <div id="atlas"></div>
+        </section>
+
+        <template id="atlasBrowserTemplate">
+          <div class="workspace-toolbar atlas-toolbar">
+            <label class="atlas-search">搜索<input class="input" data-atlas-part="Search" type="search" maxlength="120" placeholder="名称、编号或关键词" /></label>
+            <div class="atlas-filters" data-atlas-part="Filters"></div>
+            <label class="atlas-flat" data-atlas-part="FlatOption" hidden><input type="checkbox" data-atlas-part="Flat" />按单张图浏览</label>
+          </div>
+          <div class="atlas-info">
+            <p class="field-hint" data-atlas-part="Status" role="status"></p>
+            <a class="link-btn" data-atlas-part="SourcePage" target="_blank" rel="noopener noreferrer">查看图鉴来源</a>
+            <button class="btn-secondary" data-atlas-part="Retry" type="button" hidden>重新加载</button>
+          </div>
+          <div class="atlas-grid" data-atlas-part="Grid"></div>
+          <nav class="atlas-pagination" data-atlas-part="Pagination" aria-label="参考图库分页" hidden>
+            <button class="btn-secondary" data-atlas-part="Previous" type="button">上一页</button>
+            <span data-atlas-part="PageText"></span>
+            <button class="btn-secondary" data-atlas-part="Next" type="button">下一页</button>
+          </nav>
+          <dialog class="atlas-dialog atlas-preview" data-atlas-part="Dialog">
+            <div class="atlas-dialog-header">
+              <h2 data-atlas-part="ItemTitle"></h2>
+              <button type="button" class="btn-secondary" data-atlas-part="Close">关闭</button>
+            </div>
+            <div class="atlas-dialog-content">
+              <div class="atlas-full"><img data-atlas-part="FullImage" alt="" /><p class="field-hint warn" data-atlas-part="ImageError" hidden>原图暂时无法显示。</p></div>
+              <div class="atlas-detail">
+                <p class="atlas-item-info" data-atlas-part="ItemInfo"></p>
+                <div class="atlas-preview-actions">
+                  <button type="button" class="btn-secondary" data-atlas-part="AlternateUse" hidden></button>
+                  <button type="button" class="btn-submit" data-atlas-part="Use"></button>
+                </div>
+                <p class="field-hint" data-atlas-part="UseStatus" role="status"></p>
+              </div>
+            </div>
+          </dialog>
+        </template>
+
+        <section id="historyView" data-view="/history" tabindex="-1" hidden>
+          <div class="intro"><h1>创作记录</h1><p>查看生成进度、核对供应商单号和下载成片。</p></div>
+          <div class="workspace-toolbar">
+            <label>状态<select class="select" id="historyFilter"><option value="">全部状态</option><option value="active">处理中</option><option value="success">已完成</option><option value="attention">待处理</option><option value="cancelled">已取消</option></select></label>
+            <label>搜索任务<input class="input" id="historySearch" type="search" maxlength="160" placeholder="任务名称或单号" /></label>
+            <button class="btn-secondary" id="historyRefresh" type="button">刷新</button>
+          </div>
+          <p class="field-hint" id="historyMessage" role="status"></p>
+          <section class="runs-strip" id="runsStrip" aria-label="生成记录"></section>
+          <button type="button" class="btn-secondary history-more" id="historyMore" hidden>更多任务</button>
+          <details class="run-item" id="imageHistory">
+            <summary>图片任务历史</summary>
+            <div class="workspace-toolbar">
+              <label>处理方式<select class="select" id="imageHistoryOperation"><option value="">全部方式</option><option value="flat-lay">衣服平铺</option><option value="scene-cleanup">场景去人</option><option value="try-on">体型试衣</option></select></label>
+              <label>状态<select class="select" id="imageHistoryState"><option value="">全部状态</option><option value="queued">等待</option><option value="running">处理中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="uncertain">待核对</option></select></label>
+              <button class="btn-secondary" id="imageHistoryRefresh" type="button">刷新图片任务</button>
+            </div>
+            <p class="field-hint" id="imageHistoryMessage" role="status"></p>
+            <div class="runs-strip" id="imageHistoryItems"></div>
+            <button type="button" class="btn-secondary" id="imageHistoryMore" hidden>更多图片任务</button>
+          </details>
+        </section>
+
+        <section id="sceneView" data-view="/scenes" tabindex="-1" hidden>
+          <div class="intro scene-heading">
+            <h1>场景库</h1>
+            <div class="scene-actions" id="sceneLibraryActions">
+              <button class="btn-secondary" type="button" id="sceneNewFolder">新建文件夹</button>
+              <button class="btn-secondary" type="button" id="sceneManageFolder" hidden>管理当前文件夹</button>
+              <button class="btn-secondary" type="button" id="sceneArchivedFolders" hidden>已归档文件夹</button>
+              <label class="btn-submit scene-upload">上传场景图<input id="librarySceneFile" class="visually-hidden" type="file" multiple accept="image/png,image/jpeg,image/webp" /></label>
+            </div>
+          </div>
+          <div class="scene-toolbar">
+            <div class="seg-tabs scene-scope" role="group" aria-label="场景来源">
+              <button type="button" class="seg-btn" data-scene-scope="owned" aria-pressed="true">我的场景</button>
+              <button type="button" class="seg-btn" data-scene-scope="all" aria-pressed="false">全部场景</button>
+              <button type="button" class="seg-btn" data-scene-scope="preset" aria-pressed="false">示例场景</button>
+            </div>
+            <div class="scene-filters">
+              <input class="input" id="sceneSearch" type="search" aria-label="搜索场景" placeholder="搜索名称或说明" />
+              <select class="select" id="sceneSearchScope" aria-label="搜索范围"><option value="current">当前目录</option><option value="all">全部目录</option></select>
+              <select class="select" id="sceneSort" aria-label="场景排序"><option value="recent">最新上传</option><option value="name">按名称</option></select>
+              <div class="seg-tabs scene-view-mode" role="group" aria-label="场景显示方式">
+                <button type="button" class="seg-btn" data-scene-layout="grid" aria-pressed="true">网格</button>
+                <button type="button" class="seg-btn" data-scene-layout="list" aria-pressed="false">列表</button>
+              </div>
+            </div>
+          </div>
+          <div class="scene-library-nav">
+            <nav id="sceneBreadcrumb" aria-label="文件夹路径"></nav>
+            <span class="field-hint" id="sceneCount"></span>
+          </div>
+          <p class="field-hint scene-message" id="sceneMessage" role="status"></p>
+          <div class="scene-grid" id="sceneGrid"></div>
+          <button class="btn-secondary history-more" type="button" id="sceneMore" hidden>更多场景</button>
+
+          <dialog class="atlas-dialog scene-preview-dialog" id="scenePreviewDialog" aria-labelledby="scenePreviewTitle">
+            <div class="atlas-dialog-header">
+              <h2 id="scenePreviewTitle"></h2>
+              <form method="dialog"><button class="btn-secondary" type="submit">关闭</button></form>
+            </div>
+            <div class="scene-preview-picture" id="scenePreviewPicture"><img id="scenePreviewImage" alt="" /><p class="field-hint" id="scenePreviewError" hidden>图片暂时无法预览。</p></div>
+            <div class="scene-preview-details" id="scenePreviewDetails">
+              <div>
+                <p id="scenePreviewDescription"></p>
+                <p class="field-hint" id="scenePreviewMeta"></p>
+              </div>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneEdit">编辑</button>
+                <button class="btn-submit" type="button" id="sceneUse">用于复刻</button>
+              </div>
+            </div>
+            <form class="scene-editor" id="sceneEditForm" hidden>
+              <label>场景名称<input class="input" id="sceneEditName" required maxlength="160" /></label>
+              <label>说明<textarea class="input" id="sceneEditDescription" maxlength="600" rows="2"></textarea></label>
+              <label>移动到<select class="select" id="sceneEditFolder"></select></label>
+              <p class="field-hint warn scene-message" id="sceneEditMessage" role="status"></p>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneCancelEdit">取消</button>
+                <button class="btn-submit" type="submit">保存</button>
+              </div>
+            </form>
+          </dialog>
+
+          <dialog class="atlas-dialog scene-folder-dialog" id="sceneFolderDialog" aria-labelledby="sceneFolderTitle">
+            <div class="atlas-dialog-header"><h2 id="sceneFolderTitle">新建文件夹</h2></div>
+            <form class="scene-editor" id="sceneFolderForm">
+              <label>文件夹名称<input class="input" id="sceneFolderName" maxlength="80" required autofocus /></label>
+              <label id="sceneFolderParentLabel" hidden>所在目录<select class="select" id="sceneFolderParent"></select></label>
+              <label id="sceneFolderRestoreLabel" hidden>选择归档<select class="select" id="sceneFolderRestore"></select></label>
+              <p class="field-hint warn scene-message" id="sceneFolderMessage" role="status"></p>
+              <button type="button" class="link-btn" id="sceneArchiveFolder" hidden>归档空文件夹</button>
+              <div class="scene-actions">
+                <button class="btn-secondary" type="button" id="sceneCancelFolder">取消</button>
+                <button class="btn-submit" type="submit">创建</button>
+              </div>
+            </form>
+          </dialog>
+        </section>
+
+        <section id="peopleView" data-view="/people" tabindex="-1" hidden>
+          <div class="intro"><h1>我的人物</h1><p id="personChannelHint">查看当前渠道可用的人物参考方式。</p></div>
+          <form id="portraitForm" class="inline-url-box" hidden>
+            <input class="input" name="label" aria-label="人物名称" placeholder="人物名称" maxlength="60" required>
+            <input class="input" name="asset_id" aria-label="已授权的方舟素材 ID" placeholder="已授权的方舟素材 ID" maxlength="130" required>
+            <button class="btn-secondary">保存人物素材</button>
+          </form>
+          <p id="portraitMessage" class="field-hint" role="status"></p>
+          <div class="catalog-grid" id="savedPeople"></div>
+          <div class="catalog-grid" id="peopleGrid"></div>
+        </section>
+        <section id="management-view" class="management-view" tabindex="-1" hidden>
+          <p id="management-loading" class="message" role="status" hidden></p>
+    <section id="account-page" hidden>
+      <h1>我的账号</h1>
+      <p id="account-name"></p>
+      <nav class="tabs account-tabs" aria-label="账号分区">
+        <a href="#account-safety">账户安全</a>
+        <a href="#account-wallet">积分与创作权益</a>
+        <a href="#account-feedback">反馈记录</a>
+        <a href="#account-notices">公告</a>
+      </nav>
+      <button id="account-refresh" class="secondary" type="button" hidden>刷新</button>
+      <p id="account-message" class="message" role="status"></p>
+      <div class="account-panels">
+        <section class="card" id="account-safety" data-account-panel>
+          <h2>账户安全</h2>
+          <form id="password-form" class="fields">
+            <label>当前密码<input type="password" name="previous" autocomplete="current-password" maxlength="128" required></label>
+            <label>新密码<input type="password" name="replacement" autocomplete="new-password" minlength="10" maxlength="128" required></label>
+            <button class="primary">修改密码</button>
+            <p class="message" role="status"></p>
+          </form>
+        </section>
+        <section class="card" id="account-wallet" data-account-panel hidden>
+          <h2>我的积分</h2>
+          <p id="account-credit-balance"></p>
+          <div id="account-credit-records"></div>
+          <h2>积分套餐</h2>
+          <div id="account-packages"></div>
+          <p id="account-purchase-message" class="message" role="status"></p>
+          <h2>我的积分订单</h2>
+          <div id="account-orders"></div>
+        </section>
+        <section class="card" id="account-feedback" data-account-panel hidden>
+          <h2>反馈</h2>
+          <form id="feedback-form" class="fields">
+            <label>问题描述<textarea name="message" rows="4" maxlength="2000" required></textarea></label>
+            <label>我的任务编号（选填）<input name="job_id" maxlength="32"></label>
+            <label>错误提示中的请求编号（选填）<input name="request_id" maxlength="32"></label>
+            <button class="primary">提交反馈</button>
+            <p class="message" role="status"></p>
+          </form>
+          <div id="my-feedback"></div>
+        </section>
+        <section class="card" id="account-notices" data-account-panel hidden>
+          <h2>公告</h2>
+          <div id="notices"></div>
+        </section>
+      </div>
+    </section>
+    <section id="admin-page" hidden>
+      <div class="page-heading">
+        <div><h1 id="admin-title"></h1><p id="admin-subtitle"></p></div>
+        <button id="admin-refresh" type="button" class="secondary">刷新</button>
+      </div>
+      <nav id="admin-nav" class="tabs" aria-label="管理分区">
+        <a href="/admin/settings#overview" data-tab="overview">配置总览</a>
+        <a href="/admin/settings#routing" data-tab="routing">模型路由</a>
+        <a href="/admin/settings#generation" data-tab="settings">生成效果</a>
+        <a href="/admin/settings#system" data-tab="assets">素材与系统</a>
+        <a href="/admin/settings#jobs" data-tab="jobs">全部任务</a>
+        <a href="/admin/settings#templates" data-tab="templates">复刻模板</a>
+      </nav>
+      <nav id="user-admin-nav" class="tabs" aria-label="用户与任务" hidden>
+        <a href="/admin/users" data-tab="users">用户管理</a>
+        <a href="/admin/users#tasks" data-tab="jobs">任务记录</a>
+        <a href="/admin/users#audit" data-tab="operations">操作审计</a>
+      </nav>
+      <p id="admin-message" class="message" role="status"></p>
+      <div id="admin-content"></div>
+    </section>
+        </section>
       </main>
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="/workspace.js"></script>
 </body>
 </html>
