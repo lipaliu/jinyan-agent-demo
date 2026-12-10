@@ -1,3 +1,4 @@
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -154,6 +155,42 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         self.assertIn(self.spec["brief"], self.ark.receipts[0]["content"][0]["text"])
         self.assertEqual(self.store.get(job)["state"], "provider_queued")
+
+    def test_uploaded_pose_is_an_opening_reference_with_other_images(self):
+        uploaded = self.upload("image", self.image, "开场姿势.png")
+        self.assertEqual(uploaded.status_code, 201, uploaded.json)
+        self.spec["pose"] = ""
+        self.spec["references"].update({
+            "pose": {"upload_id": uploaded.json["id"]},
+            "garment": {"url": "https://media.example.org/garment.png"},
+            "character": {"asset_id": "asset-portrait001"},
+            "scene": {"url": "https://media.example.org/scene.png"},
+        })
+        job = self.submit()
+        self.worker.tick()
+        content = self.ark.receipts[0]["content"]
+        self.assertEqual(self.store.get(job)["state"], "provider_queued")
+        self.assertEqual([item["role"] for item in content[1:]], ["reference_video"] + ["reference_image"] * 4)
+        self.assertIn("参考视频1的运镜", content[0]["text"])
+        self.assertIn("图片1仅参考穿搭", content[0]["text"])
+        self.assertIn("图片4仅用于开场的身体朝向和四肢位置", content[0]["text"])
+        header, encoded = content[-1]["image_url"]["url"].split(",", 1)
+        self.assertEqual(header, "data:image/png;base64")
+        self.assertEqual(b64decode(encoded), self.image)
+
+    def test_pose_requires_an_uploaded_image(self):
+        video = self.upload("video", self.clip, "不是图片.mp4")
+        self.assertEqual(video.status_code, 201, video.json)
+        for ref, error in (
+            ({"url": "https://media.example.org/pose.png"}, "请上传图片"),
+            ({"upload_id": video.json["id"]}, "类型不匹配"),
+        ):
+            with self.subTest(ref=ref):
+                self.spec["references"]["pose"] = ref
+                response = self.client.post("/api/jobs", json=self.spec)
+                self.assertEqual(response.status_code, 400, response.json)
+                self.assertIn(error, response.json["error"])
+        self.assertFalse(self.ark.receipts)
 
     def test_real_lifecycle_archive_and_restart(self):
         uploaded = self.upload("image", self.image, "搭配.png")
@@ -409,6 +446,7 @@ class ArkTests(unittest.TestCase):
         self.assertNotIn("omni_reference_task_type", payload)
         self.assertEqual(payload["content"][1]["role"], "reference_video")
         self.assertEqual(payload["content"][2]["role"], "reference_image")
+        self.assertIn("参考图1仅参考场景背景", payload["content"][0]["text"])
 
 
 if __name__ == "__main__":

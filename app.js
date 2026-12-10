@@ -32,6 +32,7 @@ const state = {
   poseMode: 'none', // 'none' | 'static' | 'dynamic'
   poseCategory: '全部',
   poseId: POSE_ATLAS[0].id,
+  poseImage: null,
   startPoseId: 'pa-walk',
   endPoseId: 'pa-lookback',
   activeSlot: 'start',
@@ -165,16 +166,36 @@ function renderScenes() {
   }));
 }
 
-// Optional 2: PoseAtlas (Non-mandatory, scene-aware recommendations, all selectable)
+function setPoseImage(file) {
+  if (state.poseImage) URL.revokeObjectURL(state.poseImage.previewUrl);
+  state.poseImage = file ? { file, previewUrl: URL.createObjectURL(file) } : null;
+  const preview = document.getElementById('poseImagePreview');
+  if (state.poseImage) preview.src = state.poseImage.previewUrl;
+  else preview.removeAttribute('src');
+  const status = document.getElementById('poseImageStatus');
+  status.textContent = file ? '已选 ' + file.name : '已移除姿势图，当前使用内置姿势。';
+  status.classList.remove('warn');
+  renderPoseAtlas();
+}
+
+// Optional pose reference
 function renderPoseAtlas() {
   const isNone = state.poseMode === 'none';
   const isDyn = state.poseMode === 'dynamic';
+  const isStatic = state.poseMode === 'static';
+  const usesPoseImage = isStatic && Boolean(state.poseImage);
 
   document.getElementById('posePickerArea').style.display = isNone ? 'none' : 'block';
   document.getElementById('dynamicBar').style.display = isDyn ? 'flex' : 'none';
+  document.getElementById('poseImageControls').hidden = !isStatic;
+  document.getElementById('poseImagePreview').hidden = !usesPoseImage;
+  document.getElementById('clearPoseImage').hidden = !usesPoseImage;
+  document.getElementById('builtinPoseLayout').hidden = usesPoseImage;
 
   document.querySelectorAll('#poseModeTabs .seg-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.mode === state.poseMode);
+    const active = btn.dataset.mode === state.poseMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
 
   const sp = getPose(state.startPoseId);
@@ -185,8 +206,9 @@ function renderPoseAtlas() {
     ? '可选 · 跟随原视频动作'
     : isDyn
       ? `动态：${sp.name} → ${ep.name}`
-      : `参考姿：${cur.code} ${cur.name}`;
+      : usesPoseImage ? '已选开场姿势图' : `参考姿：${cur.code} ${cur.name}`;
 
+  document.getElementById('poseSceneHint').hidden = usesPoseImage;
   document.getElementById('poseSceneHint').textContent = state.sceneEnabled
     ? `结合当前场地「${getScene().name}」标注推荐 · 全部姿势均可任选`
     : '全部姿势均可任选（开启场景设置后可按场地自动标推荐）';
@@ -196,6 +218,8 @@ function renderPoseAtlas() {
   document.getElementById('slotStartBtn').classList.toggle('active', state.activeSlot === 'start');
   document.getElementById('slotEndBtn').classList.toggle('active', state.activeSlot === 'end');
   document.getElementById('playPauseBtn').textContent = state.isPlaying ? '⏸ 暂停' : '▶ 播放';
+
+  if (isNone || usesPoseImage) return;
 
   // Category filter pills
   const filterRow = document.getElementById('poseFilterPills');
@@ -306,9 +330,12 @@ function generationForm() {
   const garment = GARMENTS[state.garmentIdx];
   const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
   const scene = state.sceneEnabled ? getScene() : null;
-  const pose = state.poseMode === 'static' ? getPose(state.poseId).name
-    : state.poseMode === 'dynamic' ? getPose(state.startPoseId).name + '过渡到' + getPose(state.endPoseId).name
-      : '';
+  const poseImage = state.poseMode === 'static' ? state.poseImage?.file : null;
+  let pose = '';
+  if (state.poseMode === 'static' && !poseImage) pose = getPose(state.poseId).name;
+  if (state.poseMode === 'dynamic') {
+    pose = getPose(state.startPoseId).name + '过渡到' + getPose(state.endPoseId).name;
+  }
   return {
     spec: {
       title: (document.getElementById('jobTitle').value.trim() || state.template?.title || state.benchmark.title).slice(0, 160),
@@ -327,6 +354,7 @@ function generationForm() {
     },
     video: state.videoReference,
     garment: state.garmentFile,
+    poseImage,
     scene: scene?.file,
     sceneId: scene?.image_url ? scene.id : null,
     characterId: document.getElementById('characterAssetInput').value.trim(),
@@ -466,6 +494,26 @@ function bindEvents() {
       }
       renderPoseAtlas();
     });
+  });
+
+  const poseImageFile = document.getElementById('poseImageFile');
+  const pickPoseImage = document.getElementById('pickPoseImage');
+  pickPoseImage.addEventListener('click', () => poseImageFile.click());
+  poseImageFile.addEventListener('change', () => {
+    const file = poseImageFile.files[0];
+    poseImageFile.value = '';
+    if (!file) return;
+    if (!file.size || file.size > 8 * 1024 * 1024) {
+      const status = document.getElementById('poseImageStatus');
+      status.textContent = '请上传一张不超过 8 MiB 的有效图片。';
+      status.classList.add('warn');
+      return;
+    }
+    setPoseImage(file);
+  });
+  document.getElementById('clearPoseImage').addEventListener('click', () => {
+    setPoseImage(null);
+    pickPoseImage.focus();
   });
 
   document.getElementById('slotStartBtn').addEventListener('click', () => {

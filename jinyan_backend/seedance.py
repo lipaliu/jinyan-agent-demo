@@ -46,9 +46,14 @@ def public_https(value):
 
 def create_payload(spec, references):
     video = references["video"]
+    has_pose_image = "pose" in references
+    motion = (
+        "参考视频1的运镜、动作节奏与剪辑时机，从指定开场姿态自然过渡到后续动作。"
+        if has_pose_image
+        else "仅参考视频中的运镜、动作节奏与剪辑时机，保留主体动作的连续性。"
+    )
     text = (
-        "创作一支全新的竖屏时尚短片。仅参考视频中的运镜、动作节奏与剪辑时机，"
-        "保留主体动作的连续性。避免复刻原片水印、文字、品牌标识和具体人物身份。"
+        f"创作一支全新的竖屏时尚短片。{motion}避免复刻原片水印、文字、品牌标识和具体人物身份。"
     )
     if spec.get("brief"):
         text += f" 复刻要求：{spec['brief']}。"
@@ -64,7 +69,8 @@ def create_payload(spec, references):
     else:
         text += " 尽量延续参考视频的场景氛围。"
     if spec.get("pose"):
-        text += f" 动作按以下方式调整：{spec['pose']}。"
+        label = "开场姿态补充要求" if has_pose_image else "动作按以下方式调整"
+        text += f" {label}：{spec['pose']}。"
     if spec.get("accessories"):
         text += f" 配饰：{'、'.join(spec['accessories'])}。"
     if spec.get("lock_hair"):
@@ -75,9 +81,16 @@ def create_payload(spec, references):
         {"type": "text", "text": ""},
         {"type": "video_url", "video_url": {"url": video}, "role": "reference_video"},
     ]
-    for field, use in (("garment", "仅参考穿搭"), ("character", "参考已授权人物"), ("scene", "仅参考场景背景")):
+    image_uses = (
+        ("garment", "仅参考穿搭"),
+        ("character", "参考已授权人物"),
+        ("scene", "仅参考场景背景"),
+        ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
+    )
+    image_label = "图片" if has_pose_image else "参考图"
+    for field, use in image_uses:
         if field in references:
-            text += f" 参考图{len(content) - 1}{use}。"
+            text += f" {image_label}{len(content) - 1}{use}。"
             content.append({"type": "image_url", "image_url": {"url": references[field]}, "role": "reference_image"})
     content[0]["text"] = text
     payload = {

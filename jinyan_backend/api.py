@@ -23,7 +23,7 @@ VIEWS = {"trending", "history", "scenes", "people"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
-REFERENCE_FIELDS = ("video", "garment", "character", "scene")
+REFERENCE_FIELDS = ("video", "garment", "character", "scene", "pose")
 
 
 def read_text(value, limit, name, *, required=False):
@@ -38,6 +38,8 @@ def read_text(value, limit, name, *, required=False):
 def checked_ref(store, ref, role, model):
     if not isinstance(ref, dict) or len(ref) != 1:
         raise ValueError("每项参考素材须提供一种来源。")
+    if role == "pose" and "upload_id" not in ref:
+        raise ValueError("姿势参考请上传图片。")
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
         if not ASSET_ID.fullmatch(asset_id):

@@ -591,6 +591,37 @@ details.mira-details > summary:hover {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
+.pose-image-reference {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.pose-image-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pose-image-actions a {
+  text-decoration: none;
+}
+
+.pose-image-reference p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+#poseImagePreview {
+  justify-self: start;
+  max-width: 100%;
+  max-height: 230px;
+  border: 1px solid #e6dfed;
+  border-radius: 12px;
+  object-fit: contain;
+}
+
 .pose-layout {
   display: grid;
   grid-template-columns: 180px minmax(0, 1fr);
