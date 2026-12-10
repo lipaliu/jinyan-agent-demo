@@ -26,6 +26,7 @@ LOG = logging.getLogger(__name__)
 RETRY_LIMIT = 8
 HEARTBEAT_TIMEOUT = 300
 OPERATIONS_INTERVAL = 60
+TOAPIS_QUERY_SPACING = 0.25
 REFERENCE_REUSE_SECONDS = 600
 ARCHIVE_URL_REUSE_SECONDS = 600
 BACKGROUND_POLL_INTERVAL = 60
@@ -48,6 +49,11 @@ STATUS_EXPLAINED = {
     "cancelled": "已取消",
     "expired": "上游任务已过期",
 }
+
+
+class RelayQueryDeferred(Exception):
+    def __init__(self, delay):
+        self.delay = delay
 
 def view_job(job):
     spec = json.loads(job["spec"])
@@ -116,6 +122,8 @@ class Worker:
         self.video_provider = video_provider
         self.heartbeats = {}
         self.relay_media = OrderedDict()
+        self.relay_query_lock = threading.Lock()
+        self.relay_query_after = 0.0
 
     @property
     def generation_provider(self):
@@ -329,7 +337,23 @@ class Worker:
             except sqlite3.Error:
                 LOG.warning("Could not record provider incident provider=%s phase=%s", job["provider"], phase)
 
-    def poll(self, job):
+    def query_provider(self, job, provider, pace_relay):
+        paced = pace_relay and job["provider"] == "toapis"
+        if paced:
+            with self.relay_query_lock:
+                now = time.monotonic()
+                if self.relay_query_after > now:
+                    raise RelayQueryDeferred(self.relay_query_after - now)
+                self.relay_query_after = now + TOAPIS_QUERY_SPACING
+        try:
+            return provider.query(job["task_id"])
+        except ArkError as error:
+            if paced and error.status == 429 and error.retryable:
+                with self.relay_query_lock:
+                    self.relay_query_after = max(self.relay_query_after, time.monotonic() + max(5, error.retry_after or 0))
+            raise
+
+    def poll(self, job, *, pace_relay=False):
         provider = self.job_provider(job)
         config = json.loads(job["config"]) if job.get("config") else {}
         maximum_wait = config.get("provider_wait_minutes", 0)
@@ -342,7 +366,7 @@ class Worker:
                             background_until=time.time() + BACKGROUND_POLL_WINDOW, delay=BACKGROUND_POLL_INTERVAL)
             return
         name = PROVIDER_NAMES[job["provider"]]
-        observation = ProviderResult.from_response(provider.query(job["task_id"]))
+        observation = ProviderResult.from_response(self.query_provider(job, provider, pace_relay))
         self.store.record_usage(job["id"], observation.usage)
         state = observation.status
         checked_at = time.time()
@@ -377,7 +401,7 @@ class Worker:
         else:
             raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True, incident="failure")
 
-    def archive(self, job, provider):
+    def archive(self, job, provider, *, pace_relay=False):
         result = self.store.output(job["id"])
         spec = json.loads(job["spec"])
         expected = {} if spec["model"] == WHITE_MODEL else {
@@ -405,7 +429,7 @@ class Worker:
                 cached_failure = error
         else:
             cached_failure = None
-        observation = ProviderResult.from_response(provider.query(job["task_id"]))
+        observation = ProviderResult.from_response(self.query_provider(job, provider, pace_relay))
         self.store.record_usage(job["id"], observation.usage)
         refreshed = [url for url in observation.urls if url not in urls]
         if not refreshed:
@@ -456,6 +480,7 @@ class Worker:
         if not providers:
             return False
         limits = self.store.control.settings() if self.managed else None
+        pace_relay = bool(limits and limits.get("toapis_unlimited_inflight"))
         schedule = {"states": STAGES[stage]} if stage else {}
         if stage in (None, "submit"):
             schedule["submitting_providers"] = self.store.open_submit_providers(providers)
@@ -481,9 +506,11 @@ class Worker:
                 else:
                     self.submit(job, provider, limits)
             elif state == "downloading":
-                self.archive(job, provider)
+                self.archive(job, provider, pace_relay=pace_relay)
             else:
-                self.poll(job)
+                self.poll(job, pace_relay=pace_relay)
+        except RelayQueryDeferred as pending:
+            self.store.defer(job["id"], state, pending.delay)
         except ArkError as error:
             phase = "submission" if state == "queued" else "archive" if state == "downloading" else "generation"
             self.observe_incident(job, phase, error.incident)

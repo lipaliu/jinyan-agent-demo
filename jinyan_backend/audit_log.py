@@ -13,6 +13,7 @@ ACTIONS = {
     "settings": ("settings", "保存生成配置"),
     "connection_save": ("settings", "保存供应商连接"),
     "connection_test": ("settings", "测试供应商连接"),
+    "provider_capacity": ("settings", "保存供应商容量策略"),
     "template_save": ("settings", "保存模板"),
     "points_adjustment": ("billing", "调整积分"),
     "provider_cost": ("billing", "登记供应商费用"),
@@ -20,6 +21,7 @@ ACTIONS = {
     "point_package": ("billing", "保存积分套餐"),
     "point_order_paid": ("billing", "积分订单到账"),
     "point_order_reversed": ("billing", "积分订单冲正"),
+    "hold_assign": ("billing", "分派积分复核"),
     "admin_job_access": ("tasks", "访问任务"),
     "job_close_no_delivery": ("tasks", "终止未交付任务"),
     "runninghub_receipt_reconcile": ("tasks", "核对白模任务单号"),
@@ -69,7 +71,7 @@ def describe_operation(item):
         summary = "登录成功"
     elif action == "settings" and target.isdecimal():
         summary = f"配置版本 {target}"
-    elif action in {"connection_save", "connection_test"}:
+    elif action in {"connection_save", "connection_test", "provider_capacity"}:
         summary = SERVICES.get(target, "供应商服务")
     elif action == "link_resolved":
         summary = "已取得可用的视频参考地址"

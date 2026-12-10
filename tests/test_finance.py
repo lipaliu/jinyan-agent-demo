@@ -107,6 +107,25 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual(selected["id"], competing["id"])
         self.assertTrue(self.store.claim(selected, settings))
 
+    def test_unlimited_relay_releases_upstream_slots_and_keeps_explicit_spec_caps(self):
+        settings = {**self.settings(), "max_active": 1, "toapis_unlimited_inflight": True}
+        owner = self.staff["id"]
+        ark = self.store.create(uuid4().hex, self.spec(), owner=owner, provider="ark")
+        self.assertTrue(self.store.claim(ark, settings))
+        self.store.update(ark["id"], "running")
+        queue = [self.store.create(uuid4().hex, self.spec(), owner=owner, provider="toapis") for _ in range(2)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            claimed = list(pool.map(lambda job: self.store.claim(job, settings), queue))
+        self.assertEqual(sum(claimed), 1)
+        active, waiting = queue if claimed[0] else queue[::-1]
+        self.assertIsNone(self.store.next_job(settings, providers=("toapis",)))
+        self.store.update(active["id"], "provider_queued")
+        capped = {**settings, "spec_slot_limits": {"toapis/seedance-2.5/720p": 1}}
+        self.assertIsNone(self.store.next_job(capped, providers=("toapis",), states=("queued",)))
+        self.assertFalse(self.store.claim(waiting, capped))
+        self.assertEqual(self.store.next_job(settings, providers=("toapis",), states=("queued",))["id"], waiting["id"])
+        self.assertTrue(self.store.claim(waiting, settings))
+
     def test_workspace_snapshot_restores_media_and_rejects_corrupt_archive(self):
         job = self.store.create(uuid4().hex, {"title": "待归档"}, owner=self.staff["id"])
         self.store.output(job["id"]).write_bytes(b"archived fixture")

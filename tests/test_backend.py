@@ -866,6 +866,26 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(len(set(sent)), 1)
         self.assertEqual(self.store.get(job)["task_id"], "tsk_relay_rate_1")
 
+    def test_relay_query_429_defers_archive_without_consuming_a_retry(self):
+        relay = Mock(spec=ToApis)
+        relay.ready = True
+        relay.query.side_effect = ArkError("离线测试限流", retryable=True, status=429, retry_after=12)
+        self.worker.relay = relay
+        self.worker.managed = True
+        settings = self.store.control.settings()
+        self.store.control.save_settings({"revision": settings["revision"], "toapis_unlimited_inflight": True})
+        first = self.submit()
+        self.spec["request_id"] = str(uuid4())
+        second = self.submit()
+        self.store.update(first, "running", task_id="tsk_relay_poll_1")
+        self.store.update(second, "downloading", task_id="tsk_relay_archive_2")
+        self.assertTrue(self.worker.tick("toapis", "poll"))
+        self.assertTrue(self.worker.tick("toapis", "archive"))
+        self.assertEqual(relay.query.call_count, 1)
+        deferred = self.store.get(second)
+        self.assertEqual((deferred["state"], deferred["attempts"]), ("downloading", 0))
+        self.assertGreater(deferred["next_at"] - deferred["updated_at"], 10)
+
     def test_provider_poll_and_media_archive_use_independent_lanes(self):
         from threading import Event, Thread
 

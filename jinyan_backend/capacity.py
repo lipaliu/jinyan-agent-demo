@@ -189,7 +189,10 @@ def capacity_report(db, settings, now=None):
                 **{stage + "_alert_seconds": max(low, min(high, math.ceil(delays[stage] * 1.75)))
                    for stage, (low, high, _) in ALERT_FIELDS.items()},
             }
-        reports[provider] = {"settings": rules, "effective_max_active": min(rules["max_active"], group_limit(settings, provider)),
+        active_limit = min(rules["max_active"], group_limit(settings, provider))
+        if provider == "toapis" and settings.get("toapis_unlimited_inflight"):
+            active_limit = settings["provider_limits"].get(provider, {}).get("max_active")
+        reports[provider] = {"settings": rules, "effective_max_active": active_limit,
                              "samples": count, "observed_peak_active": peak, "p95": delays,
                              "health": health, "rate_limits_15m": refusals, "recommended": proposal, "reason": reason}
     return reports

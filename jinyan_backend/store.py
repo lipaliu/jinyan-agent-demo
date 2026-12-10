@@ -20,6 +20,7 @@ from .seedance import MODELS
 
 WAITING = ("queued", "provider_queued", "running", "downloading", "query_failed")
 EXECUTING = ("preparing", "submitting", "provider_queued", "running")
+LOCAL_SUBMISSION = EXECUTING[:2]
 JOB_GROUPS = {
     "active": ("queued", "preparing", "submitting", "provider_queued", "running", "downloading"),
     "success": ("succeeded",),
@@ -221,11 +222,23 @@ class Store:
         return {row["provider"]: row["count"] for row in rows}
 
     @staticmethod
-    def has_slot(config, provider, counts):
+    def has_slot(config, provider, counts, relay_local=0):
+        if config["paused"]:
+            return False
+        if config.get("toapis_unlimited_inflight"):
+            if provider == "toapis":
+                explicit_limit = config.get("provider_limits", {}).get(provider, {}).get("max_active")
+                return relay_local < 1 and (explicit_limit is None or counts.get(provider, 0) < explicit_limit)
+            counts = {name: count for name, count in counts.items() if name != "toapis"}
         white = provider == "runninghub"
         active = sum(count for name, count in counts.items() if (name == "runninghub") == white)
-        return (not config["paused"] and active < group_limit(config, provider)
-                and counts.get(provider, 0) < policy(config, provider)["max_active"])
+        return active < group_limit(config, provider) and counts.get(provider, 0) < policy(config, provider)["max_active"]
+
+    @staticmethod
+    def relay_submissions(db, config):
+        if not config.get("toapis_unlimited_inflight"):
+            return 0
+        return db.execute("SELECT count(*) FROM jobs WHERE provider='toapis' AND state IN (?,?)", LOCAL_SUBMISSION).fetchone()[0]
 
     def next_job(self, config=None, *, providers=("ark", "toapis", "runninghub"), states=WAITING,
                  submitting_providers=None):
@@ -238,13 +251,15 @@ class Store:
         with self.connection() as db:
             if config and "queued" in states:
                 counts = self.active_counts(db)
-                submitters = tuple(name for name in submitters if self.has_slot(config, name, counts))
+                relay_local = self.relay_submissions(db, config)
+                submitters = tuple(name for name in submitters if self.has_slot(config, name, counts, relay_local))
             submit_marks = ",".join("?" for _ in submitters) or "NULL"
             preferred = config["max_active_per_user"] if config else 0
             row = db.execute(
                 f"""WITH active AS (
                         SELECT owner_id, provider='runninghub' AS white, count(*) AS slots
-                        FROM jobs WHERE state IN (?,?,?,?) GROUP BY owner_id, white
+                        FROM jobs WHERE state IN (?,?,?,?)
+                        AND (NOT ? OR provider!='toapis' OR state IN (?,?)) GROUP BY owner_id, white
                     )
                     SELECT j.* FROM jobs AS j LEFT JOIN active AS a
                       ON a.owner_id IS j.owner_id AND a.white=(j.provider='runninghub')
@@ -263,7 +278,8 @@ class Store:
                       CASE WHEN j.state='queued' AND ? > 0 AND COALESCE(a.slots,0) >= ? THEN 1 ELSE 0 END,
                       CASE WHEN j.state='queued' AND ? > 0 THEN COALESCE(a.slots,0) ELSE 0 END,
                       j.next_at, j.created_at, j.id LIMIT 1""",
-                (*EXECUTING, *states, now, now, *providers, *submitters,
+                (*EXECUTING, bool(config and config.get("toapis_unlimited_inflight")), *LOCAL_SUBMISSION,
+                 *states, now, now, *providers, *submitters,
                  json.dumps(config.get("spec_slot_limits", {}) if config else {}), *EXECUTING,
                  preferred, preferred, preferred),
             ).fetchone()
@@ -288,7 +304,7 @@ class Store:
             if config:
                 current = db.execute("SELECT provider,capacity_model,capacity_resolution FROM jobs WHERE id=? AND state='queued'",
                                      (job["id"],)).fetchone()
-                if not current or not self.has_slot(config, current["provider"], self.active_counts(db)):
+                if not current or not self.has_slot(config, current["provider"], self.active_counts(db), self.relay_submissions(db, config)):
                     return False
                 key = "/".join(current)
                 cap = config.get("spec_slot_limits", {}).get(key)
@@ -303,6 +319,11 @@ class Store:
                    WHERE id=? AND state='queued'""",
                 (now, now, now, job["id"]),
             ).rowcount)
+
+    def defer(self, key, state, delay):
+        with self.connection() as db:
+            db.execute("UPDATE jobs SET next_at=MAX(next_at,?) WHERE id=? AND state=?",
+                       (time.time() + delay, key, state))
 
     def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0,
                checked_at=None, progress=None, completed_at=None, failure_code=None, expected=None,

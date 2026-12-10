@@ -264,7 +264,8 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
                 lines.append(f'jinyan_open_jobs{{provider="{row["provider"]}",state="{row["state"]}"}} {row["count"]}')
         for provider, measured in report["providers"].items():
             lines.append(f'jinyan_provider_rate_limits_15m{{provider="{provider}"}} {measured["rate_limits_15m"]}')
-            lines.append(f'jinyan_provider_active_limit{{provider="{provider}"}} {measured["effective_max_active"]}')
+            if measured["effective_max_active"] is not None:
+                lines.append(f'jinyan_provider_active_limit{{provider="{provider}"}} {measured["effective_max_active"]}')
             lines.append(f'jinyan_provider_samples{{provider="{provider}"}} {measured["samples"]}')
             for key in ("observed_jobs", "affected_jobs", "failed_jobs", "timed_out_jobs", "affected_percent", "timeouts_15m"):
                 lines.append(f'jinyan_provider_health_{key}{{provider="{provider}"}} {measured["health"][key]}')

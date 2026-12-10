@@ -425,7 +425,8 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
             for model, seconds in REFERENCE_DURATIONS.items()
         }
         if accounts:
-            result.update(managed=True, share_links_ready=settings["links_enabled"] and worker.share_resolver.ready)
+            result.update(managed=True, share_links_ready=settings["links_enabled"] and worker.share_resolver.ready,
+                          toapis_unlimited_inflight=settings["toapis_unlimited_inflight"])
         return jsonify(result)
 
     @app.post("/api/images/prepare/<operation>")

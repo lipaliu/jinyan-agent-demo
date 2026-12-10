@@ -31,7 +31,7 @@ async (page) => {
   await page.getByRole('combobox', { name: '处理队列', exact: true }).selectOption('preview');
   await page.getByRole('columnheader', { name: '平均执行（秒）', exact: true }).waitFor();
   await page.getByRole('row', { name: /^编码/ }).waitFor();
-  await page.getByRole('button', { name: '生成配置', exact: true }).click();
+  await page.locator('#admin-nav').getByRole('link', { name: '生成效果', exact: true }).click();
   await page.getByRole('heading', { name: '供应商实测与调度', exact: true }).waitFor();
   const quota = page.getByLabel('兼容预览存储配额（MiB）', { exact: true });
   await quota.fill('64');

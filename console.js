@@ -215,7 +215,7 @@ async function overview(host) {
   host.append(metrics([
     ['新任务渠道', labels[state.generation_provider], 'violet'],
     ['待处理与在途', count(totalOpen), 'amber'],
-    ['视频生成在途上限', count(state.settings.max_active), 'blue'],
+    [state.settings.toapis_unlimited_inflight ? '方舟在途上限' : '视频生成在途上限', count(state.settings.max_active), 'blue'],
     ['剩余磁盘', (state.disk.free / 2**30).toFixed(1) + ' GiB', 'green'],
   ]));
   const summary = card('服务状态', host);
@@ -229,6 +229,9 @@ async function overview(host) {
     + state.settings.max_active_per_user + ' 单，可借空闲位 · 每账号最多等待 ' + state.settings.max_queued_per_user + ' 单'));
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
   if (state.settings.paused) summary.append(pill('已暂停接收新任务', 'amber'));
+  if (state.settings.toapis_unlimited_inflight) {
+    summary.append(element('p', 'ToAPIs 本机同时准备和提交 1 条任务。显式渠道及分规格上限继续生效。'));
+  }
   if (state.diagnostics.queue_p95_seconds != null) {
     summary.append(element('p', '近 24 小时排队 P95 · ' + state.diagnostics.queue_p95_seconds +
       ' 秒 · ' + state.diagnostics.queue_samples_24h + ' 单'));
@@ -438,6 +441,8 @@ async function settings(host) {
     input(config, label, name, { type: 'number', min, max, value: state[name], required: true });
   }
   input(config, '暂停接收和提交新任务', 'paused', { type: 'checkbox', value: state.paused });
+  input(config, 'ToAPIs 提交后释放本地槽位', 'toapis_unlimited_inflight',
+    { type: 'checkbox', value: state.toapis_unlimited_inflight });
   input(config, '开放作品分享链接解析', 'links_enabled', { type: 'checkbox', value: state.links_enabled });
   input(config, '启用常用成片错峰预热', 'preview_warm_enabled', { type: 'checkbox', value: state.preview_warm_enabled });
   const preview = element('pre');
@@ -460,7 +465,8 @@ async function settings(host) {
   actions.append(changed, previewButton, save, output);
   for (const [name, fields] of [
     ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
-    ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds', 'max_queued_per_user', 'paused']],
+    ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds',
+      'max_queued_per_user', 'toapis_unlimited_inflight', 'paused']],
     ['查询重试、素材与预览', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled',
       'preview_cache_mib', 'preview_owner_soft_mib', 'preview_warm_enabled', 'preview_warm_hour_utc', 'preview_warm_window_hours']],
     ['预检与转码告警', ['preflight_queue_count', 'preflight_queue_seconds', 'preflight_running_seconds',
@@ -510,7 +516,8 @@ async function providerCapacity(host, updateRevision) {
     list.replaceChildren();
     for (const [provider, metrics] of Object.entries(report.providers)) {
       const pane = element('details');
-      pane.append(element('summary', names[provider] + ' · 生效并发 ' + metrics.effective_max_active + ' · 样本 ' + metrics.samples + ' 单'));
+      pane.append(element('summary', names[provider] + ' · 生效并发 ' + (metrics.effective_max_active ?? '按本地提交限制') +
+        ' · 样本 ' + metrics.samples + ' 单'));
       const phases = [
         ['排队', 'queue'], ['准备素材', 'preparation'], ['提交请求', 'submit_request'],
         ['上游生成', 'generation'], ['归档', 'archive'],

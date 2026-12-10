@@ -26,7 +26,7 @@ DEFAULTS = {
     "default_resolution": DEFAULT_RESOLUTION, "default_ratio": DEFAULT_RATIO,
     "default_audio": False, "prompt": "", "poll_seconds": 5, "retry_limit": 8,
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
-    "max_white_active": 1, "submit_interval_seconds": 1,
+    "max_white_active": 1, "submit_interval_seconds": 1, "toapis_unlimited_inflight": False,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
     "preview_cache_mib": 1024, "preview_owner_soft_mib": 256, "provider_limits": {}, "spec_slot_limits": {},
     "preview_warm_enabled": False, "preview_warm_hour_utc": 18, "preview_warm_window_hours": 3,
@@ -345,7 +345,7 @@ class Control:
         if (not isinstance(models, list) or not models or any(not isinstance(m, str) or m not in MODELS for m in models)
                 or len(models) != len(set(models)) or values["default_model"] not in models):
             raise ValueError("模型目录或默认模型无效。")
-        for key in ("default_audio", "paused", "links_enabled", "preview_warm_enabled"):
+        for key in ("default_audio", "paused", "links_enabled", "preview_warm_enabled", "toapis_unlimited_inflight"):
             if type(values[key]) is not bool:
                 raise ValueError("开关配置无效。")
         for key, low, high in (
