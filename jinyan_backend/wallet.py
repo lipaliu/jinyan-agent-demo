@@ -119,10 +119,12 @@ def quote(db, owner, model, duration):
             "allowed": not blocked_reason, "blocked_reason": blocked_reason}
 
 
-def admit(db, job_id, owner, spec, expected=None):
+def admit(db, job_id, owner, spec, expected=None, *, expected_points=None):
     charge = quote(db, owner, spec["model"], spec["duration"])
     if expected is not None and expected != charge["rate_revision"]:
         raise SettingsConflict("模型积分规则已变化，请重新查看积分预估。")
+    if expected_points is not None and expected_points != charge["points"]:
+        raise SettingsConflict("当前积分预估已变化，请重新确认再提交。")
     if not charge["allowed"]:
         raise InsufficientPoints(charge["blocked_reason"])
     if charge["account_type"] == "external" and charge["points"] and expected is None:
@@ -174,8 +176,10 @@ def packages(store, *, published=False):
 
 
 def order_view(row):
-    keys = ("id", "owner_id", "package_title", "points", "amount_fen", "state", "created_at", "updated_at")
-    return {key: row[key] for key in keys}
+    keys = ("id", "owner_id", "package_title", "points", "amount_fen", "state", "created_at", "updated_at", "reversed_at")
+    expires = row["created_at"] + 7 * 86400
+    return {**{key: row[key] for key in keys}, "expires_at": expires,
+            "overdue": row["state"] == "pending" and expires < time.time()}
 
 
 def orders(store, *, owner=None, offset=0):
@@ -183,7 +187,8 @@ def orders(store, *, owner=None, offset=0):
         rows = db.execute("""SELECT o.*,u.username FROM point_orders AS o JOIN users AS u ON u.id=o.owner_id
                               WHERE (? IS NULL OR o.owner_id=?) ORDER BY o.created_at DESC,o.id DESC LIMIT 51 OFFSET ?""",
                           (owner, owner, offset)).fetchall()
-        result = [({**order_view(row), "username": row["username"], "receipt": row["receipt"]}
+        result = [({**order_view(row), "username": row["username"], "receipt": row["receipt"],
+                    "reverse_evidence": row["reverse_evidence"]}
                    if owner is None else order_view(row)) for row in rows[:50]]
         return {"items": result, "next_offset": offset + 50 if len(rows) > 50 else None}
 
@@ -218,7 +223,7 @@ def cancel_order(store, owner, ident):
                                (time.time(), owner, ident)).rowcount)
 
 
-def accept_order(store, ident, receipt, amount_fen, actor):
+def accept_order(store, ident, receipt, amount_fen, actor, *, late_review=""):
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         order = db.execute("SELECT * FROM point_orders WHERE id=?", (ident,)).fetchone()
@@ -230,6 +235,8 @@ def accept_order(store, ident, receipt, amount_fen, actor):
             return order_view(order)
         if order["state"] != "pending":
             raise SettingsConflict("该订单已处理或已取消。")
+        if order_view(order)["overdue"] and len(late_review) < 8:
+            raise SettingsConflict("订单已过付款期限，请注明迟到付款的核实依据。")
         if db.execute("SELECT 1 FROM point_orders WHERE receipt=?", (receipt,)).fetchone():
             raise SettingsConflict("这条收款凭证已用于其他订单。")
         now = time.time()
@@ -237,5 +244,28 @@ def accept_order(store, ident, receipt, amount_fen, actor):
                    (receipt, actor, now, ident))
         db.execute("INSERT INTO points_ledger VALUES (?,?,?,?,?,?)",
                    ("order:" + ident, order["owner_id"], order["points"], "套餐到账 · " + order["package_title"], actor, now))
-        audit_event(db, actor, "point_order_paid", ident, {"amount_fen": amount_fen, "points": order["points"]})
+        audit_event(db, actor, "point_order_paid", ident, {
+            "amount_fen": amount_fen, "points": order["points"], "late_review": late_review,
+        })
+        return order_view(db.execute("SELECT * FROM point_orders WHERE id=?", (ident,)).fetchone())
+
+
+def reverse_order(store, ident, evidence, actor):
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        order = db.execute("SELECT * FROM point_orders WHERE id=?", (ident,)).fetchone()
+        if not order:
+            return None
+        if order["reversed_at"] and order["reverse_evidence"] == evidence:
+            return order_view(order)
+        if order["state"] != "paid" or order["reversed_at"]:
+            raise SettingsConflict("仅可冲正尚未处理的已核款订单。")
+        if account_points(db, order["owner_id"])["available"] < order["points"]:
+            raise SettingsConflict("账户可用积分不足，需先核对已使用或预留的积分。")
+        now = time.time()
+        db.execute("UPDATE point_orders SET reversed_at=?,reverse_evidence=?,reversed_by=?,updated_at=? WHERE id=?",
+                   (now, evidence, actor, now, ident))
+        db.execute("INSERT INTO points_ledger VALUES (?,?,?,?,?,?)",
+                   ("order-reversal:" + ident, order["owner_id"], -order["points"], "已核款订单冲正", actor, now))
+        audit_event(db, actor, "point_order_reversed", ident, {"points": order["points"], "evidence": evidence})
         return order_view(db.execute("SELECT * FROM point_orders WHERE id=?", (ident,)).fetchone())

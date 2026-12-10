@@ -1,5 +1,6 @@
 """Validate local media and stage video in a private TOS bucket."""
 import base64
+from collections import OrderedDict
 import hashlib
 from fractions import Fraction
 from io import BytesIO
@@ -9,9 +10,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from time import monotonic
 from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError
+
+from .video_options import matches_output_size
 
 
 MIB = 1024 * 1024
@@ -20,6 +24,7 @@ VIDEO_LIMIT = 200 * MIB
 RESULT_LIMIT = 512 * MIB
 IMAGE_TYPES = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
 VIDEO_CODECS = {"h264", "hevc"}
+REFERENCE_DURATIONS = {"seedance-2.0": 15, "seedance-2.5": 30}
 PRIVATE_TOS_ENDPOINT = "tos-cn-beijing.ivolces.com"
 DEFAULT_TOS_REGION = "cn-beijing"
 TOS_REGIONS = {DEFAULT_TOS_REGION, "cn-shanghai"}
@@ -50,6 +55,7 @@ def probe_video(path):
             "width": int(stream["width"]),
             "height": int(stream["height"]),
             "fps": float(Fraction(stream["avg_frame_rate"])),
+            "has_audio": any(track.get("codec_type") == "audio" for track in info["streams"]),
         }
     except FileNotFoundError:
         raise MediaError("缺少 ffprobe，无法核验视频文件。") from None
@@ -62,7 +68,7 @@ def probe_video(path):
 
 def model_video_constraints(metadata, model):
     width, height = metadata["width"], metadata["height"]
-    max_seconds = 15 if model == "seedance-2.0" else 30
+    max_seconds = REFERENCE_DURATIONS[model]
     max_pixels = 8_295_044 if model == "seedance-2.0" else 8_847_360
     if not 2 <= metadata["duration"] <= max_seconds:
         raise MediaError(f"该模型的参考视频时长须为 2 至 {max_seconds} 秒。")
@@ -81,21 +87,23 @@ def video_container(path):
     return ("mov", "video/quicktime") if header[8:12] == b"qt  " else ("mp4", "video/mp4")
 
 
-def verify_result(path, expected_duration=None):
+def verify_result(path, *, duration=None, model=None, resolution=None, ratio=None, audio=None):
     if video_container(path)[0] != "mp4":
         raise MediaError("成片容器须为 MP4。")
     metadata = probe_video(path)
-    if expected_duration is not None:
-        duration = metadata["video_duration"]
-        if not math.isfinite(duration) or abs(duration - expected_duration) > 0.5:
-            raise MediaError(f"成片视频流时长 {duration:.2f} 秒，与请求的 {expected_duration} 秒不符。")
-        if metadata["height"] <= 0 or abs(metadata["width"] / metadata["height"] - 9 / 16) > 0.02:
-            raise MediaError("成片画面比例与请求的 9:16 不符。")
+    if duration is not None:
+        actual = metadata["video_duration"]
+        if not math.isfinite(actual) or abs(actual - duration) > 0.5:
+            raise MediaError(f"成片视频流时长 {actual:.2f} 秒，与请求的 {duration} 秒不符。")
+    if resolution and ratio and not matches_output_size(metadata["width"], metadata["height"], model, resolution, ratio):
+        raise MediaError(f"成片尺寸 {metadata['width']}×{metadata['height']} 与请求的 {resolution}、{ratio} 不符。")
+    if audio is not None and audio != metadata["has_audio"]:
+        raise MediaError("成片音轨与请求的声音设置不符。")
     try:
         subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2",
              "-i", str(path), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
-            check=True, capture_output=True, timeout=60,
+            check=True, capture_output=True, timeout=180 if resolution == "4k" else 60,
         )
     except FileNotFoundError:
         raise MediaError("缺少 FFmpeg，无法完整校验成片。") from None
@@ -179,6 +187,7 @@ class TosStorage:
         self.client = client
         self.signer = signer
         self.bucket = bucket
+        self.staged_objects = OrderedDict()
 
     @classmethod
     def from_env(cls):
@@ -225,8 +234,16 @@ class TosStorage:
 
         key = f"jinyan/references/{path.name}"
         try:
-            with path.open("rb") as stream:
-                self.client.put_object(self.bucket, key, content=stream, content_type=mime)
+            stat = path.stat()
+            identity = (stat.st_size, stat.st_mtime_ns)
+            cached = self.staged_objects.get(key)
+            if not cached or cached[0] != identity or cached[1] < monotonic():
+                with path.open("rb") as stream:
+                    self.client.put_object(self.bucket, key, content=stream, content_type=mime)
+                self.staged_objects[key] = (identity, monotonic() + 600)
+            self.staged_objects.move_to_end(key)
+            if len(self.staged_objects) > 256:
+                self.staged_objects.popitem(last=False)
             signed = self.signer.pre_signed_url(
                 tos.HttpMethodType.Http_Method_Get, self.bucket, key, expires=expires
             ).signed_url

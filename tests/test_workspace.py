@@ -9,6 +9,7 @@ from uuid import uuid4
 from PIL import Image
 
 from jinyan_backend.api import create_app
+from jinyan_backend.runninghub import WHITE_MODEL
 from jinyan_backend.console import restore_connections
 from jinyan_backend.links import resolve
 from jinyan_backend.store import Store
@@ -134,6 +135,98 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.second.get(status).json["jobs"], [])
         self.assertEqual(self.admin.get(receipt).status_code, 404)
         self.assertEqual(self.creator.get("/api/jobs/status?id=bad").status_code, 400)
+
+    def test_operator_can_see_queue_status_without_access_to_another_account_media_or_cancel(self):
+        self.store.control.create_user("operator", PASSWORD, "admin")
+        staff = self.login("operator")
+        job = self.creator.post("/api/jobs", json=self.spec()).json
+        path = "/api/jobs/" + job["id"]
+        self.assertFalse(staff.get(path).json["can_cancel"])
+        self.assertEqual(staff.post(path + "/cancel").status_code, 403)
+        self.store.update(job["id"], "succeeded")
+        self.assertIsNone(staff.get(path).json["video_url"])
+        self.assertEqual(staff.get(path + "/video").status_code, 403)
+        scene = self.image(self.creator)
+        self.assertEqual(staff.get(f"/api/scenes/{scene}/image").status_code, 404)
+
+    def test_runninghub_uncertain_receipt_requires_audited_super_admin_review(self):
+        self.worker.runninghub = Mock(ready=True)
+        original = self.store.create(
+            str(uuid4()), {"model": WHITE_MODEL, "title": "原白模单", "duration": None, "references": {
+                "video": {"url": "https://example.douyinvod.com/fixture.mp4"}}},
+            owner=self.user["id"], provider="runninghub",
+        )
+        self.store.update(original["id"], "submit_unknown")
+        receipt = "1234567890123456"
+        self.worker.runninghub.query.return_value = {"id": receipt, "status": "running"}
+        path = f"/api/jobs/{original['id']}/reconcile"
+        self.assertEqual(self.creator.post(path, json={"task_id": receipt}).status_code, 403)
+        self.assertEqual(self.admin.post(path, json={"task_id": receipt}).status_code, 400)
+        payload = {"task_id": receipt, "evidence": "已核对提交时间及目标转换工作流"}
+        self.assertEqual(self.admin.post(path, json=payload).json["task_id"], receipt)
+        self.assertEqual(self.admin.post(path, json=payload).json["task_id"], receipt)
+        self.worker.runninghub.query.assert_called_once_with(receipt)
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE action='runninghub_receipt_reconcile'").fetchone()[0], 1)
+
+    def test_provider_account_binding_prevents_dispatch_after_an_unidentified_key_change(self):
+        self.ark.key = "old-offline-key"
+        job_id = self.creator.post("/api/jobs", json=self.spec()).json["id"]
+        self.ark.key = "different-offline-key"
+        self.worker.tick()
+        record = self.store.get(job_id)
+        self.assertEqual((record["state"], record["failure_code"]), ("queued", "provider_account_changed"))
+        self.assertEqual(self.ark.receipts, [])
+        self.ark.key = "old-offline-key"
+        with self.store.connection() as db:
+            db.execute("UPDATE jobs SET next_at=0 WHERE id=?", (job_id,))
+        self.worker.tick()
+        self.assertEqual(self.store.get(job_id)["state"], "provider_queued")
+
+    def test_image_edit_is_persisted_and_owner_can_fetch_validated_result(self):
+        with patch.dict("os.environ", {"JINYAN_SEEDREAM_MODEL": "seedream-fixture"}):
+            self.app = create_app(self.worker, accounts=True)
+        creator = self.login("creator-one")
+        other = self.login("creator-two")
+        image = BytesIO()
+        Image.new("RGB", (320, 400), "red").save(image, "JPEG")
+        raw_image = image.getvalue()
+        request_id = str(uuid4())
+        route = "/api/images/prepare/flat-lay?async=1"
+        first = creator.post(route, data={"file": (BytesIO(raw_image), "source.jpg"), "request_id": request_id})
+        self.assertEqual(first.status_code, 202, first.json)
+        task = first.json
+        again = creator.post(route, data={"file": (BytesIO(raw_image), "source.jpg"), "request_id": request_id})
+        self.assertEqual(again.json["id"], task["id"])
+        images = self.app.extensions["jinyan_image_jobs"]
+        editor = Mock(return_value=BytesIO(raw_image))
+        self.assertTrue(images.tick(editor))
+        self.assertFalse(images.tick(editor))
+        editor.assert_called_once()
+        result = creator.get("/api/images/jobs/" + task["id"]).json
+        self.assertEqual(result["state"], "succeeded")
+        with creator.get(result["result_url"]) as preview:
+            self.assertEqual(preview.data, raw_image)
+        self.assertEqual(other.get(result["result_url"]).status_code, 404)
+        self.assertIsNone(other.get("/api/images/jobs?operation=flat-lay").json["job"])
+        with self.store.connection() as db:
+            db.execute("UPDATE image_jobs SET state='running' WHERE id=?", (task["id"],))
+        images.recover()
+        self.assertEqual(creator.get("/api/images/jobs/" + task["id"]).json["state"], "succeeded")
+
+    def test_cost_import_previews_conflicts_and_replays_without_extra_entries(self):
+        job_id = self.creator.post("/api/jobs", json=self.spec()).json["id"]
+        self.store.update(job_id, "provider_queued", task_id="cgt-jinyan-verify-invoice")
+        header = "provider,task_id,amount_fen,evidence\n"
+        item = "ark,cgt-jinyan-verify-invoice,1278,fixture receipt"
+        unknown = "\nark,cgt-jinyan-missing,1,unmatched"
+        route = "/api/admin/billing/import"
+        self.assertEqual(self.admin.post(route, json={"csv": header + item, "apply": False}).json["items"][0]["status"], "new")
+        self.assertEqual(self.admin.post(route, json={"csv": header + item + unknown, "apply": True}).status_code, 409)
+        self.assertEqual(self.admin.post(route, json={"csv": header + item, "apply": True}).json["written"], 1)
+        self.assertEqual(self.admin.post(route, json={"csv": header + item, "apply": True}).json["written"], 0)
+        self.assertEqual(self.admin.post(route, json={"csv": header + item.replace("1278", "999"), "apply": True}).status_code, 409)
+        self.assertEqual(len(self.admin.get(f"/api/admin/billing/{job_id}/evidence").json["items"]), 1)
 
     def test_scene_pagination_and_folder_archive_respect_ownership_and_revisions(self):
         route = "/api/scenes/folders"

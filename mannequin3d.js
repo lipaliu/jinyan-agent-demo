@@ -122,6 +122,9 @@ export class ParametricMannequinRenderer {
         if (this.visible) this.invalidate();
       }).observe(canvas);
       new ResizeObserver(() => this.invalidate()).observe(canvas);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) this.invalidate();
+      });
     }
   }
 
@@ -667,11 +670,11 @@ export class ParametricMannequinRenderer {
   invalidate() {
     if (this.manual) return;
     this.settlingFrames = 36;
-    if (!this.visible || this.frame !== null) return;
+    if (!this.visible || document.hidden || this.frame !== null) return;
     this.lastFrameTime = performance.now();
     const tick = (now) => {
       this.frame = null;
-      if (!this.visible) return;
+      if (!this.visible || document.hidden) return;
       this.stepInterpolation(now);
       this.render();
       this.settlingFrames = Math.max(0, this.settlingFrames - 1);

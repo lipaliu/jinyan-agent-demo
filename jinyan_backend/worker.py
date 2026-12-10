@@ -1,5 +1,6 @@
 """Run persisted tasks independently of browser requests."""
 from collections import OrderedDict
+from hashlib import sha256
 import json
 import math
 import re
@@ -11,8 +12,9 @@ import time
 
 from .links import LinkError, ShareResolver
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
+from .operations import dispatch_metrics
 from .runninghub import RunningHub, WHITE_MODEL
-from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
+from .seedance import IMAGE_REFERENCE_FIELDS, PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
 from .toapis import check_references, create_relay_payload
 from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION
@@ -23,7 +25,10 @@ RETRY_LIMIT = 8
 HEARTBEAT_TIMEOUT = 300
 OPERATIONS_INTERVAL = 60
 REFERENCE_REUSE_SECONDS = 600
-STAGES = {"submit": ("queued",), "poll": ("provider_queued", "running"), "archive": ("downloading",)}
+ARCHIVE_URL_REUSE_SECONDS = 600
+BACKGROUND_POLL_INTERVAL = 60
+BACKGROUND_POLL_WINDOW = 24 * 60 * 60
+STAGES = {"submit": ("queued",), "poll": ("provider_queued", "running", "query_failed"), "archive": ("downloading",)}
 WORKER_LANES = tuple((channel, stage) for channel in ("seedance", WHITE_MODEL) for stage in STAGES)
 PROVIDER_NAMES = {"ark": "方舟", "toapis": "ToAPIs", "runninghub": "RunningHub"}
 STATUS_EXPLAINED = {
@@ -76,7 +81,27 @@ def view_job(job):
         "usage": json.loads(job["provider_usage"]) if job.get("provider_usage") else None,
         "points": job.get("customer_points"), "points_state": job.get("points_state"),
         "points_account_type": job.get("points_account_type"),
+        "background_check": bool(state == "query_failed"
+                                 and (job.get("background_poll_until") or 0) > time.time()),
+        "result_metadata": json.loads(job["result_metadata"]) if job.get("result_metadata") else None,
     }
+
+
+def completion_urls(response):
+    content = response.get("content")
+    if not isinstance(content, dict):
+        return []
+    return list(dict.fromkeys(url for url in (content.get("video_url"), content.get("fallback_url"))
+                              if isinstance(url, str) and 0 < len(url) <= 4096))
+
+
+def view_job_for(job, user):
+    result = view_job(job)
+    allowed = not user or user["id"] == job["owner_id"] or user["is_super_admin"]
+    if not allowed:
+        result.update(video_url=None, download_url=None, result_metadata=None)
+    result["can_cancel"] = bool(allowed and job["state"] == "queued")
+    return result
 
 
 class Worker:
@@ -109,6 +134,26 @@ class Worker:
     def job_provider(self, job):
         return {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}[job["provider"]]
 
+    def provider_binding(self, provider, client=None):
+        account = os.getenv("JINYAN_" + provider.upper() + "_ACCOUNT_ID", "").strip()
+        provider_client = client if client is not None else self.job_provider({"provider": provider})
+        key = getattr(provider_client, "key", None)
+        if account:
+            identity = "account:" + account
+        elif isinstance(key, str) and key:
+            identity = "key:" + key
+        else:
+            return None
+        return sha256((provider + ":" + identity).encode()).hexdigest()
+
+    def bind_settings(self, config, provider):
+        return {**config, "provider_binding": self.provider_binding(provider)} if config is not None else None
+
+    def original_account(self, job, client):
+        config = json.loads(job["config"]) if job.get("config") else {}
+        binding = config.get("provider_binding")
+        return not binding or binding == self.provider_binding(job["provider"], client)
+
     def recover(self):
         self.store.recover()
 
@@ -122,6 +167,7 @@ class Worker:
                             FROM jobs WHERE state IN ('queued','preparing','submitting','provider_queued','running',
                             'downloading','submit_unknown','query_failed','archive_failed')
                             GROUP BY provider,state ORDER BY provider,state""").fetchall()
+            metrics = dispatch_metrics(db)
         disk = shutil.disk_usage(self.store.root)
         by_state = [dict(row) for row in states]
         alerts = []
@@ -129,11 +175,14 @@ class Worker:
             alerts.append("磁盘占用达到 80%")
         if self.stalled_workers():
             alerts.append("任务进程心跳超过五分钟")
+        if metrics["aged_hold_jobs"]:
+            alerts.append(f"有 {metrics['aged_hold_jobs']} 单的积分预留已超过六小时")
         if any(row["state"] == "queued" and time.time() - row["oldest"] > 600 for row in by_state):
             alerts.append("有任务已排队十分钟")
         if any(row["state"] in ("submit_unknown", "query_failed", "archive_failed") for row in by_state):
             alerts.append("有上游单号、查询或成片归档待处理")
-        return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2)}
+        return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2),
+                **metrics}
 
     def relay_reference(self, relay, owner, path, mime, identity):
         cache_key = (owner, relay, relay.key, mime, identity)
@@ -203,11 +252,25 @@ class Worker:
         prompt = config.get("prompt", "")
         payload = (create_relay_payload(spec, refs, job["request_id"], prompt=prompt)
                    if relay else create_payload(spec, refs, prompt=prompt))
-        if not self.store.transition(job["id"], "preparing", "submitting"):
+        submission = {
+            "prompt": payload["prompt"] if relay else payload["content"][0]["text"],
+            "reference_roles": [role for role in ("video", *IMAGE_REFERENCE_FIELDS) if role in refs],
+            "settings_revision": config.get("revision"), "upstream_model": payload["model"],
+        }
+        video = spec["references"]["video"]
+        if not relay and ("upload_id" in video or "white_job_id" in video):
+            filename = (self.store.asset(video["upload_id"])["filename"] if "upload_id" in video
+                        else self.store.output(video["white_job_id"]).name)
+            submission["staged_reference"] = {
+                "object": "jinyan/references/" + filename,
+                "signed_until": time.time() + config.get("tos_expires", 86400),
+            }
+        if not self.store.transition(job["id"], "preparing", "submitting", submission_details=submission):
             return
+        submitted = self.store.get(job["id"])
         self.space_submission(job["provider"], limits)
         receipt = provider.create(payload)
-        self.store.update(job["id"], "provider_queued", task_id=receipt, delay=config.get("poll_seconds", self.poll_seconds))
+        self.update_job(submitted, "provider_queued", task_id=receipt, delay=config.get("poll_seconds", self.poll_seconds))
 
     def submit_white_model(self, job, spec, limits):
         ident = job["id"]
@@ -238,13 +301,17 @@ class Worker:
                 temporary.unlink(missing_ok=True)
         if not self.store.transition(ident, "preparing", "submitting"):
             return
+        submitted = self.store.get(ident)
         self.space_submission("runninghub", limits)
         receipt = self.runninghub.create(filename)
-        self.store.update(ident, "provider_queued", task_id=receipt, delay=self.poll_seconds)
+        self.update_job(submitted, "provider_queued", task_id=receipt, delay=self.poll_seconds)
 
     def space_submission(self, provider, limits):
         if limits:
             self.store.delay_provider_submission(provider, limits["submit_interval_seconds"])
+
+    def update_job(self, job, state, **fields):
+        return self.store.update(job["id"], state, expected=(job["state"], job["state_revision"]), **fields)
 
     def poll(self, job):
         provider = self.job_provider(job)
@@ -252,27 +319,33 @@ class Worker:
         maximum_wait = config.get("provider_wait_minutes", 0)
         # A restored query gets a fresh observation even if the original task is old.
         deadline_origin = max(job.get("provider_started_at") or 0, job.get("query_resumed_at") or 0)
-        if maximum_wait and deadline_origin and time.time() - deadline_origin > maximum_wait * 60:
-            self.store.update(job["id"], "query_failed", error="等待超过后台设定的时限，仍可按原单号恢复查询。")
+        background = job["state"] == "query_failed"
+        if not background and maximum_wait and deadline_origin and time.time() - deadline_origin > maximum_wait * 60:
+            self.update_job(job, "query_failed", error="任务等待超时，金颜仍会在后台查询原单。",
+                            background_until=time.time() + BACKGROUND_POLL_WINDOW, delay=BACKGROUND_POLL_INTERVAL)
             return
         name = PROVIDER_NAMES[job["provider"]]
         raw = provider.query(job["task_id"])
         self.store.record_usage(job["id"], raw.get("usage"))
         state = raw.get("status")
-        key = job["id"]
         checked_at = time.time()
         if state in ("queued", "running"):
+            if background:
+                self.update_job(job, "query_failed", delay=BACKGROUND_POLL_INTERVAL, checked_at=checked_at,
+                                error=job["error"])
+                return
             progress = raw.get("progress")
             if type(progress) not in (int, float) or not math.isfinite(progress) or not 0 < progress < 100:
                 progress = None
-            self.store.update(key, "provider_queued" if state == "queued" else "running",
+            self.update_job(job, "provider_queued" if state == "queued" else "running",
                               delay=config.get("poll_seconds", self.poll_seconds), checked_at=checked_at,
                               progress=min(99, max(1, round(progress))) if progress is not None else None)
         elif state == "succeeded":
             completed_at = raw.get("completed_at") or raw.get("finished_at")
             if type(completed_at) not in (int, float) or not job["created_at"] - 60 <= completed_at <= checked_at + 60:
                 completed_at = checked_at
-            self.store.update(key, "downloading", checked_at=checked_at, completed_at=completed_at)
+            self.update_job(job, "downloading", checked_at=checked_at, completed_at=completed_at,
+                            archive_urls=completion_urls(raw))
         elif state == "failed":
             details = raw.get("error")
             code = details.get("code") if isinstance(details, dict) else None
@@ -280,42 +353,55 @@ class Worker:
             message = f"{name} 返回任务失败，请在控制台按任务单号查看详情。"
             if is_portrait_error(code):
                 message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
-            self.store.update(key, "failed", error=message, checked_at=checked_at, failure_code=code)
+            self.update_job(job, "failed", error=message, checked_at=checked_at, failure_code=code)
         elif state in ("cancelled", "canceled", "expired"):
-            self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired", checked_at=checked_at)
+            self.update_job(job, "cancelled" if state in ("cancelled", "canceled") else "expired", checked_at=checked_at)
         else:
             raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True)
 
     def archive(self, job, provider):
         result = self.store.output(job["id"])
         spec = json.loads(job["spec"])
-        duration = None if spec["model"] == WHITE_MODEL else spec["duration"]
+        expected = {} if spec["model"] == WHITE_MODEL else {
+            "duration": spec["duration"], "model": spec["model"],
+            "resolution": spec.get("resolution", DEFAULT_RESOLUTION),
+            "ratio": spec.get("ratio", DEFAULT_RATIO), "audio": spec.get("audio"),
+        }
         if result.is_file():
             try:
-                verify_result(result, duration)
+                metadata = verify_result(result, **expected)
             except MediaError:
                 # An interrupted or older archive can be replaced after a fresh verified download.
                 pass
             else:
-                self.store.update(job["id"], "succeeded")
+                self.update_job(job, "succeeded", result_metadata=metadata)
                 return
         reserve_space(self.store.root, RESULT_LIMIT)
+        cached = time.time() - (job.get("archive_urls_at") or 0) < ARCHIVE_URL_REUSE_SECONDS
+        urls = json.loads(job["archive_urls"]) if cached and job.get("archive_urls") else []
+        if urls:
+            try:
+                self.download_result(job, provider, result, urls, expected)
+                return
+            except ArkError as error:
+                cached_failure = error
+        else:
+            cached_failure = None
         response = provider.query(job["task_id"])
         self.store.record_usage(job["id"], response.get("usage"))
-        content = response.get("content")
-        urls = list(dict.fromkeys(
-            url for url in (content.get("video_url"), content.get("fallback_url"))
-            if isinstance(url, str) and url
-        )) if isinstance(content, dict) else []
-        if not urls:
-            raise ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
+        refreshed = [url for url in completion_urls(response) if url not in urls]
+        if not refreshed:
+            raise cached_failure or ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
+        self.download_result(job, provider, result, refreshed, expected)
+
+    def download_result(self, job, provider, result, urls, expected):
         temporary = result.with_suffix(".part")
         for url in urls:
             try:
                 provider.download(url, temporary)
-                verify_result(temporary, duration)
+                metadata = verify_result(temporary, **expected)
                 temporary.replace(result)
-                self.store.update(job["id"], "succeeded")
+                self.update_job(job, "succeeded", result_metadata=metadata)
                 return
             except MediaError as error:
                 failure = ArkError(f"成片无法通过校验。{error}", retryable=True)
@@ -327,13 +413,18 @@ class Worker:
 
     def report_failure(self, job, message, *, code=None):
         state = job["state"]
+        if state == "query_failed":
+            self.update_job(job, state, error=job["error"], delay=BACKGROUND_POLL_INTERVAL, failure_code=code)
+            return
         if state == "downloading":
             result = "archive_failed"
         elif job["task_id"]:
             result = "query_failed"
         else:
             result = "failed"
-        self.store.update(job["id"], result, error=message, failure_code=code)
+        current = self.store.get(job["id"]) if state == "queued" else job
+        if current and (state != "queued" or current["state"] in ("queued", "preparing", "submitting")):
+            self.update_job(current, result, error=message, failure_code=code)
 
     def tick(self, channel=None, stage=None):
         clients = {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}
@@ -354,6 +445,13 @@ class Worker:
         white_model = spec["model"] == WHITE_MODEL
         provider = clients[job["provider"]]
         try:
+            if not self.original_account(job, provider):
+                message = "当前凭据与原任务渠道账号不一致，请检查原渠道配置。"
+                if state == "queued":
+                    self.update_job(job, state, error=message, delay=60, failure_code="provider_account_changed")
+                else:
+                    self.report_failure(job, message, code="provider_account_changed")
+                return True
             if state == "queued":
                 if white_model:
                     self.submit_white_model(job, spec, limits)
@@ -369,7 +467,10 @@ class Worker:
             retry_limit = config.get("retry_limit", RETRY_LIMIT)
             interval = config.get("poll_seconds", self.poll_seconds)
             delay = max(min(300, interval * (2 ** attempts)), error.retry_after or 0)
-            if error.uncertain:
+            if state == "query_failed":
+                self.update_job(job, state, error=job["error"], delay=max(BACKGROUND_POLL_INTERVAL, delay),
+                                attempts=min(attempts, RETRY_LIMIT), failure_code=error.code)
+            elif error.uncertain:
                 self.store.update(job["id"], "submit_unknown", error=SUBMISSION_UNKNOWN)
             elif state == "queued" and error.status == 429 and error.retryable:
                 # An explicit 429 means the provider refused the upload or submission.
@@ -387,7 +488,7 @@ class Worker:
             elif (error.retryable or authorization_error) and state != "queued" and attempts < retry_limit:
                 if authorization_error:
                     delay = max(30, delay)
-                self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts,
+                self.update_job(job, state, error=str(error), delay=delay, attempts=attempts,
                                   failure_code=error.code)
             else:
                 self.report_failure(job, str(error), code=error.code)

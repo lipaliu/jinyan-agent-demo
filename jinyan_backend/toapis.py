@@ -1,14 +1,16 @@
 """ToAPIs Seedance generation, media uploads and task queries."""
+import json
 import re
 from urllib.parse import quote
 
-from .media import MediaError
-from .seedance import Ark, ArkError, create_payload, public_https
+from .media import MediaError, probe_video
+from .seedance import IMAGE_REFERENCE_FIELDS, Ark, ArkError, create_payload, public_https
 
 
 MODELS = {"seedance-2.0": "seedance-2", "seedance-2.5": "seedance-2-5"}
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,127}")
 VIDEO_UPLOAD_LIMIT = 50_000_000
+REFERENCE_SECONDS_LIMIT = 15
 UNSUPPORTED_ASSET = "ToAPIs 不接受方舟素材 ID，请使用上传文件或公网 HTTPS 直链。"
 
 
@@ -68,12 +70,19 @@ def check_references(store, spec):
             uploaded = store.asset(reference["upload_id"])
             if not uploaded:
                 raise MediaError("本地参考视频记录已丢失，请重新上传。")
-            if uploaded["size"] > VIDEO_UPLOAD_LIMIT or uploaded["metadata"]["duration"] > 15:
-                raise MediaError("ToAPIs 本地参考视频须为 2–15 秒且不超过 50 MB。")
+            check_local_video(uploaded["size"], uploaded["metadata"])
         if "white_job_id" in reference:
             path = store.output(reference["white_job_id"])
-            if not path.is_file() or path.stat().st_size > VIDEO_UPLOAD_LIMIT:
-                raise MediaError("ToAPIs 白模参考视频不存在或超过 50 MB。")
+            if not path.is_file():
+                raise MediaError("白模参考视频已不可用。")
+            job = store.get(reference["white_job_id"])
+            metadata = json.loads(job["result_metadata"]) if job and job.get("result_metadata") else probe_video(path)
+            check_local_video(path.stat().st_size, metadata)
+
+
+def check_local_video(size, metadata):
+    if size > VIDEO_UPLOAD_LIMIT or not 2 <= metadata["duration"] <= REFERENCE_SECONDS_LIMIT:
+        raise MediaError("ToAPIs 本地参考视频与白模须为 2–15 秒且不超过 50 MB。")
 
 
 def create_relay_payload(spec, references, request_id, *, prompt=""):
@@ -90,7 +99,7 @@ def create_relay_payload(spec, references, request_id, *, prompt=""):
         "video_with_roles": [],
         "image_with_roles": [],
     }
-    for role in ("video", "garment", "character", "scene", "pose", "pose_end"):
+    for role in ("video", *IMAGE_REFERENCE_FIELDS):
         if role not in references:
             continue
         kind = "video" if role == "video" else "image"

@@ -89,6 +89,16 @@ class BackendTests(unittest.TestCase):
     def upload(self, kind, data, name):
         return self.client.post("/api/assets", data={"kind": kind, "file": (BytesIO(data), name)})
 
+    def make_result(self, size, duration):
+        path = Path(self.temp.name) / "expected-result.mp4"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"color=size={size}:rate=24",
+             "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+             "-threads", "2", str(path)],
+            check=True, capture_output=True, timeout=30,
+        )
+        return path.read_bytes()
+
     def test_share_preview_and_job_use_same_resolved_media(self):
         self.worker.share_resolver = ShareResolver("fixture-key")
         share = "https://v.douyin.com/work/"
@@ -131,6 +141,29 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(resolve(share, "fixture-key"), media)
             self.assertEqual(http.get.call_args.kwargs["params"], {"share_url": share})
 
+    def test_xiaohongshu_and_kuaishou_resolve_only_the_matching_primary_video(self):
+        note = "a01234567890a01234567890"
+        cases = (
+            ("https://www.xiaohongshu.com/explore/" + note, "https://media.xhscdn.com/primary.mp4",
+             {"note_card": {"note_id": note, "type": "video", "video": {
+                 "media": {"stream": [{"masterUrl": "https://media.xhscdn.com/primary.mp4"}]},
+             }}, "recommend": {"video_url": "https://media.xhscdn.com/other.mp4"}},
+             {"note_card": {"note_id": note, "type": "normal"}}),
+            ("https://www.kuaishou.com/short-video/fixture", "https://media.kwaicdn.com/primary.mp4",
+             {"photo": {"photoId": "fixture", "photoUrl": "https://media.kwaicdn.com/primary.mp4"},
+              "recommendations": [{"video_url": "https://media.kwaicdn.com/other.mp4"}]},
+             {"photo": {"photoId": "different", "photoUrl": "https://media.kwaicdn.com/other.mp4"}}),
+        )
+        for share, media, good, bad in cases:
+            with self.subTest(share=share), patch("jinyan_backend.links.requests.Session") as session:
+                http = session.return_value.__enter__.return_value
+                response = http.get.return_value.__enter__.return_value
+                response.status_code = 200
+                response.iter_content.return_value = [json.dumps({"code": 200, "data": good}).encode()]
+                self.assertEqual(resolve(share, "fixture-key"), media)
+                response.iter_content.return_value = [json.dumps({"code": 200, "data": bad}).encode()]
+                with self.assertRaises(ValueError):
+                    resolve(share, "fixture-key")
     def test_existing_http_share_text_keeps_query_on_https(self):
         self.assertEqual(share_address("打开 http://xhslink.cn/o/abc?from=app#tip，看看视频"),
                          "https://xhslink.cn/o/abc?from=app")
@@ -273,12 +306,13 @@ class BackendTests(unittest.TestCase):
         ]
         download = MagicMock()
         download.__enter__.return_value.status_code = 200
-        download.__enter__.return_value.iter_content.return_value = [self.clip]
+        result = self.make_result("854x480", 12)
+        download.__enter__.return_value.iter_content.return_value = [result]
         transport.get.return_value = download
         self.worker.relay = ToApis("test-key", transport)
         self.assertTrue(self.client.get("/api/config").json["local_video_ready"])
         self.assertEqual(self.client.post("/api/config/ark", json={"key": "anotherkey"}).status_code, 409)
-        self.spec.update(request_id=str(uuid4()), duration=30, resolution="4k", ratio="16:9")
+        self.spec.update(request_id=str(uuid4()), duration=12, resolution="480p", ratio="16:9")
         self.spec["references"] = {
             "video": {"upload_id": self.upload("video", self.clip, "ref.mp4").json["id"]},
             "garment": {"upload_id": self.upload("image", self.image, "outfit.png").json["id"]},
@@ -288,7 +322,7 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         payload = transport.request.call_args_list[2].kwargs["json"]
         self.assertEqual(payload["model"], "seedance-2-5")
-        self.assertEqual((payload["duration"], payload["resolution"], payload["aspect_ratio"]), (30, "4k", "16:9"))
+        self.assertEqual((payload["duration"], payload["resolution"], payload["aspect_ratio"]), (12, "480p", "16:9"))
         self.assertIn("16:9 画幅", payload["prompt"])
         self.assertEqual(payload["client_business_id"], self.spec["request_id"])
         self.assertEqual(payload["video_with_roles"][0]["role"], "reference_video")
@@ -300,7 +334,8 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         self.worker.tick()
         self.assertEqual(self.store.get(job)["state"], "succeeded")
-        self.assertEqual(self.store.output(job).read_bytes(), self.clip)
+        self.assertEqual(self.store.output(job).read_bytes(), result)
+        self.assertEqual(transport.request.call_count, 5)
         self.assertNotIn("headers", transport.get.call_args.kwargs)
 
     def test_relay_reconciles_by_business_id_without_submitting_again(self):
@@ -624,6 +659,8 @@ class BackendTests(unittest.TestCase):
 
     def test_real_lifecycle_archive_and_restart(self):
         self.spec.update(duration=17, resolution="1080p", ratio="1:1")
+        result = self.make_result("1440x1440", 17)
+        self.ark.clip = result
         uploaded = self.upload("image", self.image, "搭配.png")
         self.assertEqual(uploaded.status_code, 201, uploaded.json)
         self.spec["references"]["garment"] = {"upload_id": uploaded.json["id"]}
@@ -659,12 +696,13 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual(job["progress"], 100)
         self.assertEqual((job["duration"], job["resolution"], job["ratio"]), (17, "1080p", "1:1"))
+        self.assertEqual((job["result_metadata"]["width"], job["result_metadata"]["height"]), (1440, 1440))
         with api.get(job["download_url"]) as response:
-            self.assertEqual(response.data, self.clip)
+            self.assertEqual(response.data, result)
             self.assertIn("attachment", response.headers["Content-Disposition"])
         with api.get(job["video_url"], headers={"Range": "bytes=0-15"}) as response:
             self.assertEqual(response.status_code, 206)
-            self.assertEqual(response.data, self.clip[:16])
+            self.assertEqual(response.data, result[:16])
 
     def test_same_request_concurrently_creates_one_job(self):
         def submit(_):
@@ -866,7 +904,6 @@ class BackendTests(unittest.TestCase):
         job = self.submit()
         self.worker.tick()
         self.ark.status = "succeeded"
-        self.worker.tick()
         primary = "https://files.volces.com/primary.mp4"
         fallback = "https://files.volces.com/fallback.mp4"
         shell = {"status": "succeeded", "content": {"video_url": primary, "fallback_url": fallback}}
@@ -877,6 +914,7 @@ class BackendTests(unittest.TestCase):
         with patch.object(self.ark, "query", return_value=shell), patch.object(
             self.ark, "download", side_effect=download
         ) as downloader:
+            self.worker.tick("seedance", "poll")
             self.worker.tick("seedance", "archive")
         self.assertEqual([call.args[0] for call in downloader.call_args_list], [primary, fallback])
         self.assertEqual(self.store.get(job)["state"], "succeeded")
@@ -901,6 +939,29 @@ class BackendTests(unittest.TestCase):
         self.assertIsNone(record["video_url"])
         self.assertIn("时长", record["error"])
         self.assertFalse(self.store.output(job).is_file())
+
+    def test_timeout_keeps_polling_original_receipt_without_overwriting_manual_changes(self):
+        job = self.submit()
+        self.worker.tick()
+        with self.store.connection() as db:
+            db.execute("UPDATE jobs SET config=?,provider_started_at=? WHERE id=?",
+                       ('{"provider_wait_minutes":1}', time.time() - 70, job))
+        self.worker.tick()
+        paused = self.store.get(job)
+        self.assertEqual(paused["state"], "query_failed")
+        self.assertGreater(paused["background_poll_until"], time.time())
+        self.assertFalse(self.worker.tick())
+        self.assertTrue(self.store.transition(job, "query_failed", "provider_queued"))
+        outcome = self.worker.update_job(paused, "failed", error="stale result")
+        self.assertFalse(outcome)
+        with self.store.connection() as db:
+            db.execute("UPDATE jobs SET state='query_failed',background_poll_until=?,next_at=0 WHERE id=?",
+                       (time.time() + 60, job))
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.store.get(job)["state"], "succeeded")
+        self.assertEqual(len(self.ark.receipts), 1)
 
     def test_same_upload_is_reused_but_scene_registration_remains_separate(self):
         first = self.upload("image", self.image, "same.png")

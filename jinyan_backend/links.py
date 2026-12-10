@@ -18,7 +18,7 @@ SOURCES = {
 MEDIA_HOSTS = ("douyinvod.com", "douyin.com", "zjcdn.com", "bytecdn.cn", "bytecdn.com", "volccdn.com", "pstatp.com",
                "xhscdn.com", "xiaohongshu.com", "kwimgs.com", "kwaicdn.com", "gifshow.com", "ksapisrv.com")
 VIDEO_KEYS = ("play_addr_h264", "play_addr", "play_url", "playUrl", "master_url", "masterUrl", "mp4Url", "backupUrls",
-              "download_addr", "videoUrl", "video_url", "videoPlayUrl", "main_url")
+              "download_addr", "videoUrl", "video_url", "videoPlayUrl", "main_url", "photoUrl", "photo_url")
 
 
 class LinkError(ValueError):
@@ -102,11 +102,40 @@ def candidate_urls(value, depth=0):
         for field in VIDEO_KEYS:
             yield from values(value.get(field))
         for field, child in value.items():
-            if field not in VIDEO_KEYS:
+            if field not in VIDEO_KEYS and field not in {
+                "recommend", "recommendations", "related", "related_videos", "author", "comments", "advertisement",
+            }:
                 yield from candidate_urls(child, depth + 1)
     elif isinstance(value, list):
         for child in value[:40]:
             yield from candidate_urls(child, depth + 1)
+
+
+def select_main_video(path, url, data):
+    if not isinstance(data, dict):
+        return data
+    if "/xiaohongshu/" in path:
+        post = data.get("note") or data.get("note_card") or data.get("noteDetail")
+        if not post and isinstance(data.get("items"), list):
+            post = next((item.get("note_card") for item in data["items"][:1] if isinstance(item, dict)), None)
+        post = post if isinstance(post, dict) else data
+        requested = re.search(r"/(?:explore|discovery/item)/([0-9a-f]{24})(?:/|$)", urlsplit(url).path, re.I)
+        actual = post.get("note_id") or post.get("noteId") or post.get("id")
+        if requested and actual and requested[1].lower() != str(actual).lower():
+            raise ValueError("返回的小红书笔记与分享链接不匹配。")
+        if str(post.get("type", "")).lower() in {"normal", "image"}:
+            raise ValueError("这条小红书笔记是图文内容，请选择视频笔记。")
+        return post.get("video") or post.get("video_info") or post
+    if "/kuaishou/" in path:
+        post = data.get("photo") or data.get("photoInfo") or data.get("photo_info") or data
+        if not isinstance(post, dict):
+            return None
+        requested = re.search(r"/(?:short-video|photo)/([A-Za-z0-9_-]+)(?:/|$)", urlsplit(url).path)
+        actual = post.get("photoId") or post.get("photo_id")
+        if requested and actual and requested[1] != str(actual):
+            raise ValueError("返回的快手作品与分享链接不匹配。")
+        return post
+    return data
 
 
 def resolve(url, api_key):
@@ -140,7 +169,7 @@ def resolve(url, api_key):
         if match and str(post.get("aweme_id") or post.get("item_id") or "") != match[1]:
             raise ValueError("返回的抖音作品与分享链接不匹配。")
         data = post.get("video")
-    for candidate in candidate_urls(data):
+    for candidate in candidate_urls(select_main_video(path, url, data)):
         try:
             host = public_https(candidate).hostname.lower()
         except ValueError:

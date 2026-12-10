@@ -284,6 +284,30 @@ class FinanceTests(unittest.TestCase):
             restore_database(backup, self.root / "invalid-copy")
         self.assertFalse((self.root / "invalid-copy").exists())
 
+    def test_late_payment_and_reversal_require_evidence_and_preserve_holds(self):
+        package = self.admin.put("/api/admin/point-packages", json={
+            "title": "离线套餐", "points": 100, "amount_fen": 1999, "enabled": True, "revision": 0,
+        }).json
+        order = self.member_client.post("/api/account/point-orders", json={
+            "request_id": uuid4().hex, "package_id": package["id"], "revision": 1,
+        }).json
+        with self.store.connection() as db:
+            db.execute("UPDATE point_orders SET created_at=0 WHERE id=?", (order["id"],))
+        base = "/api/admin/point-orders/" + order["id"]
+        proof = {"receipt": "LATE-OFFLINE-01", "amount_fen": 1999}
+        self.assertEqual(self.admin.post(base + "/confirm", json=proof).status_code, 409)
+        self.assertEqual(self.admin.post(base + "/confirm", json={**proof, "late_review": "已核实延迟到账记录"}).status_code, 200)
+        job_id, _ = self.submit(self.model_price(5))
+        self.assertEqual(self.amounts(), (100, 25, 75))
+        evidence = {"evidence": "已核对线下错款处理凭证"}
+        self.assertEqual(self.staff_client.post(base + "/reverse", json=evidence).status_code, 403)
+        self.assertEqual(self.admin.post(base + "/reverse", json=evidence).status_code, 409)
+        self.assertEqual(self.member_client.post(f"/api/jobs/{job_id}/cancel").status_code, 200)
+        first = self.admin.post(base + "/reverse", json=evidence)
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(self.admin.post(base + "/reverse", json=evidence).json["reversed_at"], first.json["reversed_at"])
+        self.assertEqual(self.amounts(), (0, 0, 0))
+
     def test_schema_upgrade_from_legacy_ddl_is_idempotent(self):
         import sqlite3
         root = self.root / "pre-admin-legacy"

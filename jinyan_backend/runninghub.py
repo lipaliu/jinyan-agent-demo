@@ -113,13 +113,15 @@ class RunningHub(ProviderTransport):
         phase = {"QUEUED": "queued", "QUEUING": "queued", "PENDING": "queued", "CREATE": "queued", "RUNNING": "running",
                  "SUCCESS": "succeeded", "SUCCEEDED": "succeeded", "FAILED": "failed",
                  "CANCELED": "cancelled", "CANCELLED": "cancelled", "EXPIRED": "expired"}.get(status)
+        result = {"id": task_id, "status": phase, "usage": raw.get("usage")}
         outputs = raw.get("results") or raw.get("outputs") or []
         for entry in outputs if isinstance(outputs, list) else []:
             if isinstance(entry, dict) and (url := entry.get("url") or entry.get("fileUrl")):
                 if isinstance(url, str) and (url.split("?", 1)[0].lower().endswith(".mp4")
                                              or str(entry.get("outputType") or entry.get("fileType")).lower() in {"mp4", "video", "video/mp4"}):
-                    return {"status": phase, "content": {"video_url": url}}
-        return {"status": phase}
+                    result["content"] = {"video_url": url}
+                    break
+        return result
 
     def fetch_source(self, url, target):
         self._download(url, target, limit=VIDEO_LIMIT, source=True)

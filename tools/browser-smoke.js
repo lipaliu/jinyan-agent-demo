@@ -16,6 +16,8 @@ async (page) => {
   await ready(page);
   const button = await page.locator('#submitBtn').boundingBox();
   check(button.y >= 0 && button.y + button.height <= 844, '手机生成按钮被遮挡');
+  await page.locator('#submitBtn').click();
+  check(await page.evaluate(() => document.activeElement.id) === 'videoPicker', '缺少视频时焦点未定位到选择区');
   check(reference.ok(), '离线验收参考文件不可用');
   await page.locator('#videoFileInput').setInputFiles({
     name: 'reference.mp4', mimeType: 'video/mp4', buffer: await reference.body(),
@@ -71,6 +73,7 @@ async (page) => {
     '归档任务规格不匹配 ' + JSON.stringify(job));
   const download = await recovered.request.get(origin + job.download_url);
   check(download.ok() && (await download.body()).length > 1_000, '成片无法下载');
+  check(job.result_metadata.width === 854 && job.result_metadata.height === 480, '实际成片尺寸缺失');
   if (capture) await recovered.screenshot({path: 'desktop-delivery.png'});
 
   await recovered.goto(origin + '/scenes');
@@ -87,8 +90,36 @@ async (page) => {
   await recovered.getByRole('button', {name: '已归档文件夹'}).click();
   await folder.getByRole('button', {name: '恢复', exact: true}).click();
   await recovered.locator('#sceneBreadcrumb').getByText('验收场景改名').waitFor();
+  await recovered.goto(origin + '/');
+  await ready(recovered);
+  const garment = await recovered.request.get(origin + '/_fixture/garment.jpg');
+  await recovered.locator('#garmentFileInput').setInputFiles({
+    name: 'garment.jpg', mimeType: 'image/jpeg', buffer: await garment.body(),
+  });
+  await recovered.getByRole('button', {name: '生成穿搭平铺图', exact: true}).click();
+  await recovered.getByRole('button', {name: '确认生成', exact: true}).click();
+  await recovered.getByRole('link', {name: '下载图片', exact: true}).waitFor({timeout: 15_000});
+  await recovered.getByRole('button', {name: '关闭', exact: true}).click();
+  await recovered.getByRole('button', {name: '生成穿搭平铺图', exact: true}).click();
+  await recovered.getByRole('button', {name: '查看上次处理', exact: true}).click();
+  await recovered.getByRole('link', {name: '下载图片', exact: true}).waitFor({timeout: 15_000});
   await recovered.goto(origin + '/admin/users');
   await recovered.getByRole('heading', {name: '用户管理', exact: true}).waitFor();
+  await recovered.goto(origin + '/admin/billing');
+  await recovered.getByText('导入供应商账单', {exact: true}).click();
+  await recovered.getByLabel('复制 CSV 明细（金额单位为分）').fill(
+    'provider,task_id,amount_fen,evidence\n' + 'toapis,' + job.task_id + ',12,offline fixture',
+  );
+  await recovered.getByRole('button', {name: '预览匹配结果', exact: true}).click();
+  await recovered.getByText(/第 2 行.*可登记/).waitFor();
+  await recovered.getByRole('button', {name: '确认登记全部可匹配明细', exact: true}).click();
+  await recovered.getByText('本次新增 1 条凭证。', {exact: true}).waitFor();
+  await recovered.getByRole('searchbox', {name: '搜索账号', exact: true}).fill('zz-search-fixture');
+  await recovered.locator('select[name="billOwner"] option').filter({hasText: /^zz-search-fixture$/})
+    .waitFor({state: 'attached'});
   check(errors.length === 0, errors.join('; '));
-  console.log(JSON.stringify({job: job.id, passed: ['mobile', 'draft-conflict', 'receipt-recovery', 'video-archive', 'scene-folders', 'admin']}));
+  const report = {job: job.id, passed: ['mobile', 'draft-conflict', 'receipt-recovery', 'video-archive',
+    'scene-folders', 'image-recovery', 'admin', 'invoice-import', 'account-search']};
+  await recovered.evaluate(data => console.log(JSON.stringify(data)), report);
+  return report;
 }

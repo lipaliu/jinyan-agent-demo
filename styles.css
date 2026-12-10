@@ -1810,7 +1810,9 @@ img.lib-swatch {
 .job-details summary { cursor: pointer; color: var(--accent-text); min-height: 30px; }
 .job-details .run-actions { overflow-wrap: anywhere; }
 .job-target { outline: 2px solid #9e83ce; }
-.job-timing { margin-block: 4px; }
+.job-timing, .job-phase { margin-block: 4px; }
+.job-repeat { margin-block: 8px; }
+.job-repeat .field-hint { margin-block: 4px 8px; }
 .scene-empty { grid-column: 1 / -1; }
 .scene-empty button { margin-top: 9px; margin-right: 7px; }
 .template-details { color: #665475; font-size: 12px; }

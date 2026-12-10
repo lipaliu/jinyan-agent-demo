@@ -8,6 +8,44 @@ const typeNames = Object.fromEntries(typeOptions);
 const roleOf = user => user.is_super_admin ? 'super_admin' : user.role;
 const base = '/api/admin/users';
 
+export async function mountAccountPicker(search, select, initial) {
+  const blank = select.options[0].text;
+  const feedback = node('span', '', 'field-hint');
+  feedback.role = 'status';
+  search.parentElement.append(feedback);
+  let timer;
+  let version = 0;
+  async function load(selectedId = select.value) {
+    const request = ++version;
+    const current = select.selectedOptions[0];
+    try {
+      const params = new URLSearchParams({ q: search.value.trim(), page_size: '30' });
+      const data = await api(base + '?' + params);
+      const matches = new Map(data.items.map(user => [user.id, user.username]));
+      if (selectedId && !matches.has(selectedId)) {
+        if (current?.value === selectedId) matches.set(selectedId, current.text);
+        else {
+          const user = await api(base + '/' + encodeURIComponent(selectedId));
+          matches.set(user.id, user.username);
+        }
+      }
+      if (request !== version) return;
+      select.replaceChildren(new Option(blank, ''), ...[...matches].map(([id, text]) => new Option(text, id)));
+      if (matches.has(selectedId)) select.value = selectedId;
+      feedback.textContent = data.total > data.items.length ? '可输入更完整的账号名称。'
+        : data.items.length ? '' : '没有匹配的账号。';
+    } catch (error) {
+      if (request === version) feedback.textContent = error.message;
+    }
+  }
+  search.addEventListener('input', () => {
+    clearTimeout(timer);
+    version += 1;
+    timer = setTimeout(load, 200);
+  });
+  await load(initial);
+}
+
 const send = (path, method, body) => api(path, {
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });

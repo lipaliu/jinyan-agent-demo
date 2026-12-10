@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=os.getenv("JINYAN_DATA_DIR"))
     parser.add_argument("--port", type=int, default=18800)
     parser.add_argument("--production", action="store_true", help="使用 Waitress 运行服务")
+    parser.add_argument("--require-current-db", action="store_true", help="启动时要求数据库已由独立迁移命令升级")
     parser.add_argument("--prompt-key", action="store_true", help="在终端隐藏输入专用 Key，仅本次运行有效")
     parser.add_argument("--check-key", action="store_true", help="查询方舟任务接口验证鉴权，不创建生成任务")
     parser.add_argument("--init-admin", metavar="USERNAME", help="创建首个管理员并接管历史记录")
@@ -99,6 +100,12 @@ def main():
 
     if args.data_dir is None:
         parser.error("启动工作台需要指定 --data-dir 或 JINYAN_DATA_DIR。")
+    if args.require_current_db:
+        try:
+            if check_database(args.data_dir / DB_FILENAME)["status"] != "ok":
+                raise ValueError("请先在隔离快照上演练并执行数据库迁移。")
+        except (ValueError, OSError, sqlite3.Error) as error:
+            parser.error(str(error))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = Store(args.data_dir)
     if args.init_admin or args.reset_admin_password:
@@ -132,6 +139,8 @@ def main():
             restore_connections(worker)
         app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads), accounts=not args.local_demo,
                          secure_cookie=args.secure_session)
+        threads.append(Thread(target=app.extensions["run_jinyan_image_jobs"], args=(stop,),
+                              name="jinyan-image-jobs", daemon=True))
         manifest = Path(__file__).resolve().parent.parent / "release-manifest.json"
         if manifest.is_file():
             revision = json.loads(manifest.read_text(encoding="utf-8")).get("revision", "")
@@ -153,6 +162,7 @@ def main():
 
         signal.signal(signal.SIGTERM, shutdown)
         worker.recover()
+        app.extensions["jinyan_image_jobs"].recover()
         for thread in threads:
             thread.start()
         print(f"金颜 Agent 已运行在 http://127.0.0.1:{args.port}/", flush=True)

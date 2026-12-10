@@ -1,6 +1,6 @@
 import { addPreviewError, api, el, fillDurations, ratioLabel, resolutionLabel, videoOptionsLabel } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
-import { mountUserDirectory } from './admin-directory.js';
+import { mountAccountPicker, mountUserDirectory } from './admin-directory.js';
 import { button, count, drawer, empty, filteredTable, labelled, metrics, node, pill, rowCells, section,
   statusLine, submitForm, table, timestamp } from './admin-ui.js';
 
@@ -176,7 +176,7 @@ function jobLine(host, job) {
     });
     actions.append(details, url(job.download_url, '下载'));
   }
-  if (job.state === 'queued') {
+  if (job.can_cancel) {
     actions.append(action('取消等待', async () => {
       if (!confirm('取消该待提交任务？')) return;
       await request(base + '/cancel', {});
@@ -189,13 +189,22 @@ function jobLine(host, job) {
       showTab('jobs');
     }));
   }
-  if (job.state === 'submit_unknown') {
+  if (job.state === 'submit_unknown' && (!job.white_model || superAdmin)) {
     const receipt = element('input');
-    receipt.placeholder = '原方舟任务单号';
-    receipt.setAttribute('aria-label', '原方舟任务单号');
+    const supplier = job.white_model ? 'RunningHub' : job.provider === 'toapis' ? 'ToAPIs' : '方舟';
+    receipt.placeholder = supplier + ' 原任务单号';
+    receipt.setAttribute('aria-label', receipt.placeholder);
     receipt.maxLength = 124;
-    actions.append(receipt, action('核对原单号', async () => {
-      await request(base + '/reconcile', { task_id: receipt.value.trim() });
+    actions.append(receipt);
+    const evidence = job.white_model ? element('input') : null;
+    if (evidence) {
+      evidence.placeholder = 'RunningHub 提交时间、工作流及核实依据';
+      evidence.setAttribute('aria-label', '白模原单核实依据');
+      evidence.maxLength = 500;
+      actions.append(evidence);
+    }
+    actions.append(action('核对原单号', async () => {
+      await request(base + '/reconcile', { task_id: receipt.value.trim(), evidence: evidence?.value.trim() });
       showTab('jobs');
     }));
   }
@@ -237,6 +246,14 @@ async function overview(host) {
     + state.settings.max_active_per_user + ' 单，可借空闲位 · 每账号最多等待 ' + state.settings.max_queued_per_user + ' 单'));
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
   if (state.settings.paused) summary.append(pill('已暂停接收新任务', 'amber'));
+  if (state.diagnostics.queue_p95_seconds != null) {
+    summary.append(element('p', '近 24 小时排队 P95 · ' + state.diagnostics.queue_p95_seconds +
+      ' 秒 · ' + state.diagnostics.queue_samples_24h + ' 单'));
+  }
+  if (state.diagnostics.aged_hold_jobs) {
+    summary.append(element('p', '待核对积分 · ' + state.diagnostics.aged_hold_jobs + ' 单 · ' +
+      state.diagnostics.aged_hold_points + ' 积分已预留超过 6 小时'));
+  }
   for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message alert-line'));
   const { panel } = section('队列明细', count(state.usage.receipts) + ' 条供应商回执 · ' + count(state.usage.with_usage) + ' 条用量凭证');
   host.append(panel);
@@ -382,9 +399,8 @@ async function jobs(host) {
   const query = input(filters, '任务名称或单号', 'q');
   query.value = new URLSearchParams(location.search).get('q') || '';
   const status = input(filters, '任务状态', 'status', { options: statusOptions });
-  const users = (await api('/api/admin/users')).items;
-  const owner = input(filters, '账号', 'owner', { options: [['', '全部账号'], ...users.map(user => [user.id, user.username])] });
-  owner.value = new URLSearchParams(location.search).get('owner') || '';
+  const findOwner = input(filters, '搜索账号', 'find_owner', { type: 'search', maxLength: 120 });
+  const owner = input(filters, '账号', 'owner', { options: [['', '全部账号']] });
   filters.append(element('button', '查询'));
   const output = element('div');
   box.append(filters, output);
@@ -409,6 +425,7 @@ async function jobs(host) {
     event.preventDefault();
     load().catch(error => message(adminMessage, error.message, true));
   };
+  await mountAccountPicker(findOwner, owner, new URLSearchParams(location.search).get('owner') || '');
   await load();
 }
 
@@ -632,8 +649,6 @@ function costRow(host, job, refresh) {
 }
 
 async function billing(host) {
-  const { items: users } = await api('/api/admin/users');
-  const accounts = users.map(user => [user.id, user.username]);
   const nav = node('nav', undefined, 'tabs secondary-tabs');
   nav.setAttribute('aria-label', '计费分区');
   host.append(nav);
@@ -655,7 +670,8 @@ async function billing(host) {
     await loadCredits();
     return { message: '调整已登记，余额 ' + reply.balance + ' 积分' };
   }, '登记积分调整');
-  const account = input(adjustment, '账号', 'owner', { options: [['', '选择账号'], ...accounts], required: true });
+  const findCreditOwner = input(adjustment, '搜索账号', 'find_owner', { type: 'search', maxLength: 120 });
+  const account = input(adjustment, '账号', 'owner', { options: [['', '选择账号']], required: true });
   input(adjustment, '调整积分（正数增加，负数减少）', 'delta', { type: 'number', min: -1000000, max: 1000000, required: true });
   input(adjustment, '调整原因', 'reason', { required: true, maxLength: 160 });
   points.append(pointsBalance, ledger);
@@ -675,7 +691,8 @@ async function billing(host) {
 
   const costs = card('供应商费用核账', host);
   const options = element('form', undefined, 'inline');
-  const filter = input(options, '按账号筛选', 'billOwner', { options: [['', '全部账号'], ...accounts] });
+  const findBillOwner = input(options, '搜索账号', 'find_bill_owner', { type: 'search', maxLength: 120 });
+  const filter = input(options, '按账号筛选', 'billOwner', { options: [['', '全部账号']] });
   const state = input(options, '核账状态', 'billState', { options: [
     ['', '全部状态'], ['pending', '待核账'], ['confirmed', '已核实'], ['zero', '已核实零费用'], ['unsubmitted', '尚无计费记录'],
   ] });
@@ -685,9 +702,8 @@ async function billing(host) {
   const output = element('div');
   costs.append(options, summary, output);
   const selectedOwner = new URLSearchParams(location.search).get('owner') || '';
-  if (accounts.some(([id]) => id === selectedOwner)) {
-    filter.value = account.value = selectedOwner;
-  }
+  await Promise.all([mountAccountPicker(findBillOwner, filter, selectedOwner),
+    superAdmin ? mountAccountPicker(findCreditOwner, account, selectedOwner) : Promise.resolve()]);
   let filters = { owner: filter.value, state: '', q: '' };
   let costRequest = 0;
   async function loadCosts(offset = 0) {
@@ -720,6 +736,50 @@ async function billing(host) {
     await loadCosts();
     return;
   }
+  const importPanel = element('details');
+  importPanel.append(element('summary', '导入供应商账单'));
+  const importStatus = element('div');
+  importStatus.setAttribute('role', 'status');
+  let reviewedCsv = '';
+  const confirmImport = action('确认登记全部可匹配明细', async () => {
+    if (csvInput.value.trim() !== reviewedCsv) throw new Error('内容已更新，请先重新预览。');
+    const report = await request('/api/admin/billing/import', { csv: reviewedCsv, apply: true });
+    reviewedCsv = '';
+    confirmImport.disabled = true;
+    confirmImport.hidden = true;
+    importStatus.replaceChildren(element('p', '本次新增 ' + report.written + ' 条凭证。'));
+    await loadCosts();
+  });
+  confirmImport.disabled = true;
+  const previewImport = form(importPanel, async () => {
+    reviewedCsv = '';
+    confirmImport.disabled = true;
+    importStatus.replaceChildren();
+    const csv = csvInput.value.trim();
+    const report = await request('/api/admin/billing/import', { csv, apply: false });
+    const states = { new: '可登记', unchanged: '已登记', conflict: '与已登记凭证冲突',
+      duplicate: '表内重复', unmatched: '找不到同渠道原单' };
+    const list = element('ul');
+    for (const item of report.items) {
+      list.append(element('li', '第 ' + item.line + ' 行 · ' + item.provider + ' · ' + item.task_id
+        + ' · ' + money(item.amount_fen) + ' · ' + states[item.status]));
+    }
+    importStatus.replaceChildren(list);
+    if (report.allowed && csvInput.value.trim() === csv) {
+      reviewedCsv = csv;
+      confirmImport.hidden = false;
+      confirmImport.disabled = !report.items.some(item => item.status === 'new');
+    }
+  }, '预览匹配结果');
+  const csvInput = input(previewImport, '复制 CSV 明细（金额单位为分）', 'csv', {
+    rows: 5, required: true, maxLength: 28000, placeholder: 'provider,task_id,amount_fen,evidence',
+  });
+  csvInput.addEventListener('input', () => {
+    reviewedCsv = '';
+    confirmImport.disabled = true;
+  });
+  importPanel.append(importStatus, confirmImport);
+  costs.insertBefore(importPanel, options);
   const management = node('div');
   host.append(management);
   const tabs = [['供应商核账', costs, loadCosts], ['账号积分', points, loadCredits], ['费率与套餐', management, () => pointManagement(management)]];
@@ -800,18 +860,32 @@ async function pointManagement(host) {
     for (const item of payload.items) {
       const status = { pending: '待核款', paid: '已到账', cancelled: '已取消' };
       const detail = row(list, item.package_title,
-        [item.username, item.points + ' 积分', money(item.amount_fen), status[item.state], item.id].join(' · '));
+        [item.username, item.points + ' 积分', money(item.amount_fen),
+          item.reversed_at ? '已冲正' : item.overdue ? '已过付款期限' : status[item.state], item.id].join(' · '));
       if (item.receipt) detail.append(element('p', '核款流水 ' + item.receipt));
+      if (item.reversed_at) detail.append(element('p', '冲正凭证 ' + item.reverse_evidence));
+      if (item.state === 'paid' && !item.reversed_at) {
+        const reversal = element('details');
+        reversal.append(element('summary', '登记错账或退款后的积分冲正'));
+        const reverse = form(reversal, async () => {
+          if (!confirm('按原订单扣回 ' + item.points + ' 积分？')) return;
+          await request('/api/admin/point-orders/' + encodeURIComponent(item.id) + '/reverse', values(reverse));
+          await showTab('billing');
+        }, '确认冲正积分');
+        input(reverse, '已核实的错账或退款凭证', 'evidence', { required: true, minLength: 8, maxLength: 240 });
+        detail.append(reversal);
+      }
       if (item.state !== 'pending') continue;
       const check = form(detail, async () => {
-        const { receipt, amount } = values(check);
+        const { receipt, amount, late_review } = values(check);
         await request('/api/admin/point-orders/' + encodeURIComponent(item.id) + '/confirm',
-          { receipt, amount_fen: parseCurrency(amount) });
+          { receipt, amount_fen: parseCurrency(amount), late_review });
         await showTab('billing');
       }, '确认到账并发放');
       check.classList.add('two');
       input(check, '实收金额（元）', 'amount', { required: true, maxLength: 11 });
       input(check, '收款流水号', 'receipt', { required: true, maxLength: 120 });
+      if (item.overdue) input(check, '迟到付款核实依据', 'late_review', { required: true, minLength: 8, maxLength: 240 });
     }
     if (payload.next_offset !== null) {
       const more = action('更多订单', async () => {
@@ -857,7 +931,8 @@ async function operations(host) {
     user_sessions_revoke: '撤销会话', provider_asset_grant: '素材授权', request: '异常请求', settings: '保存生成配置',
     connection_save: '保存供应商连接', connection_test: '测试供应商连接', template_save: '保存模板',
     points_adjustment: '调整积分', provider_cost: '核账', model_point_rate: '更新费率', point_package: '保存套餐',
-    point_order_paid: '核款到账', admin_job_access: '查看任务', job_close_no_delivery: '终止未交付任务',
+    point_order_paid: '核款到账', point_order_reversed: '积分订单冲正',
+    admin_job_access: '查看任务', job_close_no_delivery: '终止未交付任务',
     notice_save: '保存公告', feedback_reply: '回复反馈',
   };
   let version = 0;
@@ -1040,7 +1115,8 @@ async function loadOwnWallet(user) {
   if (!orders.items.length) history.append(element('p', '暂无积分订单。'));
   for (const order of orders.items) {
     const details = row(history, order.package_title,
-      [states[order.state], money(order.amount_fen), order.points + ' 积分', order.id].join(' · '));
+      [order.reversed_at ? '已冲正' : order.overdue ? '已过付款期限，请联系管理员' : states[order.state],
+        money(order.amount_fen), order.points + ' 积分', order.id].join(' · '));
     if (order.state === 'pending') details.append(action('取消订单', async () => {
       await request('/api/account/point-orders/' + encodeURIComponent(order.id) + '/cancel', {});
       message(status, '订单已取消。');

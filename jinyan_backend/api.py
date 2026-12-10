@@ -15,20 +15,21 @@ from werkzeug.exceptions import HTTPException
 
 from .body_profile import describe_body, read_body_profile
 from . import scenes as scene_library
+from .image_jobs import ImageJobs
 from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
-    DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, MediaError, TosStorage,
+    DEFAULT_TOS_REGION, MIB, REFERENCE_DURATIONS, VIDEO_LIMIT, MediaError, TosStorage,
     model_video_constraints, probe_video, reserve_space, save_upload, uploaded_image_reference,
 )
-from .runninghub import WHITE_MODEL
+from .runninghub import RUNNINGHUB_TASK_ID, WHITE_MODEL
 from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
 from .store import JOB_GROUPS, QueueFull, RequestConflict
 from .control import DEFAULTS, SettingsConflict
 from .console import COOKIE, register_console
 from .wallet import InsufficientPoints
-from .toapis import MODELS as RELAY_MODELS, TASK_ID as RELAY_TASK_ID, VIDEO_UPLOAD_LIMIT, check_references
+from .toapis import MODELS as RELAY_MODELS, TASK_ID as RELAY_TASK_ID, REFERENCE_SECONDS_LIMIT, VIDEO_UPLOAD_LIMIT, check_references
 from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, capabilities, read_output_options
-from .worker import view_job
+from .worker import view_job, view_job_for
 
 
 STATIC = {
@@ -173,7 +174,7 @@ def read_spec(store, body, *, owner=None):
     return req_id, spec
 
 
-def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False):
+def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False, image_editor=None):
     static_dir = Path(__file__).resolve().parent.parent
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -192,6 +193,29 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         app.get("/api/account/session")(lambda: jsonify(enabled=False, user=None))
     image_edit_lock = Lock()
     image_model = os.getenv("JINYAN_SEEDREAM_MODEL", "").strip()
+    image_jobs = ImageJobs(store)
+    app.extensions["jinyan_image_jobs"] = image_jobs
+
+    def edit_image(model, prompt, images):
+        if image_editor is not None:
+            return image_editor(model, prompt, images)
+        editor = Ark(worker.ark.key)
+        with editor.http:
+            return editor.edit_reference_image(model, prompt, images)
+
+    def run_image_jobs(stop):
+        while not stop.is_set():
+            if image_model and worker.ark.ready and image_edit_lock.acquire(blocking=False):
+                try:
+                    if image_jobs.tick(edit_image):
+                        continue
+                except sqlite3.Error:
+                    app.logger.warning("Image task queue temporarily unavailable")
+                finally:
+                    image_edit_lock.release()
+            stop.wait(1)
+
+    app.extensions["run_jinyan_image_jobs"] = run_image_jobs
 
     @app.before_request
     def local_only():
@@ -302,6 +326,7 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         report = dict(
             status="ready", generation_ready=worker.generation.ready, local_video_ready=worker.local_video_ready,
             white_model_ready=worker.runninghub.ready,
+            business_ready=bool(worker.generation.ready and worker.local_video_ready),
         )
         if revision := app.config.get("RELEASE_REVISION"):
             report["revision"] = revision
@@ -323,6 +348,10 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         result.update({key: settings[key] for key in ("models", "default_model", "default_duration", "default_audio",
                                                       "default_resolution", "default_ratio", "paused")})
         result["video_options"] = capabilities()
+        result["reference_video_options"] = {
+            model: {"min": 2, "max": min(seconds, REFERENCE_SECONDS_LIMIT) if relay else seconds}
+            for model, seconds in REFERENCE_DURATIONS.items()
+        }
         if accounts:
             result.update(managed=True, share_links_ready=settings["links_enabled"] and worker.share_resolver.ready)
         return jsonify(result)
@@ -338,13 +367,15 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             abort(404)
         if not image_model or not worker.ark.ready:
             abort(503, "管理员尚未启用 Seedream 素材处理。可直接使用原图继续复刻。")
-        if not image_edit_lock.acquire(blocking=False):
+        background = request.args.get("async") == "1"
+        if not background and not image_edit_lock.acquire(blocking=False):
             abort(429, "有参考图正在处理，请稍后重试。")
         try:
             upload = request.files.get("file")
             if upload is None:
                 abort(400, "请先选一张参考图。")
-            images = [uploaded_image_reference(upload)]
+            captures = [upload]
+            profile = None
             if operation == "try-on":
                 mannequin = request.files.get("body")
                 if mannequin is None:
@@ -358,15 +389,27 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                     except json.JSONDecodeError:
                         abort(400, "身材参数格式不正确。")
                 profile = read_body_profile(raw_body)
-                images.append(uploaded_image_reference(mannequin))
+                captures.append(mannequin)
                 prompt = (f"将图1里的服装穿在图2的无脸白模上。体型参考{describe_body(profile)}。"
                           "以图2的肩、胸、腰、臀和四肢比例为准，呈现图1服装的款式、材质、花纹以及贴合和垂坠。"
                           "生成全身试衣参考图，保留无脸模特、素色背景、无文字。")
             else:
                 prompt = IMAGE_EDIT_PROMPTS[operation]
-            editor = Ark(worker.ark.key)
-            with editor.http:
-                result = editor.edit_reference_image(image_model, prompt, images)
+            if background:
+                try:
+                    ident = str(UUID(request.form.get("request_id", "")))
+                except ValueError:
+                    abort(400, "图片任务请求编号不正确。")
+                owner = g.user["id"] if g.user else None
+                assets = [save_upload(store, "image", upload, owner=owner)["id"] for upload in captures]
+                try:
+                    task = image_jobs.create(ident, owner, operation, {
+                        "assets": assets, "profile": profile, "model": image_model, "prompt": prompt,
+                    })
+                except RequestConflict:
+                    abort(409, "该图片任务请求编号已被使用。")
+                return jsonify(task), 202
+            result = edit_image(image_model, prompt, [uploaded_image_reference(upload) for upload in captures])
             return send_file(result, mimetype="image/jpeg", download_name="prepared-reference.jpg")
         except ArkError as error:
             message = str(error)
@@ -374,7 +417,29 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                 message += " 此次请求可能已处理，请确认费用或等待后再试。"
             abort(502, message)
         finally:
-            image_edit_lock.release()
+            if not background:
+                image_edit_lock.release()
+
+    @app.get("/api/images/jobs")
+    def latest_image_job():
+        operation = request.args.get("operation")
+        if operation not in (*IMAGE_EDIT_PROMPTS, "try-on"):
+            abort(400, "不支持的图片处理方式。")
+        return jsonify(job=image_jobs.for_owner(g.user["id"] if g.user else None, operation=operation))
+
+    @app.get("/api/images/jobs/<ident>")
+    def image_job(ident):
+        job = image_jobs.for_owner(g.user["id"] if g.user else None, ident=ident)
+        if not job:
+            abort(404, "找不到该图片任务。")
+        return jsonify(job)
+
+    @app.get("/api/images/jobs/<ident>/result")
+    def image_job_result(ident):
+        job = image_jobs.for_owner(g.user["id"] if g.user else None, ident=ident)
+        if not job or not job["result_url"] or not image_jobs.path(ident).is_file():
+            abort(404, "找不到已归档的参考图。")
+        return send_file(image_jobs.path(ident), mimetype="image/jpeg", conditional=True)
 
     @app.post("/api/links/resolve")
     def resolve_share_link():
@@ -446,7 +511,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                         abort(503, "管理员尚未配置 RunningHub 白模。")
                     if "share_url" in ref and (not worker.share_resolver.ready or settings and not settings["links_enabled"]):
                         abort(503, "分享链接解析未配置，请上传视频文件转换白模。")
-                    job = store.create(req_id, spec, owner=owner, config=settings, provider="runninghub")
+                    job = store.create(req_id, spec, owner=owner, config=worker.bind_settings(settings, "runninghub"),
+                                       provider="runninghub")
         except RequestConflict:
             abort(409, "该请求单号已用于其他任务。")
         return jsonify(view_job(job)), 202
@@ -591,7 +657,7 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
 
     @app.get("/api/scenes/<asset_id>/image")
     def scene_image(asset_id):
-        owner = g.user["id"] if g.user and g.user["role"] != "admin" else None
+        owner = g.user["id"] if g.user and not g.user["is_super_admin"] else None
         items = store.scene_assets(asset_id, owner=owner)
         if not items:
             abort(404, "未找到该场景图片。")
@@ -620,6 +686,13 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             return response
         return send_file(path, mimetype=item["mime"], conditional=True)
 
+    @app.get("/api/scenes/<asset_id>")
+    def scene_record(asset_id):
+        items = store.scene_assets(asset_id, owner=g.user["id"] if g.user else None)
+        if not items or not (store.uploads / items[0]["filename"]).is_file():
+            abort(404, "该场景已不可用。")
+        return jsonify(scene_view(items[0]))
+
     @app.post("/api/assets")
     def assets():
         upload = request.files.get("file")
@@ -638,6 +711,14 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         expected_rate = body.get("points_rate_revision") if accounts else None
         if expected_rate is not None and (type(expected_rate) is not int or expected_rate < 0):
             abort(400, "积分报价版本无效。")
+        quoted = body.get("points_quote") if accounts else None
+        expected_points = None
+        if quoted is not None:
+            if not isinstance(quoted, dict) or type(quoted.get("points")) is not int or quoted["points"] < 0:
+                abort(400, "积分报价格式无效。")
+            if read_output_options(quoted) != read_output_options(spec):
+                abort(409, "生成参数已变化，请重新确认积分预估。")
+            expected_points = quoted["points"]
         try:
             with credential_lock:
                 job = store.request_receipt(req_id, spec, owner=owner)
@@ -676,7 +757,8 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
                         model_video_constraints(probe_video(path), spec["model"])
                     if channel == "toapis":
                         check_references(store, spec)
-                    job = store.create(req_id, spec, owner=owner, config=config, expected_rate=expected_rate, provider=channel)
+                    job = store.create(req_id, spec, owner=owner, config=worker.bind_settings(config, channel), expected_rate=expected_rate,
+                                       expected_points=expected_points, provider=channel)
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")
         return jsonify(view_job(job)), 202
@@ -730,17 +812,19 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         rows = store.job_statuses(keys, g.user["id"] if g.user else None)
         return jsonify(jobs=[view_job(job) for job in rows])
 
-    def job_or_404(job_id):
+    def job_or_404(job_id, *, private=False):
         job = store.get(job_id)
         if not job or g.user and job["owner_id"] != g.user["id"] and g.user["role"] != "admin":
             abort(404, "没有找到该任务。")
         if g.user and job["owner_id"] != g.user["id"]:
+            if private and not g.user["is_super_admin"]:
+                abort(403, "此操作需要任务所有者或超级管理员权限。")
             store.control.log(g.user["id"], "admin_job_access", job_id, request.url_rule.rule)
         return job
 
     @app.get("/api/jobs/<job_id>")
     def detail(job_id):
-        return jsonify(view_job(job_or_404(job_id)))
+        return jsonify(view_job_for(job_or_404(job_id), g.user))
 
     @app.get("/api/jobs/<job_id>/repeat-spec")
     def repeat_spec(job_id):
@@ -756,10 +840,10 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
 
     @app.post("/api/jobs/<job_id>/cancel")
     def cancel(job_id):
-        job = job_or_404(job_id)
+        job = job_or_404(job_id, private=True)
         if job["state"] != "cancelled" and not store.transition(job_id, "queued", "cancelled"):
             abort(409, "任务已开始处理，无法在本地取消。")
-        return jsonify(view_job(job_or_404(job_id)))
+        return jsonify(view_job_for(job_or_404(job_id), g.user))
 
     @app.post("/api/jobs/<job_id>/resume")
     def resume(job_id):
@@ -767,32 +851,44 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         client = worker.job_provider(job)
         if client is None or not client.ready:
             abort(503, "请先配置原任务生成渠道的 API Key。")
+        if not worker.original_account(job, client):
+            abort(409, "请恢复原任务渠道账号的凭据后再继续。")
         target = {"query_failed": "provider_queued", "archive_failed": "downloading"}.get(job["state"])
         if target is None or not job["task_id"] or not store.transition(job_id, job["state"], target):
             abort(409, "该任务当前无需恢复。")
-        return jsonify(view_job(job_or_404(job_id)))
+        return jsonify(view_job_for(job_or_404(job_id), g.user))
 
     @app.post("/api/jobs/<job_id>/reconcile")
     def reconcile(job_id):
         if accounts and g.user["role"] != "admin":
-            abort(403, "关联待核对的方舟单号需要管理员处理。")
+            abort(403, "关联待核对的上游单号需要管理员处理。")
         job = job_or_404(job_id)
-        if json.loads(job["spec"])["model"] == WHITE_MODEL:
-            abort(409, "请在 RunningHub 控制台核对是否受理，避免重复提交。")
-        request.max_content_length = 1024
+        white = job["provider"] == "runninghub"
+        if white and accounts and not g.user["is_super_admin"]:
+            abort(403, "白模原单需要超级管理员核实。")
+        request.max_content_length = 4096
         payload = request.get_json()
         task_id = payload.get("task_id") if isinstance(payload, dict) else None
         relay = job["provider"] == "toapis"
         task_id = job["request_id"] if relay and task_id in (None, "") else task_id
-        if not isinstance(task_id, str) or not (RELAY_TASK_ID if relay else TASK_ID).fullmatch(task_id):
+        pattern = RUNNINGHUB_TASK_ID if white else RELAY_TASK_ID if relay else TASK_ID
+        if not isinstance(task_id, str) or not pattern.fullmatch(task_id):
             abort(400, "请输入完整的上游任务单号。")
         if job["task_id"] == task_id:
-            return jsonify(view_job(job))
+            return jsonify(view_job_for(job, g.user))
         if job["state"] != "submit_unknown":
             abort(409, "只有提交结果待核对的任务可以关联上游单号。")
+        review = None
+        if white and accounts:
+            evidence = read_text(payload.get("evidence"), 500, "白模原单核实依据", required=True)
+            if len(evidence) < 8:
+                abort(400, "请记录从 RunningHub 控制台核对到的提交时间和工作流信息。")
+            review = (g.user["id"], evidence)
         client = worker.job_provider(job)
         if client is None or not client.ready:
             abort(503, "请先配置原任务生成渠道的 API Key。")
+        if not worker.original_account(job, client):
+            abort(409, "请恢复原任务渠道账号的凭据后再核对。")
         try:
             receipt = client.query(task_id)
         except ArkError as error:
@@ -800,24 +896,28 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         spec = json.loads(job["spec"])
         created_at = receipt.get("created_at")
         provider_id = receipt.get("id")
-        matching = (isinstance(provider_id, str) and bool(RELAY_TASK_ID.fullmatch(provider_id))
-                    and receipt.get("client_business_id") == job["request_id"]) if relay else provider_id == task_id
-        if (not matching or receipt.get("model") != (RELAY_MODELS if relay else MODELS)[spec["model"]]
-                or type(created_at) not in (int, float)
-                or not job["created_at"] - 120 <= created_at <= job["updated_at"] + 120):
+        if white:
+            matching = provider_id == task_id and receipt.get("status") in ("queued", "running", "succeeded")
+        else:
+            matching = (isinstance(provider_id, str) and bool(RELAY_TASK_ID.fullmatch(provider_id))
+                        and receipt.get("client_business_id") == job["request_id"]) if relay else provider_id == task_id
+            matching = (matching and receipt.get("model") == (RELAY_MODELS if relay else MODELS)[spec["model"]]
+                        and type(created_at) in (int, float)
+                        and job["created_at"] - 120 <= created_at <= job["updated_at"] + 120)
+        if not matching:
             abort(409, "上游单号与这条任务不匹配。")
         try:
-            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=provider_id)
+            linked = store.transition(job_id, "submit_unknown", "provider_queued", task_id=provider_id, review=review)
         except RequestConflict:
             abort(409, "该上游单号已关联其他任务。")
         current = job_or_404(job_id)
         if not linked and current["task_id"] != provider_id:
             abort(409, "任务状态已变化，请刷新记录。")
-        return jsonify(view_job(current))
+        return jsonify(view_job_for(current, g.user))
 
     @app.get("/api/jobs/<job_id>/video")
     def video(job_id):
-        job = job_or_404(job_id)
+        job = job_or_404(job_id, private=True)
         path = store.output(job_id)
         if job["state"] != "succeeded" or not path.is_file():
             abort(404, "成片还不可用。")

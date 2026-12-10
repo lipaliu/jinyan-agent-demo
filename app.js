@@ -26,6 +26,7 @@ const portraitFields = {
 let generationConfig;
 let draft;
 let touched = false;
+let restoredInvalidModel = false;
 const draftChanged = () => { touched = true; draft?.schedule(); };
 
 const state = {
@@ -657,6 +658,7 @@ function bindImagePreparation() {
   const status = document.getElementById('imagePreparationStatus');
   const preview = document.getElementById('imagePreparationPreview');
   const run = document.getElementById('runImagePreparation');
+  const resume = document.getElementById('resumeImagePreparation');
   const use = document.getElementById('usePreparedImage');
   const download = document.getElementById('downloadPreparedImage');
   const labels = { 'flat-lay': '穿搭平铺图', 'try-on': '体型试衣图', 'scene-cleanup': '无人空镜' };
@@ -664,15 +666,18 @@ function bindImagePreparation() {
   let result;
   let previewUrl;
   let activeRequest;
+  let lastJob;
   const reset = () => {
     activeRequest?.abort();
     activeRequest = null;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = null;
     result = null;
+    lastJob = null;
     preview.removeAttribute('src');
     download.removeAttribute('href');
     preview.hidden = use.hidden = download.hidden = true;
+    resume.hidden = true;
     run.disabled = false;
     status.textContent = '';
     status.classList.remove('warn');
@@ -681,8 +686,29 @@ function bindImagePreparation() {
     status.textContent = text;
     status.classList.toggle('warn', warning);
   };
+  async function waitForImage(job, selected, signal) {
+    while (job.state === 'queued' || job.state === 'running') {
+      report(job.state === 'queued' ? '已入队，可关闭此窗口，稍后查看处理结果。' : 'Seedream 正在处理参考图…');
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      signal.throwIfAborted();
+      job = await api('/api/images/jobs/' + job.id, { signal });
+    }
+    if (!job.result_url) throw new Error(job.error || '图片任务没有可用结果。');
+    const response = await fetch(job.result_url, { signal });
+    if (!response.ok) throw new Error('归档图片暂时无法读取。');
+    const blob = await response.blob();
+    signal.throwIfAborted();
+    const name = labels[selected.action] + '.jpg';
+    result = new File([blob], name, { type: 'image/jpeg' });
+    selected.resultProfile = job.profile;
+    previewUrl = URL.createObjectURL(result);
+    preview.src = download.href = previewUrl;
+    download.download = name;
+    preview.hidden = use.hidden = download.hidden = false;
+    report('参考图已生成。');
+  }
   for (const button of document.querySelectorAll('[data-image-edit]')) {
-    button.addEventListener('click', () => {
+    button.addEventListener('click', async () => {
       const action = button.dataset.imageEdit;
       const scene = action === 'scene-cleanup' ? getScene() : null;
       const file = scene?.file || (!scene && state.garmentFile);
@@ -693,14 +719,44 @@ function bindImagePreparation() {
       const fitting = action === 'try-on' ? `按 ${state.body.height} cm、${state.body.weight} kg 的白模渲染。` : '';
       document.getElementById('imagePreparationNote').textContent = `${fitting}确认后会调用一次 Seedream。可预览结果，再决定是否用于复刻。`;
       dialog.showModal();
+      const selected = selection;
+      try {
+        const data = await api('/api/images/jobs?operation=' + action);
+        if (dialog.open && selection === selected && !activeRequest && data.job) {
+          lastJob = data.job;
+          resume.hidden = false;
+          if (['queued', 'running'].includes(lastJob.state)) {
+            run.disabled = true;
+            report('已有一次处理正在进行，可查看进度。');
+          }
+        }
+      } catch { /* A new request remains available if the recent job cannot be read. */ }
     });
   }
   dialog.addEventListener('close', reset);
+  resume.addEventListener('click', async () => {
+    if (!lastJob || activeRequest) return;
+    const controller = new AbortController();
+    activeRequest = controller;
+    resume.disabled = true;
+    run.disabled = true;
+    try {
+      await waitForImage(lastJob, selection, AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]));
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        report(error.name === 'TimeoutError' ? '任务仍可在后台处理，请稍后继续查看。' : error.message, true);
+        run.disabled = error.name === 'TimeoutError';
+      }
+    } finally {
+      resume.disabled = false;
+      if (activeRequest === controller) activeRequest = null;
+    }
+  });
   run.addEventListener('click', async () => {
     const selected = selection;
     const controller = new AbortController();
     activeRequest = controller;
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]);
     run.disabled = true;
     report('正在处理参考图…');
     try {
@@ -716,23 +772,15 @@ function bindImagePreparation() {
         form.append('body', await captureWhiteModel(createWhiteModel(selected.body, neutral), 0), '体型白模.png');
         form.append('profile', JSON.stringify(selected.body));
       }
-      const response = await fetch(`/api/images/prepare/${selected.action}`, { method: 'POST', body: form, signal });
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/jpeg')) {
-        throw new Error((await response.json().catch(() => null))?.error || '参考图处理失败。');
-      }
-      const blob = await response.blob();
-      if (controller.signal.aborted) return;
-      const name = labels[selected.action] + '.jpg';
-      result = new File([blob], name, { type: 'image/jpeg' });
-      previewUrl = URL.createObjectURL(result);
-      preview.src = download.href = previewUrl;
-      download.download = name;
-      preview.hidden = use.hidden = download.hidden = false;
-      report('参考图已生成。');
+      form.append('request_id', selected.requestId ||= crypto.randomUUID());
+      lastJob = await api(`/api/images/prepare/${selected.action}?async=1`, { method: 'POST', body: form, signal });
+      resume.hidden = false;
+      await waitForImage(lastJob, selected, signal);
     } catch (error) {
       if (!controller.signal.aborted) {
-        report(error.name === 'TimeoutError' ? '处理等待超时。请先核对方舟任务和费用。' : error.message, true);
-        run.disabled = false;
+        report(signal.aborted ? '处理等待超时，可稍后继续查看同一任务。' : error.message, true);
+        run.disabled = Boolean(lastJob) && signal.aborted;
+        if (lastJob && !signal.aborted) selected.requestId = null;
       }
     } finally {
       if (activeRequest === controller) activeRequest = null;
@@ -747,7 +795,7 @@ function bindImagePreparation() {
       document.getElementById('garmentFileInput').value = '';
       state.atlasGarment = null;
       state.garmentFile = result;
-      state.fittingProfile = selection.action === 'try-on' ? selection.body : null;
+      state.fittingProfile = selection.action === 'try-on' ? selection.resultProfile || selection.body : null;
       state.customGarmentName = result.name;
       renderGarment();
       draftChanged();
@@ -762,6 +810,7 @@ function bindEvents() {
   const videoUrl = document.getElementById('videoUrlInput');
   const importButton = document.getElementById('importUrlBtn');
   const importMessage = document.getElementById('videoImportMessage');
+  const videoPreview = document.getElementById('referencePreview');
   let pendingImport;
   const reportImport = (message, warning = false) => {
     importMessage.textContent = message;
@@ -774,6 +823,16 @@ function bindEvents() {
     importButton.disabled = false;
     reportImport('');
   };
+  function watchingSharePreview() {
+    return state.videoReference?.share_url && state.previewUrl &&
+      videoPreview.currentSrc === new URL(state.previewUrl, location.href).href;
+  }
+  videoPreview.addEventListener('loadedmetadata', () => {
+    if (watchingSharePreview()) reportImport('链接已解析，已读取预览信息。提交时会再次检查链接。');
+  });
+  videoPreview.addEventListener('error', () => {
+    if (watchingSharePreview()) reportImport('已解析到视频，浏览器无法预览。可重新解析，或改用本地文件。', true);
+  });
   videoUrl.addEventListener('input', () => {
     invalidateImport();
     videoChanged();
@@ -993,6 +1052,8 @@ function collectDraft() {
 function restoreDraft(record) {
   if (touched || !record?.values || !record.selection) return false;
   const { values, selection, scene, poses, preview, accessories } = record;
+  restoredInvalidModel = Boolean(values.modelSelect && values.modelSelect !== generationConfig?.default_model
+    && !generationConfig?.models.includes(values.modelSelect));
   useTemplate(selection.template || null);
   for (const key of draftFields) if (key in selection) state[key] = selection[key];
   if (scene) {
@@ -1029,6 +1090,39 @@ function restoreDraft(record) {
   return true;
 }
 
+async function checkRestoredDraft() {
+  const selected = getScene();
+  const video = state.videoReference;
+  const issues = [];
+  function noLongerAvailable(error) {
+    return error.status === 403 || error.status === 404;
+  }
+  if (restoredInvalidModel) issues.push('原模型已停用，已使用当前可用模型。');
+  if (video?.asset_id && generationConfig.generation_provider === 'toapis') {
+    issues.push('原方舟视频素材与当前渠道不兼容，请重新选视频。');
+  }
+  if (video?.share_url && !generationConfig.share_links_ready) {
+    issues.push('分享链接解析当前未启用，可上传原视频。');
+  }
+  const checks = [];
+  if (selected?.image_url) {
+    checks.push(api('/api/scenes/' + encodeURIComponent(selected.id)).catch(error => {
+      if (noLongerAvailable(error) && getScene()?.id === selected.id) issues.push('原场景已不可用，请重新选择。');
+    }));
+  }
+  if (video?.white_job_id) {
+    checks.push(api('/api/jobs/' + encodeURIComponent(video.white_job_id)).then(job => {
+      if (!job.video_url && state.videoReference === video) issues.push('原白模尚无可用成片，请重新选择。');
+    }).catch(error => {
+      if (noLongerAvailable(error) && state.videoReference === video) issues.push('原白模已不可用，请重新选择。');
+    }));
+  }
+  await Promise.all(checks);
+  const note = document.getElementById('draftIssues');
+  note.hidden = !issues.length;
+  note.textContent = issues.join(' ');
+}
+
 // Init
 renderVideo();
 renderGarment();
@@ -1056,5 +1150,8 @@ mountGeneration(generationForm, {
       load: document.getElementById('loadDraft'),
     });
     if (touched && !document.getElementById('draftStatus').textContent.startsWith('已恢复')) draft.schedule();
+    if (generationConfig && document.getElementById('draftStatus').textContent.startsWith('已恢复')) {
+      void checkRestoredDraft();
+    }
   },
 });

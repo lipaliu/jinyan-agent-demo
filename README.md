@@ -7,7 +7,7 @@
 安装 Python 3.12 和 FFmpeg，并确保终端可以执行 ffmpeg 和 ffprobe。在项目目录中运行：
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt -c requirements-lock.txt
 python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --init-admin administrator
 python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --port 18800
 ```

@@ -1,4 +1,6 @@
 """JinYan's explicit points ledger and verified provider costs."""
+import csv
+from io import StringIO
 import json
 import time
 
@@ -76,19 +78,69 @@ class Billing:
             current = old["revision"] if old else 0
             if revision != current:
                 raise SettingsConflict("该费用凭证已变更，请刷新后再编辑。")
-            db.execute(
-                """INSERT INTO job_provider_costs VALUES (?,?,?,?,?,?)
-                   ON CONFLICT(job_id) DO UPDATE SET amount_fen=excluded.amount_fen,evidence=excluded.evidence,
-                   actor_id=excluded.actor_id,updated_at=excluded.updated_at,revision=excluded.revision""",
-                (job_id, amount, evidence, actor, time.time(), current + 1),
-            )
-            db.execute("INSERT INTO provider_cost_revisions VALUES (?,?,?,?,?,?)",
-                       (job_id, current + 1, amount, evidence, actor, time.time()))
-            audit_event(db, actor, "provider_cost", job_id, {
-                "before": {"amount_fen": old["amount_fen"], "evidence": old["evidence"]} if old else None,
-                "after": {"amount_fen": amount, "evidence": evidence},
-            })
+            self.save_cost(db, job_id, amount, evidence, actor, old, current + 1)
             return current + 1
+
+    @staticmethod
+    def save_cost(db, job_id, amount, evidence, actor, old, revision):
+        now = time.time()
+        db.execute("""INSERT INTO job_provider_costs VALUES (?,?,?,?,?,?)
+                      ON CONFLICT(job_id) DO UPDATE SET amount_fen=excluded.amount_fen,evidence=excluded.evidence,
+                      actor_id=excluded.actor_id,updated_at=excluded.updated_at,revision=excluded.revision""",
+                   (job_id, amount, evidence, actor, now, revision))
+        db.execute("INSERT INTO provider_cost_revisions VALUES (?,?,?,?,?,?)",
+                   (job_id, revision, amount, evidence, actor, now))
+        audit_event(db, actor, "provider_cost", job_id, {
+            "before": {"amount_fen": old["amount_fen"], "evidence": old["evidence"]} if old else None,
+            "after": {"amount_fen": amount, "evidence": evidence},
+        })
+
+    def import_costs(self, csv_text, actor, *, apply=False):
+        source = csv.DictReader(StringIO(csv_text.removeprefix("\ufeff")))
+        if source.fieldnames != ["provider", "task_id", "amount_fen", "evidence"]:
+            raise ValueError("账单表头须为 provider,task_id,amount_fen,evidence。")
+        entries = []
+        for line, raw in enumerate(source, 2):
+            if line > 101 or None in raw or any(value is None for value in raw.values()):
+                raise ValueError("每行须填写四列，每批最多导入 100 条。")
+            provider, task, amount, evidence = (value.strip() for value in raw.values())
+            if (provider not in ("ark", "toapis", "runninghub") or not 1 <= len(task) <= 128
+                    or not amount.isascii() or not amount.isdecimal() or len(amount) > 10
+                    or int(amount) > 1_000_000_000 or not 1 <= len(evidence) <= 240):
+                raise ValueError(f"第 {line} 行的渠道、单号、金额或凭证无效。")
+            entries.append({"line": line, "provider": provider, "task_id": task, "amount_fen": int(amount), "evidence": evidence})
+        if not entries:
+            raise ValueError("请至少填写一条账单明细。")
+        with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+            plan = []
+            seen = set()
+            for entry in entries:
+                key = (entry["provider"], entry["task_id"])
+                row = db.execute("""SELECT j.id, c.revision, c.amount_fen, c.evidence
+                                    FROM jobs j LEFT JOIN job_provider_costs c ON c.job_id=j.id
+                                    WHERE j.provider=? AND j.task_id=?""", key).fetchone()
+                if key in seen:
+                    status = "duplicate"
+                elif not row:
+                    status = "unmatched"
+                elif not row["revision"]:
+                    status = "new"
+                elif row["amount_fen"] == entry["amount_fen"] and row["evidence"] == entry["evidence"]:
+                    status = "unchanged"
+                else:
+                    status = "conflict"
+                seen.add(key)
+                plan.append({**entry, "status": status, "job_id": row["id"] if row else None,
+                             "current_amount_fen": row["amount_fen"] if row else None})
+            allowed = all(item["status"] in ("new", "unchanged") for item in plan)
+            written = 0
+            if apply and allowed:
+                for item in plan:
+                    if item["status"] == "new":
+                        self.save_cost(db, item["job_id"], item["amount_fen"], item["evidence"], actor, None, 1)
+                        written += 1
+            return {"items": plan, "allowed": allowed, "written": written}
 
     def report(self, *, owner=None, offset=0, query="", state=""):
         with self.store.connection() as db:

@@ -144,6 +144,16 @@ def check_host(install, data, backup, expected):
     return report
 
 
+def rollback_check(data, backup):
+    sys.path.insert(0, str(ROOT))
+    from jinyan_backend.database import DB_FILENAME, verify_backup
+    from jinyan_backend.operations import rollback_delta, storage_inventory
+
+    snapshot, _ = verify_backup(backup, with_media=True)
+    return {"verified_backup": snapshot, "delta": rollback_delta(data / DB_FILENAME, backup / DB_FILENAME),
+            "storage": storage_inventory(data)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -163,6 +173,9 @@ def main():
     host.add_argument("data", type=Path)
     host.add_argument("--backup", type=Path)
     host.add_argument("--revision")
+    rollback = modes.add_parser("rollback-check")
+    rollback.add_argument("data", type=Path)
+    rollback.add_argument("backup", type=Path)
     args = parser.parse_args()
     commands = {
         "build": lambda: bundle(args.revision, args.target),
@@ -170,6 +183,7 @@ def main():
         "verify-install": lambda: verify_install(args.target, args.revision),
         "smoke": lambda: smoke(args.url, expected=args.revision, white_model=args.white_model),
         "check-host": lambda: check_host(args.install, args.data, args.backup, args.revision),
+        "rollback-check": lambda: rollback_check(args.data, args.backup),
     }
     try:
         print(encoded(commands[args.mode]()).decode(), end="")

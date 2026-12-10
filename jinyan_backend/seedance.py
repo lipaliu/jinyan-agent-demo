@@ -24,6 +24,7 @@ MODELS = {
 }
 TASK_ID = re.compile(r"cgt-[A-Za-z0-9_-]{3,120}")
 CHARACTER_IMAGE_FIELDS = ("character", "character_side", "character_three_quarter")
+IMAGE_REFERENCE_FIELDS = ("garment", *CHARACTER_IMAGE_FIELDS, "scene", "pose", "pose_end")
 PORTRAIT_ASSET_HINT = "请检查参考图片和视频是否含有人脸，指定人像时请使用方舟可信或已授权的素材 ID。"
 
 
@@ -102,19 +103,18 @@ def create_payload(spec, references, *, prompt=""):
         {"type": "video_url", "video_url": {"url": video}, "role": "reference_video"},
     ]
     garment_use = "参考服装款式、贴合和目标人物体型轮廓" if spec.get("garment_fitting") else "仅参考穿搭"
-    image_uses = (
-        ("garment", garment_use),
-        *((role, None) for role in CHARACTER_IMAGE_FIELDS),
-        ("scene", "仅参考场景背景"),
-        ("pose", "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
-        ("pose_end", "仅用于结束时的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令"),
-    )
+    image_uses = {
+        "garment": garment_use,
+        "scene": "仅参考场景背景",
+        "pose": "仅用于开场的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令",
+        "pose_end": "仅用于结束时的身体朝向和四肢位置，人物外观、穿搭与画面风格遵循其他参考和指令",
+    }
     image_label = "图片" if has_start or has_end else "参考图"
     portrait_images = []
-    for field, use in image_uses:
+    for field in IMAGE_REFERENCE_FIELDS:
         if field in references:
             image_number = len(content) - 1
-            if use:
+            if use := image_uses.get(field):
                 text += f" {image_label}{image_number}{use}。"
             else:
                 portrait_images.append(f"图片{image_number}")

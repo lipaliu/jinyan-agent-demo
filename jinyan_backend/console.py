@@ -17,7 +17,7 @@ from .media import DEFAULT_TOS_REGION, TosStorage
 from .seedance import MODELS, Ark, ArkError, create_payload, public_https
 from .store import JOB_GROUPS
 from .video_options import capabilities, read_output_options
-from .worker import view_job
+from .worker import view_job_for
 
 
 COOKIE = "jinyan_session"
@@ -371,7 +371,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         ids = tuple({job["owner_id"] for job in jobs[:50] if job["owner_id"]})
         owners = {row["id"]: row["username"] for row in rows(
             "SELECT id,username FROM users WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids)}
-        return jsonify(items=[{**view_job(job), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
+        return jsonify(items=[{**view_job_for(job, g.user), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
                        next_offset=offset + 50 if len(jobs) > 50 else None)
 
     @console.post("/api/admin/jobs/<job_id>/close-unfulfilled")
@@ -435,6 +435,14 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         return jsonify(items=rows("""SELECT c.revision,c.amount_fen,c.evidence,c.updated_at,u.username
                                       FROM provider_cost_revisions c LEFT JOIN users u ON u.id=c.actor_id
                                       WHERE c.job_id=? ORDER BY c.revision DESC LIMIT 100""", (job_id,)))
+
+    @console.post("/api/admin/billing/import")
+    def import_costs():
+        require_super_admin()
+        body = data()
+        apply = flag(body, "apply")
+        report = billing.import_costs(field(body, "csv", 28_000), g.user["id"], apply=apply)
+        return jsonify(report), 409 if apply and not report["allowed"] else 200
 
     @console.get("/api/account/points-quote")
     def points_quote():
@@ -509,7 +517,19 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         amount = body.get("amount_fen")
         if type(amount) is not int or not 1 <= amount <= 100_000_000:
             abort(400, "请填写有效的实收金额。")
-        order = wallet.accept_order(store, ident, field(body, "receipt", 120), amount, g.user["id"])
+        order = wallet.accept_order(store, ident, field(body, "receipt", 120), amount, g.user["id"],
+                                    late_review=field(body, "late_review", 240, required=False))
+        if not order:
+            abort(404, "订单不存在。")
+        return jsonify(order)
+
+    @console.post("/api/admin/point-orders/<ident>/reverse")
+    def reverse_point_order(ident):
+        require_super_admin()
+        evidence = field(data(), "evidence", 240)
+        if len(evidence) < 8:
+            abort(400, "请填写人工核实的退款或错账凭证。")
+        order = wallet.reverse_order(store, ident, evidence, g.user["id"])
         if not order:
             abort(404, "订单不存在。")
         return jsonify(order)

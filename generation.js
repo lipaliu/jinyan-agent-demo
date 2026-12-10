@@ -131,6 +131,11 @@ export function videoOptionsLabel({ duration, resolution, ratio }) {
   return [duration == null ? '' : duration + ' 秒', resolutionLabel(resolution), ratioLabel(ratio)].filter(Boolean).join(' · ');
 }
 
+function confirmedQuote(quote) {
+  const { points, model, duration, resolution, ratio } = quote;
+  return { points_rate_revision: quote.rate_revision, points_quote: { points, model, duration, resolution, ratio } };
+}
+
 export function addPreviewError(video, host) {
   const hint = el('p', 'field-hint', '当前无法预览成片，可下载原 MP4 播放。');
   hint.hidden = true;
@@ -184,6 +189,13 @@ function jobElement(job, onAction, canReconcile) {
   const detail = el('details', 'job-details');
   detail.append(el('summary', '', '任务详情'));
   if (job.error) detail.append(el('p', 'field-hint warn', job.error));
+  if (job.background_check) detail.append(el('p', 'field-hint', '金颜仍在后台核对原单。'));
+  if (job.result_metadata) {
+    const media = job.result_metadata;
+    const actual = [media.width + ' × ' + media.height, media.video_duration.toFixed(2) + ' 秒',
+      media.has_audio ? '有音轨' : '无音轨', media.codec].filter(Boolean);
+    detail.append(el('p', 'field-hint', '实际成片 · ' + actual.join(' · ')));
+  }
   if (job.failure_code) detail.append(el('p', 'field-hint', '错误代码 ' + job.failure_code));
   const phases = [
     ['金颜建单', job.created_at],
@@ -377,6 +389,28 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   const tosForm = byId('tosForm');
   const tosMessage = byId('tosMessage');
   const quoteBanner = byId('pointsQuote');
+  const review = byId('submissionReview');
+
+  function updateReview() {
+    if (!review.open || !formReady) return;
+    const { spec, video, garment, scene, sceneId, poseImage, endPoseImage } = readForm();
+    const items = [
+      '成片 · ' + spec.model.replace('seedance-', 'Seedance ') + ' · ' + videoOptionsLabel(spec)
+        + ' · ' + (spec.audio ? '生成音频' : '无声生成'),
+      '参考视频 · ' + (video?.file?.name || (video?.white_job_id ? '已归档白模'
+        : video?.share_url ? '已选分享链接' : video?.url ? '已选视频直链' : video?.asset_id ? '已选方舟素材' : '请先选择')),
+      '穿搭 · ' + (garment?.name || spec.garment || '请先选择'),
+      '人物 · ' + (spec.character || '使用授权参考'),
+    ];
+    if (scene || sceneId || spec.scene) items.push('场景 · ' + (scene?.name || spec.scene || '已选场景图'));
+    if (poseImage || endPoseImage || spec.pose) {
+      items.push('姿势 · ' + [poseImage && '起始参考', endPoseImage && '结束参考', spec.pose].filter(Boolean).join(' · '));
+    }
+    if (quoteBanner.textContent && !quoteBanner.hidden) items.push(quoteBanner.textContent);
+    byId('submissionSummary').replaceChildren(...items.map(item => el('li', '', item)));
+  }
+  review.addEventListener('toggle', updateReview);
+  document.addEventListener('input', updateReview);
 
   function quoteKey({ model, duration, resolution, ratio } = readVideoOptions()) {
     return [model, duration, resolution, ratio].join('|');
@@ -386,6 +420,11 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     const { model, resolution } = readVideoOptions();
     const hint = byId('outputHint');
     if (!config?.video_options?.durations[model]) return;
+    const source = config.reference_video_options?.[model];
+    if (source && config.local_video_ready) {
+      const maxSize = config.generation_provider === 'toapis' ? '50 MB' : '200 MiB';
+      byId('videoSourceHint').textContent = 'MP4 / MOV · ' + source.min + '–' + source.max + ' 秒 · 最多 ' + maxSize;
+    }
     const codecHint = resolution === '4k' || model === 'seedance-2.5' && resolution === '1080p';
     hint.hidden = !codecHint;
     hint.textContent = codecHint ? '高清成片可能采用 HEVC 编码。预览失败时可下载原文件。' : '';
@@ -409,6 +448,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       } else {
         quoteBanner.textContent = '内部账号 · 积分规则未启用';
       }
+      updateReview();
     } catch (error) {
       if (attempt !== quoteRequest) return;
       priceQuote = null;
@@ -433,7 +473,6 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       byId('chkSilent').checked = !config.default_audio;
       defaultsApplied = true;
     }
-    showOutputHint();
     byId('tosState').textContent = config.local_video_ready ? 'TOS 已启用' : '尚未配置 TOS';
     byId('characterAssets').hidden = relay;
     byId('relayCharacter').hidden = !relay;
@@ -445,6 +484,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       ? '支持 MP4 / MOV，也可使用下方的地址'
       : canChooseFile ? '视频文件可用于转白模。生成视频请使用下方的地址。'
         : '视频文件上传暂不可用，请使用下方的地址';
+    showOutputHint();
     byId('videoPicker').setAttribute('aria-disabled', String(!canChooseFile));
     byId('videoFileInput').disabled = !canChooseFile;
     byId('videoConnectionLink').hidden = !canReconcile || (!config.paused && config.generation_ready && config.local_video_ready);
@@ -506,13 +546,13 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
         throw new Error('当前生成渠道或原模型不可用，请在复刻面板重新确认。');
       }
       if (!config.managed) return { spec, note: '会提交一条新的供应商任务。' };
-      const quote = await api('/api/account/points-quote?' + new URLSearchParams({
-        model: spec.model, duration: spec.duration,
-      }));
+      const options = { model: spec.model, duration: spec.duration,
+        resolution: spec.resolution || '720p', ratio: spec.ratio || '9:16' };
+      const quote = await api('/api/account/points-quote?' + new URLSearchParams(options));
       if (!quote.allowed) throw new Error(quote.blocked_reason);
       const note = quote.account_type === 'external' ? '交付后预计扣除 ' + quote.points + ' 积分。'
         : quote.enabled ? '内部用量预计记账 ' + quote.points + ' 积分。' : '内部账号当前未启用积分规则。';
-      return { spec: { ...spec, points_rate_revision: quote.rate_revision }, note };
+      return { spec: { ...spec, ...confirmedQuote(quote) }, note };
     }
     if (action === 'repeat') {
       if (busy || pending) throw new Error('请先完成或核对上次提交，再生成新版本。');
@@ -687,7 +727,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     if (config.managed && (priceQuote?.key !== key || !priceQuote.allowed)) await refreshQuote();
     if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
     if (config.managed && !priceQuote.allowed) throw new Error(priceQuote.blocked_reason);
-    const pointsRate = config.managed ? { points_rate_revision: priceQuote.rate_revision } : {};
+    const pointsRate = config.managed ? confirmedQuote(priceQuote) : {};
     if (video.share_url && !config.share_links_ready) {
       throw new Error('分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。');
     }
@@ -821,6 +861,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   });
   button.addEventListener('click', submit);
   window.addEventListener('generation-input', () => {
+    updateReview();
     if (!busy && message.classList.contains('warn') && /请上传参考视频|请输入.*视频直链/.test(message.textContent)) report('');
     updateButton();
   });

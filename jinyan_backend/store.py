@@ -10,13 +10,13 @@ from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
 from .database import (
-    DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_integrated_release, upgrade_routing,
-    upgrade_scenes, upgrade_wallet,
+    DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_image_jobs, upgrade_integrated_release, upgrade_routing,
+    upgrade_order_review, upgrade_scenes, upgrade_wallet,
 )
 from .seedance import MODELS
 
 
-WAITING = ("queued", "provider_queued", "running", "downloading")
+WAITING = ("queued", "provider_queued", "running", "downloading", "query_failed")
 EXECUTING = ("preparing", "submitting", "provider_queued", "running")
 JOB_GROUPS = {
     "active": ("queued", "preparing", "submitting", "provider_queued", "running", "downloading"),
@@ -99,6 +99,17 @@ class Store:
                 db.execute("ALTER TABLE templates ADD COLUMN example_url TEXT")
             if version < 9:
                 upgrade_integrated_release(db)
+            if version < 10:
+                db.execute("ALTER TABLE jobs ADD COLUMN archive_urls TEXT")
+                db.execute("ALTER TABLE jobs ADD COLUMN archive_urls_at REAL")
+                db.execute("ALTER TABLE jobs ADD COLUMN background_poll_until REAL")
+                db.execute("ALTER TABLE jobs ADD COLUMN result_metadata TEXT")
+                db.execute("ALTER TABLE jobs ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE jobs ADD COLUMN submission_details TEXT")
+            if version < 11:
+                upgrade_image_jobs(db)
+            if version < 12:
+                upgrade_order_review(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
@@ -113,7 +124,7 @@ class Store:
         finally:
             db.close()
 
-    def create(self, request_id, spec, *, owner=None, config=None, expected_rate=None, provider="ark"):
+    def create(self, request_id, spec, *, owner=None, config=None, expected_rate=None, expected_points=None, provider="ark"):
         encoded = json.dumps(spec, ensure_ascii=False, sort_keys=True)
         key = uuid4().hex
         now = time.time()
@@ -134,7 +145,7 @@ class Store:
                 (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None, provider, now),
             )
             if config and owner and spec["model"] in MODELS:
-                wallet.admit(db, key, owner, spec, expected_rate)
+                wallet.admit(db, key, owner, spec, expected_rate, expected_points=expected_points)
             return self._job(db, key)
 
     def request_receipt(self, request_id, spec, *, owner=None):
@@ -205,6 +216,7 @@ class Store:
         state_marks = ",".join("?" for _ in states)
         submitters = providers if submitting_providers is None else submitting_providers
         submit_marks = ",".join("?" for _ in submitters) or "NULL"
+        now = time.time()
         with self.connection() as db:
             counts = self.active_counts(db) if config and "queued" in states else {}
             video_open = not config or not config["paused"] and counts.get(False, 0) < config["max_active"]
@@ -218,6 +230,7 @@ class Store:
                     SELECT j.* FROM jobs AS j LEFT JOIN active AS a
                       ON a.owner_id IS j.owner_id AND a.white=(j.provider='runninghub')
                     WHERE j.state IN ({state_marks}) AND j.next_at<=?
+                      AND (j.state!='query_failed' OR j.background_poll_until>?)
                       AND j.provider IN ({provider_marks})
                       AND (j.state!='queued' OR (j.provider IN ({submit_marks})
                            AND CASE WHEN j.provider='runninghub' THEN ? ELSE ? END))
@@ -225,7 +238,7 @@ class Store:
                       CASE WHEN j.state='queued' AND ? > 0 AND COALESCE(a.slots,0) >= ? THEN 1 ELSE 0 END,
                       CASE WHEN j.state='queued' AND ? > 0 THEN COALESCE(a.slots,0) ELSE 0 END,
                       j.next_at, j.created_at, j.id LIMIT 1""",
-                (*EXECUTING, *states, time.time(), *providers, *submitters, white_open, video_open,
+                (*EXECUTING, *states, now, now, *providers, *submitters, white_open, video_open,
                  preferred, preferred, preferred),
             ).fetchone()
             return dict(row) if row else None
@@ -253,14 +266,18 @@ class Store:
                     return False
             return bool(db.execute(
                 """UPDATE jobs SET state='preparing', updated_at=?, stage_started_at=?,
-                   first_preparing_at=COALESCE(first_preparing_at,?), error=NULL, failure_code=NULL
+                   first_preparing_at=COALESCE(first_preparing_at,?), error=NULL, failure_code=NULL,
+                   state_revision=state_revision+1
                    WHERE id=? AND state='queued'""",
                 (now, now, now, job["id"]),
             ).rowcount)
 
     def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0,
-               checked_at=None, progress=None, completed_at=None, failure_code=None):
+               checked_at=None, progress=None, completed_at=None, failure_code=None, expected=None,
+               archive_urls=None, background_until=None, result_metadata=None):
         now = time.time()
+        previous, revision = expected if expected is not None else (None, None)
+        urls = json.dumps(archive_urls) if archive_urls else None
         with self.connection() as db:
             updated = db.execute(
                 """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
@@ -268,15 +285,22 @@ class Store:
                    stage_started_at=CASE WHEN state!=? THEN ? ELSE COALESCE(stage_started_at, updated_at) END,
                    provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END),
                    last_checked_at=COALESCE(?, last_checked_at), provider_progress=?,
-                   provider_completed_at=COALESCE(?, provider_completed_at), failure_code=?
-                   WHERE id = ?""",
+                   provider_completed_at=COALESCE(?, provider_completed_at), failure_code=?,
+                   archive_urls=CASE WHEN ?='downloading' THEN COALESCE(?, archive_urls) ELSE NULL END,
+                   archive_urls_at=CASE WHEN ? IS NOT NULL THEN ? WHEN ?='downloading' THEN archive_urls_at END,
+                   background_poll_until=CASE WHEN ?='query_failed' THEN COALESCE(?, background_poll_until) END,
+                   result_metadata=COALESCE(?, result_metadata), state_revision=state_revision+1
+                   WHERE id=? AND (? IS NULL OR (state=? AND state_revision=?))""",
                 (state, task_id, error, now, now + delay, attempts, state, now, task_id, now,
-                 checked_at, progress, completed_at, failure_code, key),
+                 checked_at, progress, completed_at, failure_code, state, urls, urls, now, state, state, background_until,
+                 json.dumps(result_metadata) if result_metadata else None, key, previous, previous, revision),
             ).rowcount
             if updated:
                 wallet.finish(db, key, state)
+            return bool(updated)
 
-    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0, provider=None):
+    def transition(self, key, previous, state, *, task_id=None, error=None, delay=0, provider=None, review=None,
+                   submission_details=None):
         now = time.time()
         try:
             with self.connection() as db:
@@ -287,13 +311,20 @@ class Store:
                        stage_started_at=CASE WHEN state!=? THEN ? ELSE COALESCE(stage_started_at, updated_at) END,
                        provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END),
                        query_resumed_at=CASE WHEN state='query_failed' AND ?='provider_queued' THEN ? ELSE query_resumed_at END,
-                       submitted_at=CASE WHEN ?='submitting' THEN ? ELSE submitted_at END
+                       background_poll_until=NULL,
+                       submitted_at=CASE WHEN ?='submitting' THEN ? ELSE submitted_at END,
+                       state_revision=state_revision+1, submission_details=COALESCE(?, submission_details)
                        WHERE id = ? AND state = ?""",
                     (state, task_id, error, provider, now, now + delay, state, now, task_id, now, state, now,
-                     state, now, key, previous),
+                     state, now, json.dumps(submission_details, ensure_ascii=False) if submission_details else None,
+                     key, previous),
                 ).rowcount
                 if changed:
                     wallet.finish(db, key, state)
+                    if review:
+                        actor, evidence = review
+                        wallet.audit_event(db, actor, "runninghub_receipt_reconcile", key,
+                                           {"receipt": task_id, "evidence": evidence})
         except sqlite3.IntegrityError as exc:
             raise RequestConflict from exc
         return bool(changed)

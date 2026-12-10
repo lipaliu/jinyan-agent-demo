@@ -51,6 +51,7 @@
           <button type="button" id="loadDraft" class="link-btn" hidden>载入另一页草稿</button>
           <button type="button" id="clearDraft" class="link-btn" hidden>清除本机草稿</button>
         </div>
+        <p id="draftIssues" class="field-hint warn" role="status" hidden></p>
         <div id="appliedTemplate" class="workspace-note" hidden>
           <span id="appliedTemplateName"></span>
           <button type="button" class="link-btn" id="clearTemplate">清除模板</button>
@@ -347,7 +348,7 @@
           </details>
         </section>
 
-        <dialog id="imagePreparationDialog" class="atlas-dialog">
+        <dialog id="imagePreparationDialog" class="atlas-dialog" aria-labelledby="imagePreparationTitle">
           <div class="image-preparation-body">
             <header class="asset-footer">
               <strong id="imagePreparationTitle"></strong>
@@ -358,6 +359,7 @@
             <img id="imagePreparationPreview" alt="处理后的参考图" hidden />
             <div class="asset-footer">
               <button type="button" class="btn-secondary" id="runImagePreparation">确认生成</button>
+              <button type="button" class="btn-secondary" id="resumeImagePreparation" hidden>查看上次处理</button>
               <button type="button" class="btn-secondary" id="usePreparedImage" hidden>用于复刻</button>
               <a class="link-btn" id="downloadPreparedImage" download hidden>下载图片</a>
             </div>
@@ -367,6 +369,11 @@
           <label>任务名称 <input class="input" id="jobTitle" maxlength="160" placeholder="默认使用模板名或参考视频名" /></label>
           <label>复刻要求 <textarea class="input" id="creativeBrief" rows="2" maxlength="120" placeholder="可选，例如镜头缓慢推进，保留原片的转场节奏"></textarea></label>
         </div>
+
+        <details class="mira-details" id="submissionReview">
+          <summary>核对本次生成</summary>
+          <div class="details-body"><ul id="submissionSummary"></ul></div>
+        </details>
 
         <!-- Generation settings -->
         <section class="generation-bar" aria-label="成片设置">

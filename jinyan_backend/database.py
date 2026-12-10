@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 12
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -131,6 +131,21 @@ def open_readonly(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
+def upgrade_image_jobs(db):
+    db.execute("""CREATE TABLE image_jobs (
+        id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, owner_id TEXT REFERENCES users(id),
+        operation TEXT NOT NULL, spec TEXT NOT NULL, state TEXT NOT NULL, error TEXT, created_at REAL NOT NULL
+    )""")
+    db.execute("CREATE INDEX image_jobs_queue ON image_jobs(state,created_at)")
+    db.execute("CREATE INDEX image_jobs_owner ON image_jobs(owner_id,created_at DESC)")
+
+
+def upgrade_order_review(db):
+    db.execute("ALTER TABLE point_orders ADD COLUMN reversed_at REAL")
+    db.execute("ALTER TABLE point_orders ADD COLUMN reverse_evidence TEXT")
+    db.execute("ALTER TABLE point_orders ADD COLUMN reversed_by TEXT REFERENCES users(id)")
+
+
 def check_database(path):
     with closing(open_readonly(path)) as db:
         db.execute("BEGIN")
@@ -148,7 +163,7 @@ def check_database(path):
             "users", "sessions", "jobs", "assets", "service_secrets", "operations", "points_ledger",
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
-            "provider_submit_gates",
+            "provider_submit_gates", "image_jobs",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -159,7 +174,9 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(templates)")
         }:
             raise ValueError("当前版本的数据库缺少模板示例或成片参数字段。")
-        if version == SCHEMA_VERSION and "stage_started_at" not in {
+        if version == SCHEMA_VERSION and not {
+            "stage_started_at", "archive_urls", "background_poll_until", "result_metadata", "state_revision", "submission_details",
+        } <= {
             column[1] for column in db.execute("PRAGMA table_info(jobs)")
         }:
             raise ValueError("当前版本的数据库缺少任务阶段字段。")
@@ -167,6 +184,10 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(scene_folders)")
         }:
             raise ValueError("当前版本的数据库缺少场景目录管理字段。")
+        if version == SCHEMA_VERSION and not {"reversed_at", "reversed_by", "reverse_evidence"} <= {
+            column[1] for column in db.execute("PRAGMA table_info(point_orders)")
+        }:
+            raise ValueError("当前版本的数据库缺少积分订单冲正字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,
@@ -196,6 +217,9 @@ def workspace_media(database):
     with closing(open_readonly(database)) as db:
         uploads = [("uploads", filename) for filename, in db.execute("SELECT filename FROM assets")]
         results = [("results", ident + ".mp4") for ident, in db.execute("SELECT id FROM jobs WHERE state='succeeded'")]
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='image_jobs'").fetchone():
+            results.extend(("image-results", ident + ".jpg") for ident, in
+                           db.execute("SELECT id FROM image_jobs WHERE state='succeeded'"))
     paths = []
     for folder, name in uploads + results:
         if not name or Path(name).name != name or "/" in name or "\\" in name or name in (".", ".."):

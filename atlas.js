@@ -3,6 +3,8 @@ import { el, fetchAtlasImage } from './generation.js';
 const atlasOrigin = 'https://hruiccc.github.io/RuiC-PoseAtlas/';
 const portraitOrigin = 'https://ai-portrait-gallery.pages.dev/';
 const atlasRequests = new Map();
+const indexCacheKey = 'jinyan.atlas.index.v1.';
+const indexCacheAge = 7 * 86400000;
 const kinds = {
   pose: { index: 'poses', page: '' },
   costume: { index: 'costumes', page: 'costume.html', action: '用作穿搭参考' },
@@ -90,20 +92,42 @@ function sourceUrl(kind) {
 function loadIndex(kind) {
   if (!atlasRequests.has(kind)) {
     const indexUrl = new URL(`data/${kinds[kind].index}.json`, atlasOrigin);
-    const pending = fetch(indexUrl, { signal: AbortSignal.timeout(15000) })
-      .then(async (response) => {
-        if (!response.ok) throw new Error('图鉴请求失败。');
-        const index = readIndex(kind, await response.json());
+    const pending = readAtlasSource(kind, indexUrl)
+      .then(({ index, cached }) => {
+        index.cached = cached;
         index.imageCount = index.items.reduce((count, item) => count + item.images.length, 0);
         return index;
       })
       .catch((error) => {
-        atlasRequests.delete(kind);
+        if (atlasRequests.get(kind) === pending) atlasRequests.delete(kind);
         throw error;
       });
     atlasRequests.set(kind, pending);
   }
   return atlasRequests.get(kind);
+}
+
+async function readAtlasSource(kind, indexUrl) {
+  const key = indexCacheKey + kind;
+  try {
+    const response = await fetch(indexUrl, { signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error('图鉴请求失败。');
+    const source = await response.text();
+    if (source.length > 2 * 1024 * 1024) throw new Error('图鉴索引过大。');
+    const index = readIndex(kind, JSON.parse(source));
+    try {
+      localStorage.setItem(key, JSON.stringify({ source, savedAt: Date.now() }));
+    } catch { /* Browsing can continue without local storage. */ }
+    return { index, cached: false };
+  } catch (error) {
+    try {
+      const record = JSON.parse(localStorage.getItem(key));
+      if (record && Date.now() - record.savedAt < indexCacheAge) {
+        return { index: readIndex(kind, JSON.parse(record.source)), cached: true };
+      }
+    } catch { /* An invalid cache cannot replace the upstream index. */ }
+    throw error;
+  }
 }
 
 export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
@@ -214,6 +238,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     status.textContent = kind === 'pose'
       ? `显示 ${rows.length.toLocaleString()} ${flat.checked ? '张' : '组'} · 全库 ${model.items.length} 组 / ${model.imageCount.toLocaleString()} 张`
       : `显示 ${rows.length.toLocaleString()} / ${model.items.length.toLocaleString()} ${kind === 'costume' ? '套' : '张'}`;
+    if (model.cached) status.textContent += ' · 正在使用本机缓存索引';
     const cards = rows.slice(page * pageSize, (page + 1) * pageSize).map(({ item, image }) => {
       if (kind === 'pose') return poseCard(item, image, flat.checked || Boolean(angle));
       const card = el('button', 'atlas-card');
@@ -289,10 +314,12 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       else tab.removeAttribute('aria-current');
     });
     status.textContent = '正在加载图鉴…';
+    if (reset) atlasRequests.delete(next);
     try {
       const index = await loadIndex(next);
       if (request !== loadId) return;
       model = index;
+      parts.Retry.hidden = !model.cached;
       filters.replaceChildren(...model.filters.map(({ key, label, names }) => {
         const control = el('label', '', label);
         const select = el('select', 'select');
@@ -305,7 +332,7 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       render();
     } catch {
       if (request !== loadId) return;
-      status.textContent = '暂时无法连接 RuiC-PoseAtlas 图鉴。';
+      status.textContent = '暂时无法连接 RuiC-PoseAtlas。可先回到复刻页面上传自己的参考图。';
       parts.Retry.hidden = false;
     }
   }
