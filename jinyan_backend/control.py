@@ -24,6 +24,7 @@ DEFAULTS = {
     "default_resolution": DEFAULT_RESOLUTION, "default_ratio": DEFAULT_RATIO,
     "default_audio": False, "prompt": "", "poll_seconds": 5, "retry_limit": 8,
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
+    "max_white_active": 1, "submit_interval_seconds": 1,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
 }
 SCHEMA = """
@@ -344,7 +345,8 @@ class Control:
                 raise ValueError("开关配置无效。")
         for key, low, high in (
             ("poll_seconds", 3, 120), ("retry_limit", 1, 12), ("provider_wait_minutes", 0, 1440),
-            ("max_active", 1, 40), ("max_active_per_user", 1, 40), ("max_queued_per_user", 1, 200),
+            ("max_active", 1, 40), ("max_active_per_user", 1, 40), ("max_white_active", 1, 12),
+            ("submit_interval_seconds", 1, 60), ("max_queued_per_user", 1, 200),
             ("tos_expires", 3600, 604800),
         ):
             value = values[key]

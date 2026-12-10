@@ -1,5 +1,8 @@
 """Run persisted tasks independently of browser requests."""
+from collections import OrderedDict
 import json
+import math
+import re
 import logging
 import os
 import shutil
@@ -7,38 +10,45 @@ import threading
 import time
 
 from .links import LinkError, ShareResolver
-from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION
-from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space
+from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space, verify_result
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
 from .toapis import check_references, create_relay_payload
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION
 
 
 LOG = logging.getLogger(__name__)
 RETRY_LIMIT = 8
 HEARTBEAT_TIMEOUT = 300
 OPERATIONS_INTERVAL = 60
+REFERENCE_REUSE_SECONDS = 600
+STAGES = {"submit": ("queued",), "poll": ("provider_queued", "running"), "archive": ("downloading",)}
+WORKER_LANES = tuple((channel, stage) for channel in ("seedance", WHITE_MODEL) for stage in STAGES)
+PROVIDER_NAMES = {"ark": "方舟", "toapis": "ToAPIs", "runninghub": "RunningHub"}
 STATUS_EXPLAINED = {
-    "queued": (2, "已建单，等待准备素材"),
-    "preparing": (15, "正在准备参考素材"),
-    "submitting": (55, "正在提交生成任务"),
-    "provider_queued": (70, "上游已受理，等待生成"),
-    "running": (85, "视频正在生成"),
-    "downloading": (95, "正在下载并校验成片"),
-    "succeeded": (100, "已完成"),
-    "submit_unknown": (55, "提交结果待核对"),
-    "failed": (None, "处理失败"),
-    "query_failed": (None, "状态查询暂停"),
-    "archive_failed": (95, "成片归档暂停"),
-    "cancelled": (None, "任务已取消"),
-    "expired": (None, "上游任务已过期"),
+    "queued": "金颜排队",
+    "preparing": "正在准备参考素材",
+    "submitting": "正在提交生成任务",
+    "provider_queued": "供应商已受理，等待素材审核或生成",
+    "running": "供应商正在生成",
+    "downloading": "正在下载并校验成片",
+    "succeeded": "已完成",
+    "submit_unknown": "提交结果待核对",
+    "failed": "处理失败",
+    "query_failed": "状态查询暂停",
+    "archive_failed": "成片归档暂停",
+    "cancelled": "已取消",
+    "expired": "上游任务已过期",
 }
-
 
 def view_job(job):
     spec = json.loads(job["spec"])
-    progress, label = STATUS_EXPLAINED[job["state"]]
+    state = job["state"]
+    label = STATUS_EXPLAINED[state]
+    progress = 100 if state == "succeeded" else job.get("provider_progress") if state == "running" else None
+    if state == "queued" and job["error"]:
+        label = "等待重新提交"
     white_model = spec["model"] == WHITE_MODEL
     if white_model:
         label = label.replace("方舟", "RunningHub").replace("正在生成", "正在转换白模")
@@ -54,6 +64,14 @@ def view_job(job):
         "download_url": video + "?download=1" if video else None,
         "white_model": white_model,
         "created_at": job["created_at"], "updated_at": job["updated_at"],
+        "stage_started_at": job.get("stage_started_at") or job["updated_at"],
+        "first_preparing_at": job.get("first_preparing_at"),
+        "submitted_at": job.get("submitted_at"),
+        "provider_accepted_at": job.get("provider_started_at"),
+        "provider_completed_at": job.get("provider_completed_at"),
+        "last_checked_at": job.get("last_checked_at"),
+        "failure_code": job.get("failure_code"),
+        "next_retry_at": job["next_at"] if job["attempts"] and job["state"] in JOB_GROUPS["active"] else None,
         "owner_id": job.get("owner_id"),
         "usage": json.loads(job["provider_usage"]) if job.get("provider_usage") else None,
         "points": job.get("customer_points"), "points_state": job.get("points_state"),
@@ -74,6 +92,7 @@ class Worker:
         self.relay = relay
         self.video_provider = video_provider
         self.heartbeats = {}
+        self.relay_media = OrderedDict()
 
     @property
     def generation_provider(self):
@@ -116,7 +135,20 @@ class Worker:
             alerts.append("有上游单号、查询或成片归档待处理")
         return {"open_jobs": by_state, "alerts": alerts, "disk_used_percent": round(disk.used * 100 / disk.total, 2)}
 
-    def resolve_references(self, spec, *, relay=None, expires=86400):
+    def relay_reference(self, relay, owner, path, mime, identity):
+        cache_key = (owner, relay, relay.key, mime, identity)
+        cached = self.relay_media.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            self.relay_media.move_to_end(cache_key)
+            return cached[1]
+        url = relay.upload(path, mime)
+        self.relay_media[cache_key] = (time.monotonic() + REFERENCE_REUSE_SECONDS, url)
+        self.relay_media.move_to_end(cache_key)
+        if len(self.relay_media) > 256:
+            self.relay_media.popitem(last=False)
+        return url
+
+    def resolve_references(self, spec, *, relay=None, expires=86400, owner=None):
         references = {}
         for role, reference in spec["references"].items():
             if "asset_id" in reference:
@@ -129,14 +161,17 @@ class Worker:
                 path = self.store.output(reference["white_job_id"])
                 if not path.is_file():
                     raise MediaError("白模视频已丢失，请重新选择。")
-                references[role] = relay.upload(path, "video/mp4") if relay else self.storage.stage(path, "video/mp4")
+                references[role] = (self.relay_reference(relay, owner, path, "video/mp4", path.name) if relay
+                                    else self.storage.stage(path, "video/mp4", **({} if expires == 86400 else {"expires": expires})))
             else:
                 item = self.store.asset(reference["upload_id"])
                 if not item:
                     raise MediaError("本地参考素材记录已丢失，请重新上传。")
                 path = self.store.uploads / item["filename"]
                 if relay is not None:
-                    references[role] = relay.upload(path, item["mime"])
+                    references[role] = self.relay_reference(
+                        relay, owner, path, item["mime"], item.get("sha256") or item["id"],
+                    )
                 elif role == "video":
                     if expires == 86400:
                         references[role] = self.storage.stage(path, item["mime"])
@@ -162,12 +197,15 @@ class Worker:
         config = json.loads(job["config"]) if job.get("config") else {}
         if relay:
             check_references(self.store, spec)
-        refs = self.resolve_references(spec, relay=relay, expires=config.get("tos_expires", 86400))
+        refs = self.resolve_references(
+            spec, relay=relay, expires=config.get("tos_expires", 86400), owner=job["owner_id"],
+        )
         prompt = config.get("prompt", "")
         payload = (create_relay_payload(spec, refs, job["request_id"], prompt=prompt)
                    if relay else create_payload(spec, refs, prompt=prompt))
         if not self.store.transition(job["id"], "preparing", "submitting"):
             return
+        self.space_submission(job["provider"], limits)
         receipt = provider.create(payload)
         self.store.update(job["id"], "provider_queued", task_id=receipt, delay=config.get("poll_seconds", self.poll_seconds))
 
@@ -200,61 +238,94 @@ class Worker:
                 temporary.unlink(missing_ok=True)
         if not self.store.transition(ident, "preparing", "submitting"):
             return
+        self.space_submission("runninghub", limits)
         receipt = self.runninghub.create(filename)
         self.store.update(ident, "provider_queued", task_id=receipt, delay=self.poll_seconds)
+
+    def space_submission(self, provider, limits):
+        if limits:
+            self.store.delay_provider_submission(provider, limits["submit_interval_seconds"])
 
     def poll(self, job):
         provider = self.job_provider(job)
         config = json.loads(job["config"]) if job.get("config") else {}
         maximum_wait = config.get("provider_wait_minutes", 0)
-        if maximum_wait and job.get("provider_started_at") and time.time() - job["provider_started_at"] > maximum_wait * 60:
+        # A restored query gets a fresh observation even if the original task is old.
+        deadline_origin = max(job.get("provider_started_at") or 0, job.get("query_resumed_at") or 0)
+        if maximum_wait and deadline_origin and time.time() - deadline_origin > maximum_wait * 60:
             self.store.update(job["id"], "query_failed", error="等待超过后台设定的时限，仍可按原单号恢复查询。")
             return
-        name = {"ark": "方舟", "toapis": "ToAPIs", "runninghub": "RunningHub"}[job["provider"]]
+        name = PROVIDER_NAMES[job["provider"]]
         raw = provider.query(job["task_id"])
         self.store.record_usage(job["id"], raw.get("usage"))
         state = raw.get("status")
         key = job["id"]
+        checked_at = time.time()
         if state in ("queued", "running"):
+            progress = raw.get("progress")
+            if type(progress) not in (int, float) or not math.isfinite(progress) or not 0 < progress < 100:
+                progress = None
             self.store.update(key, "provider_queued" if state == "queued" else "running",
-                              delay=config.get("poll_seconds", self.poll_seconds))
+                              delay=config.get("poll_seconds", self.poll_seconds), checked_at=checked_at,
+                              progress=min(99, max(1, round(progress))) if progress is not None else None)
         elif state == "succeeded":
-            self.store.update(key, "downloading")
+            completed_at = raw.get("completed_at") or raw.get("finished_at")
+            if type(completed_at) not in (int, float) or not job["created_at"] - 60 <= completed_at <= checked_at + 60:
+                completed_at = checked_at
+            self.store.update(key, "downloading", checked_at=checked_at, completed_at=completed_at)
         elif state == "failed":
             details = raw.get("error")
             code = details.get("code") if isinstance(details, dict) else None
+            code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code) else None
             message = f"{name} 返回任务失败，请在控制台按任务单号查看详情。"
             if is_portrait_error(code):
                 message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
-            self.store.update(key, "failed", error=message)
+            self.store.update(key, "failed", error=message, checked_at=checked_at, failure_code=code)
         elif state in ("cancelled", "canceled", "expired"):
-            self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired")
+            self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired", checked_at=checked_at)
         else:
             raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True)
 
     def archive(self, job, provider):
         result = self.store.output(job["id"])
-        if not result.is_file():
-            reserve_space(self.store.root, RESULT_LIMIT)
-            response = provider.query(job["task_id"])
-            self.store.record_usage(job["id"], response.get("usage"))
-            content = response.get("content")
-            url = content.get("video_url") if isinstance(content, dict) else None
-            if not url:
-                raise ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
-            temporary = result.with_suffix(".part")
+        spec = json.loads(job["spec"])
+        duration = None if spec["model"] == WHITE_MODEL else spec["duration"]
+        if result.is_file():
             try:
-                try:
-                    provider.download(url, temporary)
-                    probe_video(temporary)
-                except MediaError as error:
-                    raise ArkError(f"成片无法通过视频校验。{error}", retryable=True) from None
+                verify_result(result, duration)
+            except MediaError:
+                # An interrupted or older archive can be replaced after a fresh verified download.
+                pass
+            else:
+                self.store.update(job["id"], "succeeded")
+                return
+        reserve_space(self.store.root, RESULT_LIMIT)
+        response = provider.query(job["task_id"])
+        self.store.record_usage(job["id"], response.get("usage"))
+        content = response.get("content")
+        urls = list(dict.fromkeys(
+            url for url in (content.get("video_url"), content.get("fallback_url"))
+            if isinstance(url, str) and url
+        )) if isinstance(content, dict) else []
+        if not urls:
+            raise ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
+        temporary = result.with_suffix(".part")
+        for url in urls:
+            try:
+                provider.download(url, temporary)
+                verify_result(temporary, duration)
                 temporary.replace(result)
+                self.store.update(job["id"], "succeeded")
+                return
+            except MediaError as error:
+                failure = ArkError(f"成片无法通过校验。{error}", retryable=True)
+            except ArkError as error:
+                failure = error
             finally:
                 temporary.unlink(missing_ok=True)
-        self.store.update(job["id"], "succeeded")
+        raise failure
 
-    def report_failure(self, job, message):
+    def report_failure(self, job, message, *, code=None):
         state = job["state"]
         if state == "downloading":
             result = "archive_failed"
@@ -262,14 +333,19 @@ class Worker:
             result = "query_failed"
         else:
             result = "failed"
-        self.store.update(job["id"], result, error=message)
+        self.store.update(job["id"], result, error=message, failure_code=code)
 
-    def tick(self, channel=None):
+    def tick(self, channel=None, stage=None):
         clients = {"ark": self.ark, "toapis": self.relay, "runninghub": self.runninghub}
         allowed = ("runninghub",) if channel == WHITE_MODEL else ("ark", "toapis") if channel == "seedance" else clients
         providers = tuple(name for name in allowed if clients[name] and clients[name].ready)
+        if not providers:
+            return False
         limits = self.store.control.settings() if self.managed else None
-        job = self.store.next_job(limits, providers=providers)
+        schedule = {"states": STAGES[stage]} if stage else {}
+        if stage in (None, "submit"):
+            schedule["submitting_providers"] = self.store.open_submit_providers(providers)
+        job = self.store.next_job(limits, providers=providers, **schedule)
         if not job:
             return False
         state = job["state"]
@@ -289,16 +365,32 @@ class Worker:
                 self.poll(job)
         except ArkError as error:
             authorization_error = error.status in (401, 403)
+            attempts = job["attempts"] + 1
+            retry_limit = config.get("retry_limit", RETRY_LIMIT)
+            interval = config.get("poll_seconds", self.poll_seconds)
+            delay = max(min(300, interval * (2 ** attempts)), error.retry_after or 0)
             if error.uncertain:
                 self.store.update(job["id"], "submit_unknown", error=SUBMISSION_UNKNOWN)
-            elif (error.retryable or authorization_error) and state != "queued" and job["attempts"] + 1 < config.get("retry_limit", RETRY_LIMIT):
-                attempts = job["attempts"] + 1
-                delay = min(300, config.get("poll_seconds", self.poll_seconds) * (2 ** attempts))
+            elif state == "queued" and error.status == 429 and error.retryable:
+                # An explicit 429 means the provider refused the upload or submission.
+                # A timeout on task creation takes the separate submit_unknown path.
+                delay = max(5, delay)
+                self.store.delay_provider_submission(job["provider"], delay)
+                if attempts < retry_limit:
+                    self.store.update(job["id"], "queued", error=str(error), delay=delay,
+                                      attempts=attempts, failure_code=error.code or "rate_limited")
+                else:
+                    self.report_failure(job, str(error), code=error.code or "rate_limited")
+            elif state == "queued" and error.retryable and attempts < retry_limit and self.store.get(job["id"])["state"] == "preparing":
+                self.store.update(job["id"], "queued", error=str(error), delay=delay,
+                                  attempts=attempts, failure_code=error.code)
+            elif (error.retryable or authorization_error) and state != "queued" and attempts < retry_limit:
                 if authorization_error:
                     delay = max(30, delay)
-                self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts)
+                self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts,
+                                  failure_code=error.code)
             else:
-                self.report_failure(job, str(error))
+                self.report_failure(job, str(error), code=error.code)
         except (MediaError, LinkError) as error:
             self.report_failure(job, str(error))
         except Exception as error:
@@ -311,13 +403,13 @@ class Worker:
                 self.report_failure(job, "本地处理发生异常，请核对存储和任务记录。")
         return True
 
-    def run(self, stop: threading.Event, *, channel=None):
+    def run(self, stop: threading.Event, *, channel=None, stage=None):
         next_report = 0
         last_alerts = []
         while not stop.is_set():
-            self.heartbeats[channel or "default"] = time.monotonic()
+            self.heartbeats[(channel or "default", stage or "all")] = time.monotonic()
             try:
-                if channel in (None, "seedance") and time.monotonic() >= next_report:
+                if channel in (None, "seedance") and stage in (None, "poll") and time.monotonic() >= next_report:
                     next_report = time.monotonic() + OPERATIONS_INTERVAL
                     alerts = self.operations()["alerts"]
                     if alerts != last_alerts:
@@ -326,7 +418,7 @@ class Worker:
                         else:
                             LOG.info("运行告警已恢复")
                         last_alerts = alerts
-                worked = self.tick(channel)
+                worked = self.tick(channel, stage)
             except Exception as error:
                 LOG.error("Worker error: %s", type(error).__name__)
                 stop.wait(5)

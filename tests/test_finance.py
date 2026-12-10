@@ -73,20 +73,39 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual(self.amounts(), (100, 0, 100))
         self.assertEqual(self.store.history(10, 0), [])
 
-    def test_two_channels_share_one_execution_slot_and_recovery_frees_it(self):
-        settings = {**self.settings(), "max_active": 1, "max_active_per_user": 1}
-        voyage = self.store.create(uuid4().hex, {"title": "视频"}, owner=self.staff["id"], provider="toapis")
-        white = self.store.create(uuid4().hex, {"title": "白模"}, owner=self.staff["id"], provider="runninghub")
+    def test_video_channels_share_capacity_white_model_has_its_own_slot(self):
+        settings = {**self.settings(), "max_active": 1, "max_active_per_user": 1, "max_white_active": 1}
+        owner = self.staff["id"]
+        video_a = self.store.create(uuid4().hex, {"title": "直连"}, owner=owner, provider="ark")
+        video_b = self.store.create(uuid4().hex, {"title": "中转"}, owner=owner, provider="toapis")
+        white = self.store.create(uuid4().hex, {"title": "白模"}, owner=owner, provider="runninghub")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            claimed = list(pool.map(lambda job: self.store.claim(job, settings), (voyage, white)))
+            claimed = list(pool.map(lambda job: self.store.claim(job, settings), (video_a, video_b)))
         self.assertEqual(sum(claimed), 1)
-        active, waiting = (voyage, white) if claimed[0] else (white, voyage)
+        active, waiting = (video_a, video_b) if claimed[0] else (video_b, video_a)
         self.assertIsNone(self.store.next_job(settings, providers=(waiting["provider"],)))
+        self.assertTrue(self.store.claim(white, settings))
         self.store.transition(active["id"], "preparing", "submitting")
         self.store.recover()
         self.assertEqual(self.store.get(active["id"])["state"], "submit_unknown")
         self.assertEqual(self.store.next_job(settings, providers=(waiting["provider"],))["id"], waiting["id"])
         self.assertTrue(self.store.claim(waiting, settings))
+
+    def test_idle_slots_are_borrowed_and_a_waiting_account_gets_the_next_slot(self):
+        settings = {**self.settings(), "max_active": 4, "max_active_per_user": 2}
+        owner, competitor = self.staff["id"], self.member["id"]
+        queue = [self.store.create(uuid4().hex, {"title": str(index)}, owner=owner, provider="toapis")
+                 for index in range(5)]
+        for job in queue[:4]:
+            selected = self.store.next_job(settings, providers=("toapis",), states=("queued",))
+            self.assertEqual(selected["id"], job["id"])
+            self.assertTrue(self.store.claim(selected, settings))
+        self.assertIsNone(self.store.next_job(settings, providers=("toapis",), states=("queued",)))
+        competing = self.store.create(uuid4().hex, {"title": "其他账号"}, owner=competitor, provider="toapis")
+        self.store.update(queue[0]["id"], "downloading")
+        selected = self.store.next_job(settings, providers=("toapis",), states=("queued",))
+        self.assertEqual(selected["id"], competing["id"])
+        self.assertTrue(self.store.claim(selected, settings))
 
     def test_workspace_snapshot_restores_media_and_rejects_corrupt_archive(self):
         job = self.store.create(uuid4().hex, {"title": "待归档"}, owner=self.staff["id"])

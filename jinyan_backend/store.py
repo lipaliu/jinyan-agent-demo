@@ -10,7 +10,7 @@ from .control import Control, SettingsConflict, migrate
 from .billing import SCHEMA as BILLING_SCHEMA
 from . import wallet
 from .database import (
-    DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_routing, upgrade_scene_directory,
+    DB_FILENAME, SCHEMA_VERSION, apply_schema, upgrade_account_directory, upgrade_integrated_release, upgrade_routing,
     upgrade_scenes, upgrade_wallet,
 )
 from .seedance import MODELS
@@ -97,11 +97,8 @@ class Store:
                 upgrade_account_directory(db)
             if version < 6:
                 db.execute("ALTER TABLE templates ADD COLUMN example_url TEXT")
-            if version < 7:
-                db.execute("ALTER TABLE templates ADD COLUMN resolution TEXT")
-                db.execute("ALTER TABLE templates ADD COLUMN ratio TEXT")
-            if version < 8:
-                upgrade_scene_directory(db)
+            if version < 9:
+                upgrade_integrated_release(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 
@@ -132,9 +129,9 @@ class Store:
                 if pending[0] >= config["max_queued_per_user"]:
                     raise QueueFull("等待中的任务已到账号上限。")
             db.execute(
-                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at, owner_id, config, provider)
-                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
-                (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None, provider),
+                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at, owner_id, config, provider, stage_started_at)
+                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)""",
+                (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None, provider, now),
             )
             if config and owner and spec["model"] in MODELS:
                 wallet.admit(db, key, owner, spec, expected_rate)
@@ -195,51 +192,86 @@ class Store:
             )]
 
     @staticmethod
-    def can_start(db, config):
-        total = db.execute("SELECT count(*) FROM jobs WHERE state IN (?,?,?,?)", EXECUTING).fetchone()[0]
-        return not config["paused"] and total < config["max_active"]
+    def active_counts(db):
+        rows = db.execute("""SELECT provider='runninghub' AS white, count(*) AS count
+                             FROM jobs WHERE state IN (?,?,?,?) GROUP BY white""", EXECUTING)
+        return {bool(row["white"]): row["count"] for row in rows}
 
-    def next_job(self, config=None, *, providers=("ark", "toapis", "runninghub")):
+    def next_job(self, config=None, *, providers=("ark", "toapis", "runninghub"), states=WAITING,
+                 submitting_providers=None):
         if not providers:
             return None
-        provider_placeholders = ",".join("?" for _ in providers)
+        provider_marks = ",".join("?" for _ in providers)
+        state_marks = ",".join("?" for _ in states)
+        submitters = providers if submitting_providers is None else submitting_providers
+        submit_marks = ",".join("?" for _ in submitters) or "NULL"
         with self.connection() as db:
-            admission = self.can_start(db, config) if config else True
+            counts = self.active_counts(db) if config and "queued" in states else {}
+            video_open = not config or not config["paused"] and counts.get(False, 0) < config["max_active"]
+            white_open = not config or not config["paused"] and counts.get(True, 0) < config["max_white_active"]
+            preferred = config["max_active_per_user"] if config else 0
             row = db.execute(
-                f"""SELECT * FROM jobs AS j WHERE state IN (?,?,?,?) AND next_at<=?
-                   AND provider IN ({provider_placeholders})
-                   AND (state!='queued' OR (? AND (
-                        SELECT count(*) FROM jobs WHERE owner_id IS j.owner_id AND state IN (?,?,?,?)
-                   ) < ?))
-                   ORDER BY next_at, created_at, id LIMIT 1""",
-                (*WAITING, time.time(), *providers, admission, *EXECUTING, config["max_active_per_user"] if config else 2**31),
+                f"""WITH active AS (
+                        SELECT owner_id, provider='runninghub' AS white, count(*) AS slots
+                        FROM jobs WHERE state IN (?,?,?,?) GROUP BY owner_id, white
+                    )
+                    SELECT j.* FROM jobs AS j LEFT JOIN active AS a
+                      ON a.owner_id IS j.owner_id AND a.white=(j.provider='runninghub')
+                    WHERE j.state IN ({state_marks}) AND j.next_at<=?
+                      AND j.provider IN ({provider_marks})
+                      AND (j.state!='queued' OR (j.provider IN ({submit_marks})
+                           AND CASE WHEN j.provider='runninghub' THEN ? ELSE ? END))
+                    ORDER BY
+                      CASE WHEN j.state='queued' AND ? > 0 AND COALESCE(a.slots,0) >= ? THEN 1 ELSE 0 END,
+                      CASE WHEN j.state='queued' AND ? > 0 THEN COALESCE(a.slots,0) ELSE 0 END,
+                      j.next_at, j.created_at, j.id LIMIT 1""",
+                (*EXECUTING, *states, time.time(), *providers, *submitters, white_open, video_open,
+                 preferred, preferred, preferred),
             ).fetchone()
             return dict(row) if row else None
 
+    def open_submit_providers(self, providers):
+        with self.connection() as db:
+            cooling = {row["provider"] for row in db.execute(
+                "SELECT provider FROM provider_submit_gates WHERE next_at>?", (time.time(),))}
+        return tuple(name for name in providers if name not in cooling)
+
+    def delay_provider_submission(self, provider, delay):
+        with self.connection() as db:
+            db.execute("""INSERT INTO provider_submit_gates(provider,next_at) VALUES(?,?)
+                         ON CONFLICT(provider) DO UPDATE SET next_at=MAX(next_at, excluded.next_at)""",
+                       (provider, time.time() + delay))
+
     def claim(self, job, config=None):
+        now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if config:
-                if not self.can_start(db, config):
-                    return False
-                count = db.execute("SELECT count(*) FROM jobs WHERE owner_id IS ? AND state IN (?,?,?,?)",
-                                   (job["owner_id"], *EXECUTING)).fetchone()[0]
-                if count >= config["max_active_per_user"]:
+                white = job["provider"] == "runninghub"
+                limit = config["max_white_active"] if white else config["max_active"]
+                if config["paused"] or self.active_counts(db).get(white, 0) >= limit:
                     return False
             return bool(db.execute(
-                "UPDATE jobs SET state='preparing', updated_at=? WHERE id=? AND state='queued'",
-                (time.time(), job["id"]),
+                """UPDATE jobs SET state='preparing', updated_at=?, stage_started_at=?,
+                   first_preparing_at=COALESCE(first_preparing_at,?), error=NULL, failure_code=NULL
+                   WHERE id=? AND state='queued'""",
+                (now, now, now, job["id"]),
             ).rowcount)
 
-    def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0):
+    def update(self, key, state, *, task_id=None, error=None, delay=0, attempts=0,
+               checked_at=None, progress=None, completed_at=None, failure_code=None):
         now = time.time()
         with self.connection() as db:
             updated = db.execute(
                 """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
                    updated_at = ?, next_at = ?, attempts = ?,
-                   provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END)
+                   stage_started_at=CASE WHEN state!=? THEN ? ELSE COALESCE(stage_started_at, updated_at) END,
+                   provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END),
+                   last_checked_at=COALESCE(?, last_checked_at), provider_progress=?,
+                   provider_completed_at=COALESCE(?, provider_completed_at), failure_code=?
                    WHERE id = ?""",
-                (state, task_id, error, now, now + delay, attempts, task_id, now, key)
+                (state, task_id, error, now, now + delay, attempts, state, now, task_id, now,
+                 checked_at, progress, completed_at, failure_code, key),
             ).rowcount
             if updated:
                 wallet.finish(db, key, state)
@@ -252,9 +284,13 @@ class Store:
                     """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
                        provider=COALESCE(?, provider),
                        updated_at = ?, next_at = ?, attempts = 0,
-                       provider_started_at=CASE WHEN ? IN ('provider_queued','running') THEN ? ELSE provider_started_at END
+                       stage_started_at=CASE WHEN state!=? THEN ? ELSE COALESCE(stage_started_at, updated_at) END,
+                       provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END),
+                       query_resumed_at=CASE WHEN state='query_failed' AND ?='provider_queued' THEN ? ELSE query_resumed_at END,
+                       submitted_at=CASE WHEN ?='submitting' THEN ? ELSE submitted_at END
                        WHERE id = ? AND state = ?""",
-                    (state, task_id, error, provider, now, now + delay, state, now, key, previous),
+                    (state, task_id, error, provider, now, now + delay, state, now, task_id, now, state, now,
+                     state, now, key, previous),
                 ).rowcount
                 if changed:
                     wallet.finish(db, key, state)
@@ -275,8 +311,8 @@ class Store:
                 raise SettingsConflict("只能终止已暂停且确认无法交付的任务。")
             now = time.time()
             db.execute("INSERT INTO job_review_closures VALUES (?,?,?,?,?)", (key, job["state"], evidence, actor, now))
-            db.execute("UPDATE jobs SET state='failed', error=?, updated_at=?, next_at=? WHERE id=?",
-                       ("管理员已核实任务无法交付，任务已终止。", now, now, key))
+            db.execute("UPDATE jobs SET state='failed', error=?, updated_at=?, next_at=?, stage_started_at=? WHERE id=?",
+                       ("管理员已核实任务无法交付，任务已终止。", now, now, now, key))
             wallet.finish(db, key, "failed")
             wallet.audit_event(db, actor, "job_close_no_delivery", key, {"previous_state": job["state"]})
             return True
@@ -296,15 +332,27 @@ class Store:
     def add_asset(self, asset, *, scene=False, owner=None, scene_folder=None):
         values = (
             asset["id"], asset["kind"], asset["name"], asset["filename"], asset["mime"],
-            asset["size"], json.dumps(asset["metadata"]), owner,
+            asset["size"], json.dumps(asset["metadata"]), owner, asset.get("sha256"),
         )
         with self.connection() as db:
-            db.execute("INSERT INTO assets(id,kind,name,filename,mime,size,metadata,owner_id) VALUES (?,?,?,?,?,?,?,?)", values)
+            if not scene and asset.get("sha256"):
+                db.execute("BEGIN IMMEDIATE")
+                matches = db.execute("""
+                    SELECT id, filename FROM assets AS a
+                    WHERE a.owner_id IS ? AND a.kind=? AND a.name=? AND a.sha256=?
+                    AND NOT EXISTS (SELECT 1 FROM scenes WHERE asset_id=a.id) ORDER BY a.id
+                    """, (owner, asset["kind"], asset["name"], asset["sha256"])).fetchall()
+                for row in matches:
+                    if (self.uploads / row["filename"]).is_file():
+                        return row["id"]
+            db.execute("INSERT INTO assets(id,kind,name,filename,mime,size,metadata,owner_id,sha256) VALUES (?,?,?,?,?,?,?,?,?)", values)
             if scene:
                 self.check_scene_folder(db, scene_folder, owner)
                 db.execute("INSERT INTO scenes (asset_id, created_at) VALUES (?, ?)", (asset["id"], time.time()))
                 if scene_folder is not None:
                     db.execute("INSERT INTO scene_details (asset_id, folder_id) VALUES (?, ?)", (asset["id"], scene_folder))
+
+        return asset["id"]
 
     def scene_assets(self, key=None, *, owner=None):
         with self.connection() as db:

@@ -223,7 +223,7 @@ async function overview(host) {
   host.append(metrics([
     ['新任务渠道', labels[state.generation_provider], 'violet'],
     ['待处理与在途', count(totalOpen), 'amber'],
-    ['全站并发上限', count(state.settings.max_active), 'blue'],
+    ['视频生成在途上限', count(state.settings.max_active), 'blue'],
     ['剩余磁盘', (state.disk.free / 2**30).toFixed(1) + ' GiB', 'green'],
   ]));
   const summary = card('服务状态', host);
@@ -233,8 +233,8 @@ async function overview(host) {
     service.append(node('strong', labels[key]), pill(ok === null ? '未知' : ok ? '就绪' : '未就绪', ok ? 'green' : 'neutral'));
     badges.append(service);
   }
-  summary.append(badges, element('p', '磁盘已用 ' + state.diagnostics.disk_used_percent + '% · 每账号同时执行 '
-    + state.settings.max_active_per_user + ' 单 · 每账号最多等待 ' + state.settings.max_queued_per_user + ' 单'));
+  summary.append(badges, element('p', '磁盘已用 ' + state.diagnostics.disk_used_percent + '% · 竞争时每账号优先额度 '
+    + state.settings.max_active_per_user + ' 单，可借空闲位 · 每账号最多等待 ' + state.settings.max_queued_per_user + ' 单'));
   if (state.tos) summary.append(element('p', ['当前私有桶', state.tos.bucket, state.tos.region].filter(Boolean).join(' · ')));
   if (state.settings.paused) summary.append(pill('已暂停接收新任务', 'amber'));
   for (const alert of state.diagnostics.alerts) summary.append(element('p', alert, 'message alert-line'));
@@ -324,7 +324,8 @@ async function settings(host) {
   for (const [label, name, min, max] of [
     ['查询间隔（秒）', 'poll_seconds', 3, 120], ['查询和归档重试上限', 'retry_limit', 1, 12],
     ['上游等待上限（分钟，0 表示不限）', 'provider_wait_minutes', 0, 1440],
-    ['全站上游任务并发', 'max_active', 1, 40], ['单账号上游任务并发', 'max_active_per_user', 1, 40],
+    ['视频生成在途上限', 'max_active', 1, 40], ['单账号竞争时优先额度', 'max_active_per_user', 1, 40],
+    ['RunningHub 白模在途上限', 'max_white_active', 1, 12], ['同渠道两次提交最小间隔（秒）', 'submit_interval_seconds', 1, 60],
     ['单账号等待队列上限', 'max_queued_per_user', 1, 200], ['参考视频签名时效（秒）', 'tos_expires', 3600, 604800],
   ]) {
     input(config, label, name, { type: 'number', min, max, value: state[name], required: true });
@@ -351,7 +352,7 @@ async function settings(host) {
   actions.append(changed, previewButton, save, output);
   for (const [name, fields] of [
     ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
-    ['并发与排队', ['max_active', 'max_active_per_user', 'max_queued_per_user', 'paused']],
+    ['并发与排队', ['max_active', 'max_active_per_user', 'max_white_active', 'submit_interval_seconds', 'max_queued_per_user', 'paused']],
     ['查询重试与素材', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled']],
   ]) {
     const group = node('fieldset', undefined, 'settings-group');

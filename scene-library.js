@@ -98,7 +98,7 @@ export function mountSceneLibrary(onUse) {
     const cover = el('span', 'scene-cover');
     if (scene.image_url) {
       const image = el('img');
-      image.src = scene.image_url;
+      image.src = scene.thumbnail_url || scene.image_url;
       image.alt = '';
       image.loading = 'lazy';
       image.decoding = 'async';

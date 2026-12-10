@@ -19,11 +19,10 @@ from .api import create_app
 from .console import restore_connections
 from .database import DB_FILENAME, backup_database, check_database, restore_database, verify_backup
 from .media import TosStorage
-from .runninghub import WHITE_MODEL
 from .seedance import Ark, ArkError
 from .store import Store
 from .toapis import ToApis
-from .worker import Worker
+from .worker import WORKER_LANES, Worker
 
 
 def main():
@@ -127,8 +126,8 @@ def main():
         except sqlite3.OperationalError:
             parser.error("该数据目录已有金颜后端在使用。")
         stop = Event()
-        threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": channel},
-                          name=f"jinyan-{channel}", daemon=True) for channel in ("seedance", WHITE_MODEL)]
+        threads = [Thread(target=worker.run, args=(stop,), kwargs={"channel": channel, "stage": stage},
+                          name=f"jinyan-{channel}-{stage}", daemon=True) for channel, stage in WORKER_LANES]
         if not args.local_demo:
             restore_connections(worker)
         app = create_app(worker, worker_alive=lambda: all(thread.is_alive() for thread in threads), accounts=not args.local_demo,

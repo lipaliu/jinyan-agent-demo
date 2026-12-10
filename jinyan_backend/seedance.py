@@ -3,6 +3,9 @@ import ipaddress
 from base64 import b64decode
 from io import BytesIO
 import re
+from email.utils import parsedate_to_datetime
+import threading
+import time
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -29,11 +32,13 @@ def is_portrait_error(code):
 
 
 class ArkError(RuntimeError):
-    def __init__(self, message, *, retryable=False, uncertain=False, status=None):
+    def __init__(self, message, *, retryable=False, uncertain=False, status=None, retry_after=None, code=None):
         super().__init__(message)
         self.retryable = retryable
         self.uncertain = uncertain
         self.status = status
+        self.retry_after = retry_after
+        self.code = code
 
 
 def public_https(value):
@@ -84,6 +89,8 @@ def create_payload(spec, references, *, prompt=""):
     if spec.get("pose"):
         label = "姿态补充要求" if has_start or has_end else "动作按以下方式调整"
         text += f" {label}：{spec['pose']}。"
+    if spec.get("pose_guidance"):
+        text += f" 具体动作参考：{spec['pose_guidance']}。"
     if spec.get("accessories"):
         text += f" 配饰：{'、'.join(spec['accessories'])}。"
     if spec.get("lock_hair"):
@@ -126,17 +133,43 @@ def create_payload(spec, references, *, prompt=""):
     return payload
 
 
-class Ark:
+def retry_after_seconds(response):
+    value = response.headers.get("Retry-After")
+    if not isinstance(value, str):
+        return None
+    try:
+        return min(86400, max(0, int(value)))
+    except ValueError:
+        try:
+            return min(86400, max(0, parsedate_to_datetime(value).timestamp() - time.time()))
+        except (AttributeError, ValueError, OverflowError, TypeError):
+            return None
+
+
+class ProviderTransport:
+    def __init__(self, http=None):
+        self._injected_http = http
+        self._sessions = threading.local()
+
+    @property
+    def http(self):
+        if self._injected_http is not None:
+            return self._injected_http
+        if not hasattr(self._sessions, "session"):
+            self._sessions.session = requests.Session()
+            self._sessions.session.trust_env = False
+        return self._sessions.session
+
+
+class Ark(ProviderTransport):
     base_url = ARK_URL
     task_path = TASKS
     name = "方舟"
     download_domains = (".volces.com", ".volcengine.com")
 
     def __init__(self, key, http=None):
+        super().__init__(http)
         self.key = key
-        self.http = http if http is not None else requests.Session()
-        if http is None:
-            self.http.trust_env = False
 
     @property
     def ready(self):
@@ -160,19 +193,23 @@ class Ark:
         if status not in (200, 201, 202):
             if status in (401, 403):
                 raise ArkError(f"{self.name}拒绝鉴权（HTTP {status}），请检查金颜 Key 和模型权限。", status=status)
-            if status == 429:
-                raise ArkError(f"{self.name}暂时限流（HTTP 429）。", retryable=not create)
             transient = status >= 500 or status == 408
             reason = f"{self.name}返回 HTTP {status}。"
             try:
                 code = response.json().get("error", {}).get("code", "")
             except (ValueError, AttributeError):
                 code = ""
-            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code):
+            if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,80}", code):
+                code = None
+            if status == 429:
+                exhausted = code in {"insufficient_user_balance", "token_quota_exceeded"}
+                message = f"{self.name}余额或令牌额度不足。" if exhausted else f"{self.name}暂时限流（HTTP 429）。"
+                raise ArkError(message, status=status, retryable=not exhausted, retry_after=retry_after_seconds(response), code=code)
+            if code:
                 reason += f" 错误代码 {code}。"
                 if is_portrait_error(code):
                     reason += " " + PORTRAIT_ASSET_HINT
-            raise ArkError(reason, uncertain=create and transient, retryable=not create and transient)
+            raise ArkError(reason, uncertain=create and transient, retryable=not create and transient, status=status, code=code)
         try:
             data = response.json()
         except ValueError:

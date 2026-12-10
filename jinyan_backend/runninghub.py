@@ -7,7 +7,7 @@ import requests
 
 from .links import MEDIA_HOSTS, under
 from .media import MIB, RESULT_LIMIT, VIDEO_LIMIT, video_container
-from .seedance import ArkError, public_https
+from .seedance import ArkError, ProviderTransport, public_https, retry_after_seconds
 
 
 WHITE_MODEL = "runninghub-video-white-model"
@@ -37,12 +37,10 @@ class VideoUpload:
         yield self.suffix
 
 
-class RunningHub:
+class RunningHub(ProviderTransport):
     def __init__(self, key, *, http=None):
+        super().__init__(http)
         self.key = key
-        self.http = http if http is not None else requests.Session()
-        if http is None:
-            self.http.trust_env = False
         self.webapp = os.getenv("JINYAN_RUNNINGHUB_WHITE_APP_ID", "2100619095136890881").strip()
         self.video_node = os.getenv("JINYAN_RUNNINGHUB_WHITE_NODE_ID", "85").strip()
         self.field = os.getenv("JINYAN_RUNNINGHUB_WHITE_VIDEO_FIELD", "file").strip()
@@ -72,7 +70,8 @@ class RunningHub:
         if status not in (200, 201, 202):
             temporary = status >= 500 or status in {408, 429}
             raise ArkError(f"RunningHub 返回 HTTP {status}。", status=status,
-                           uncertain=submit and temporary and status != 429, retryable=not submit and temporary)
+                           uncertain=submit and temporary and status != 429, retryable=status == 429 or not submit and temporary,
+                           retry_after=retry_after_seconds(response) if status == 429 else None)
         try:
             raw = response.json()
         except ValueError:

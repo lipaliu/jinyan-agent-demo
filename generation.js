@@ -1,6 +1,8 @@
 import { findSubmission, forgetSubmission, retainSubmission } from './submission-recovery.js';
 
 const byId = (id) => document.getElementById(id);
+const recentUploads = new WeakMap();
+const poseFiles = new Map();
 const activeStates = new Set(['queued', 'preparing', 'submitting', 'provider_queued', 'running', 'downloading']);
 
 class ApiError extends Error {
@@ -37,11 +39,20 @@ export async function recoverSubmission(payload) {
 }
 
 export async function upload(file, kind) {
+  const cached = recentUploads.get(file);
+  if (cached?.kind === kind) return cached.request;
   const data = new FormData();
   data.append('kind', kind);
   data.append('file', file);
-  const asset = await api('/api/assets', { method: 'POST', body: data });
-  return { upload_id: asset.id };
+  const request = api('/api/assets', { method: 'POST', body: data })
+    .then(asset => ({ upload_id: asset.id }));
+  recentUploads.set(file, { kind, request });
+  try {
+    return await request;
+  } catch (error) {
+    if (recentUploads.get(file)?.request === request) recentUploads.delete(file);
+    throw error;
+  }
 }
 
 export async function fetchAtlasImage(url, signal) {
@@ -58,7 +69,15 @@ export async function fetchAtlasImage(url, signal) {
 async function preparePoseImage(reference, label) {
   if (!reference || reference.file) return reference?.file;
   try {
-    return await fetchAtlasImage(reference.full);
+    if (!poseFiles.has(reference.full)) {
+      if (poseFiles.size >= 8) poseFiles.delete(poseFiles.keys().next().value);
+      const file = fetchAtlasImage(reference.full).catch(error => {
+        if (poseFiles.get(reference.full) === file) poseFiles.delete(reference.full);
+        throw error;
+      });
+      poseFiles.set(reference.full, file);
+    }
+    return await poseFiles.get(reference.full);
   } catch (error) {
     const reason = error instanceof TypeError || error.name === 'TimeoutError' ? '原图加载失败，请检查网络后重试。' : error.message;
     throw new Error(label + '：' + reason);
@@ -121,10 +140,22 @@ export function addPreviewError(video, host) {
   video.addEventListener('loadedmetadata', () => { hint.hidden = true; });
 }
 
-function timing(job) {
-  if (job.group !== 'active') return new Date(job.updated_at * 1000).toLocaleString('zh-CN', { hour12: false });
-  const minutes = Math.floor(Math.max(0, Date.now() / 1000 - job.created_at) / 60);
-  return minutes < 1 ? '提交不足 1 分钟' : '已提交 ' + minutes + ' 分钟';
+function stamp(seconds) {
+  return new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+function elapsed(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(total / 60);
+  return minutes ? minutes + ' 分 ' + total % 60 + ' 秒' : total + ' 秒';
+}
+
+function timing(job, now = Date.now() / 1000) {
+  if (job.group !== 'active') return '总耗时 ' + elapsed(job.updated_at - job.created_at);
+  const parts = ['当前阶段 ' + elapsed(now - (job.stage_started_at || job.created_at)),
+    '总耗时 ' + elapsed(now - job.created_at)];
+  if (job.next_retry_at && job.next_retry_at > now) parts.push('约 ' + elapsed(job.next_retry_at - now) + ' 后重试');
+  return parts.join(' · ');
 }
 
 function jobElement(job, onAction, canReconcile) {
@@ -153,9 +184,18 @@ function jobElement(job, onAction, canReconcile) {
   const detail = el('details', 'job-details');
   detail.append(el('summary', '', '任务详情'));
   if (job.error) detail.append(el('p', 'field-hint warn', job.error));
+  if (job.failure_code) detail.append(el('p', 'field-hint', '错误代码 ' + job.failure_code));
+  const phases = [
+    ['金颜建单', job.created_at],
+    ['开始准备素材', job.first_preparing_at],
+    ['开始提交', job.submitted_at],
+    ['供应商受理', job.provider_accepted_at],
+    ['最近查询', job.last_checked_at],
+    ['供应商完成', job.provider_completed_at],
+    ['归档完成', job.state === 'succeeded' ? job.updated_at : null],
+  ].filter(([, time]) => time);
+  for (const [label, time] of phases) detail.append(el('p', 'field-hint job-phase', label + ' · ' + stamp(time)));
   const taskInfo = el('div', 'run-actions');
-  const stamp = new Date(job.created_at * 1000).toLocaleString('zh-CN', { hour12: false });
-  taskInfo.append(el('time', 'field-hint', stamp));
   const taskId = job.task_id || job.id;
   const relay = job.provider === 'toapis';
   taskInfo.append(el('small', 'field-hint', (job.task_id ? (job.white_model ? 'RunningHub 单号 ' : relay ? 'ToAPIs 单号 ' : '方舟单号 ') : '本地单号 ') + taskId));
@@ -214,6 +254,47 @@ function jobElement(job, onAction, canReconcile) {
       }
     });
     item.append(form);
+  }
+
+  if (!job.white_model && ['succeeded', 'failed', 'cancelled', 'expired'].includes(job.state)) {
+    const repeat = el('details', 'job-repeat');
+    const preview = el('summary', 'link-btn', '按原参数再生成');
+    const quote = el('p', 'field-hint');
+    quote.setAttribute('role', 'status');
+    const confirm = el('button', 'btn-secondary', '确认生成新任务');
+    confirm.type = 'button';
+    confirm.hidden = true;
+    repeat.append(preview, quote, confirm);
+    let draft, attempt = 0;
+    repeat.addEventListener('toggle', async () => {
+      if (!repeat.open) return;
+      const revision = ++attempt;
+      draft = null;
+      confirm.hidden = true;
+      quote.textContent = '正在核对原素材和当前积分规则…';
+      try {
+        const value = await onAction(job.id, 'repeat-preview');
+        if (revision !== attempt || !repeat.open) return;
+        draft = value.spec;
+        quote.textContent = value.note;
+        confirm.hidden = false;
+      } catch (error) {
+        if (revision === attempt && repeat.open) quote.textContent = error.message;
+      }
+    });
+    confirm.addEventListener('click', async () => {
+      if (!draft || confirm.disabled) return;
+      confirm.disabled = true;
+      try {
+        await onAction(job.id, 'repeat', draft);
+        repeat.open = false;
+      } catch (error) {
+        quote.textContent = error.message;
+      } finally {
+        confirm.disabled = false;
+      }
+    });
+    detail.append(repeat);
   }
 
   if (job.video_url) {
@@ -419,6 +500,28 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   }
 
   async function runAction(id, action, taskId) {
+    if (action === 'repeat-preview') {
+      const { spec } = await api('/api/jobs/' + id + '/repeat-spec');
+      if (!config?.generation_ready || config.paused || !config.models.includes(spec.model)) {
+        throw new Error('当前生成渠道或原模型不可用，请在复刻面板重新确认。');
+      }
+      if (!config.managed) return { spec, note: '会提交一条新的供应商任务。' };
+      const quote = await api('/api/account/points-quote?' + new URLSearchParams({
+        model: spec.model, duration: spec.duration,
+      }));
+      if (!quote.allowed) throw new Error(quote.blocked_reason);
+      const note = quote.account_type === 'external' ? '交付后预计扣除 ' + quote.points + ' 积分。'
+        : quote.enabled ? '内部用量预计记账 ' + quote.points + ' 积分。' : '内部账号当前未启用积分规则。';
+      return { spec: { ...spec, points_rate_revision: quote.rate_revision }, note };
+    }
+    if (action === 'repeat') {
+      if (busy || pending) throw new Error('请先完成或核对上次提交，再生成新版本。');
+      savePending({ ...taskId, request_id: crypto.randomUUID() });
+      const created = await submit();
+      if (!created) throw new Error(pending ? '提交结果待核对。请在复刻面板点「重查上次提交」。'
+        : '未能创建新任务。请重新打开此项，核对当前状态或积分。');
+      return created;
+    }
     const options = { method: 'POST' };
     if (action === 'reconcile') {
       options.headers = { 'Content-Type': 'application/json' };
@@ -445,8 +548,10 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       return existing.node;
     }
     const node = jobElement(job, runAction, canReconcile);
-    if (existing?.node.querySelector('.job-details')?.open) node.querySelector('.job-details').open = true;
-    if (existing) existing.node.replaceWith(node);
+    if (existing) {
+      node.querySelector('.job-details').open = existing.node.querySelector('.job-details').open;
+      existing.node.replaceWith(node);
+    }
     visibleJobs.set(job.id, { node, job });
     return node;
   }
@@ -649,8 +754,9 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
       recentJobLink.hidden = false;
       void refreshQuote();
       window.dispatchEvent(new CustomEvent('workspace-navigate', { detail: recentJobLink.href }));
+      return job;
     } catch (error) {
-      if ([400, 402, 403, 409, 413, 422, 429].includes(error.status)) savePending(null);
+      if (error.requestId && [400, 402, 403, 409, 413, 422, 429].includes(error.status)) savePending(null);
       if (error.status === 402 || error.status === 409) void refreshQuote();
       report(error.message + (pending ? ' 可点「重查上次提交」核对原单。' : ''), true);
       if (error.requestId && config.managed) {
@@ -765,7 +871,18 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     updateButton();
     void refreshQuote();
   }).catch(error => report(error.message, true));
+  let quietRefresh = 0;
   setInterval(() => {
-    if (!document.hidden) refreshHistory();
+    if (document.hidden || byId('historyView').hidden) return;
+    let active = false;
+    for (const { node, job } of visibleJobs.values()) {
+      if (job.group !== 'active') continue;
+      node.querySelector('.job-timing').textContent = timing(job);
+      active = true;
+    }
+    if (active || ++quietRefresh >= 5) {
+      quietRefresh = 0;
+      refreshHistory();
+    }
   }, 3000);
 }

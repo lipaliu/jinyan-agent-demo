@@ -1,5 +1,6 @@
 """Validate local media and stage video in a private TOS bucket."""
 import base64
+import hashlib
 from fractions import Fraction
 from io import BytesIO
 import json
@@ -44,6 +45,7 @@ def probe_video(path):
         stream = next(s for s in info["streams"] if s["codec_type"] == "video" and s.get("disposition", {}).get("attached_pic", 0) == 0)
         metadata = {
             "duration": float(info["format"]["duration"]),
+            "video_duration": float(stream["duration"] if stream.get("duration") not in (None, "N/A") else info["format"]["duration"]),
             "codec": stream["codec_name"],
             "width": int(stream["width"]),
             "height": int(stream["height"]),
@@ -79,6 +81,29 @@ def video_container(path):
     return ("mov", "video/quicktime") if header[8:12] == b"qt  " else ("mp4", "video/mp4")
 
 
+def verify_result(path, expected_duration=None):
+    if video_container(path)[0] != "mp4":
+        raise MediaError("成片容器须为 MP4。")
+    metadata = probe_video(path)
+    if expected_duration is not None:
+        duration = metadata["video_duration"]
+        if not math.isfinite(duration) or abs(duration - expected_duration) > 0.5:
+            raise MediaError(f"成片视频流时长 {duration:.2f} 秒，与请求的 {expected_duration} 秒不符。")
+        if metadata["height"] <= 0 or abs(metadata["width"] / metadata["height"] - 9 / 16) > 0.02:
+            raise MediaError("成片画面比例与请求的 9:16 不符。")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2",
+             "-i", str(path), "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"],
+            check=True, capture_output=True, timeout=60,
+        )
+    except FileNotFoundError:
+        raise MediaError("缺少 FFmpeg，无法完整校验成片。") from None
+    except subprocess.SubprocessError:
+        raise MediaError("成片存在无法解码的音视频数据。") from None
+    return metadata
+
+
 def inspect_image(path):
     try:
         with Image.open(path) as image:
@@ -101,12 +126,14 @@ def save_upload(store, kind, upload, *, scene=False, owner=None, scene_folder=No
     limit = IMAGE_LIMIT if kind == "image" else VIDEO_LIMIT
     reserve_space(store.root, limit)
     size = 0
+    digest = hashlib.sha256()
     try:
         with part.open("xb") as stream:
             while chunk := upload.stream.read(MIB):
                 size += len(chunk)
                 if size > limit:
                     raise MediaError(f"素材超过 {limit // MIB} MiB 限制。")
+                digest.update(chunk)
                 stream.write(chunk)
         if kind == "image":
             extension, mime, metadata = inspect_image(part)
@@ -119,9 +146,12 @@ def save_upload(store, kind, upload, *, scene=False, owner=None, scene_folder=No
         part.replace(target)
         asset = {
             "id": media_id, "kind": kind, "name": Path(upload.filename or "").name[:160],
-            "filename": filename, "mime": mime, "size": size, "metadata": metadata,
+            "filename": filename, "mime": mime, "size": size, "metadata": metadata, "sha256": digest.hexdigest(),
         }
-        store.add_asset(asset, scene=scene, owner=owner, scene_folder=scene_folder)
+        saved_id = store.add_asset(asset, scene=scene, owner=owner, scene_folder=scene_folder)
+        if saved_id != media_id:
+            target.unlink(missing_ok=True)
+            return store.asset(saved_id)
         return asset
     except Exception:
         if target is not None:

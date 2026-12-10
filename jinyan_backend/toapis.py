@@ -54,7 +54,7 @@ class ToApis(Ark):
             result = data.get("result")
             items = result.get("data") if isinstance(result, dict) else None
             if isinstance(items, list) and items and isinstance(items[0], dict):
-                data["content"] = {"video_url": items[0].get("url")}
+                data["content"] = {"video_url": items[0].get("url"), "fallback_url": items[0].get("fallback_url")}
         return data
 
 

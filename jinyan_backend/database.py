@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -96,6 +96,35 @@ def upgrade_scene_directory(db):
     db.execute("CREATE INDEX scene_details_folder ON scene_details(folder_id)")
 
 
+def upgrade_pipeline(db):
+    db.execute("ALTER TABLE assets ADD COLUMN sha256 TEXT")
+    db.execute("""CREATE INDEX assets_owner_digest
+                  ON assets(owner_id, kind, name, sha256) WHERE sha256 IS NOT NULL""")
+    db.execute("ALTER TABLE jobs ADD COLUMN stage_started_at REAL")
+    db.execute("ALTER TABLE jobs ADD COLUMN provider_completed_at REAL")
+    db.execute("ALTER TABLE jobs ADD COLUMN last_checked_at REAL")
+    db.execute("ALTER TABLE jobs ADD COLUMN provider_progress INTEGER")
+    db.execute("ALTER TABLE jobs ADD COLUMN failure_code TEXT")
+    db.execute("ALTER TABLE jobs ADD COLUMN query_resumed_at REAL")
+    db.execute("ALTER TABLE jobs ADD COLUMN first_preparing_at REAL")
+    db.execute("ALTER TABLE jobs ADD COLUMN submitted_at REAL")
+    db.execute("""CREATE TABLE provider_submit_gates (
+                   provider TEXT PRIMARY KEY, next_at REAL NOT NULL)""")
+    db.execute("CREATE INDEX jobs_provider_schedule ON jobs(provider, state, next_at)")
+
+
+def upgrade_integrated_release(db):
+    # The output and worker branches both used version 7 with distinct schemas.
+    templates = {column[1] for column in db.execute("PRAGMA table_info(templates)")}
+    for field in ("resolution", "ratio"):
+        if field not in templates:
+            db.execute(f"ALTER TABLE templates ADD COLUMN {field} TEXT")
+    if "stage_started_at" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
+        upgrade_pipeline(db)
+    if "archived" not in {column[1] for column in db.execute("PRAGMA table_info(scene_folders)")}:
+        upgrade_scene_directory(db)
+
+
 def open_readonly(path):
     if not path.is_file():
         raise ValueError("找不到金颜数据库。")
@@ -119,6 +148,7 @@ def check_database(path):
             "users", "sessions", "jobs", "assets", "service_secrets", "operations", "points_ledger",
             "job_provider_costs", "provider_cost_revisions", "model_point_rates", "job_point_records",
             "point_packages", "point_orders", "job_review_closures", "provider_asset_grants", "scene_folders", "scene_details",
+            "provider_submit_gates",
         } <= tables:
             raise ValueError("当前版本的数据库缺少必要的数据表。")
         if version == SCHEMA_VERSION and not {"revision", "last_login_at"} <= {
@@ -129,6 +159,14 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(templates)")
         }:
             raise ValueError("当前版本的数据库缺少模板示例或成片参数字段。")
+        if version == SCHEMA_VERSION and "stage_started_at" not in {
+            column[1] for column in db.execute("PRAGMA table_info(jobs)")
+        }:
+            raise ValueError("当前版本的数据库缺少任务阶段字段。")
+        if version == SCHEMA_VERSION and not {"archived", "revision"} <= {
+            column[1] for column in db.execute("PRAGMA table_info(scene_folders)")
+        }:
+            raise ValueError("当前版本的数据库缺少场景目录管理字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,

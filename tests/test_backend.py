@@ -55,8 +55,8 @@ class BackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as fixtures:
             clip = Path(fixtures) / "sample.mp4"
             subprocess.run(
-                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=640x720:rate=24",
-                 "-t", "2.1", "-pix_fmt", "yuv420p", "-c:v", "libx264", str(clip)],
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=720x1280:rate=24",
+                 "-threads", "2", "-t", "10", "-pix_fmt", "yuv420p", "-c:v", "libx264", str(clip)],
                 check=True, capture_output=True,
             )
             cls.clip = clip.read_bytes()
@@ -799,6 +799,126 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.store.get(job_id)["state"], "succeeded")
         self.assertEqual(len(self.ark.receipts), 1)
+
+    def test_explicit_relay_throttle_persists_and_retries_original_request(self):
+        http = Mock()
+        throttled = Mock(status_code=429, headers={"Retry-After": "18"})
+        throttled.json.return_value = {"error": {"code": "RateLimitExceeded"}}
+        admitted = Mock(status_code=201)
+        admitted.json.return_value = {"id": "tsk_relay_rate_1"}
+        http.request.side_effect = [throttled, admitted]
+        relay = ToApis("fixture-relay", http=http)
+        self.worker.relay = relay
+        job = self.submit()
+        self.assertTrue(self.worker.tick("seedance", "submit"))
+        record = self.client.get(f"/api/jobs/{job}").json
+        self.assertEqual((record["state"], record["failure_code"]), ("queued", "RateLimitExceeded"))
+        self.assertIsNone(record["task_id"])
+        self.assertGreater(record["next_retry_at"] - record["updated_at"], 17)
+
+        restored = Worker(self.store, self.ark, None, poll_seconds=0, relay=relay)
+        self.spec["request_id"] = str(uuid4())
+        self.submit()
+        self.assertFalse(restored.tick("seedance", "submit"))
+        with self.store.connection() as db:
+            db.execute("UPDATE provider_submit_gates SET next_at=0")
+            db.execute("UPDATE jobs SET next_at=0 WHERE id=?", (job,))
+        self.assertTrue(restored.tick("seedance", "submit"))
+        sent = [call.kwargs["json"]["client_business_id"] for call in http.request.call_args_list]
+        self.assertEqual(len(set(sent)), 1)
+        self.assertEqual(self.store.get(job)["task_id"], "tsk_relay_rate_1")
+
+    def test_provider_poll_and_media_archive_use_independent_lanes(self):
+        from threading import Event, Thread
+
+        first = self.submit()
+        self.worker.tick("seedance", "submit")
+        self.ark.status = "succeeded"
+        self.worker.tick("seedance", "poll")
+        self.assertEqual(self.store.get(first)["state"], "downloading")
+        self.spec["request_id"] = str(uuid4())
+        second = self.submit()
+        now_in_archive, release = Event(), Event()
+        original = self.ark.download
+
+        def slow_download(url, target):
+            now_in_archive.set()
+            if not release.wait(10):
+                raise RuntimeError("archive was not released")
+            original(url, target)
+
+        with patch.object(self.ark, "download", side_effect=slow_download), patch.object(
+            self.ark, "create", return_value="cgt-test-002"
+        ):
+            thread = Thread(target=self.worker.tick, args=("seedance", "archive"))
+            thread.start()
+            try:
+                self.assertTrue(now_in_archive.wait(5))
+                self.assertTrue(self.worker.tick("seedance", "submit"))
+                self.assertEqual(self.store.get(second)["state"], "provider_queued")
+            finally:
+                release.set()
+                thread.join(timeout=12)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.store.get(first)["state"], "succeeded")
+
+    def test_archive_falls_back_when_primary_is_invalid_and_keeps_receipt(self):
+        job = self.submit()
+        self.worker.tick()
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        primary = "https://files.volces.com/primary.mp4"
+        fallback = "https://files.volces.com/fallback.mp4"
+        shell = {"status": "succeeded", "content": {"video_url": primary, "fallback_url": fallback}}
+
+        def download(url, target):
+            target.write_bytes(b"bad archive" if url == primary else self.clip)
+
+        with patch.object(self.ark, "query", return_value=shell), patch.object(
+            self.ark, "download", side_effect=download
+        ) as downloader:
+            self.worker.tick("seedance", "archive")
+        self.assertEqual([call.args[0] for call in downloader.call_args_list], [primary, fallback])
+        self.assertEqual(self.store.get(job)["state"], "succeeded")
+        self.assertEqual(self.store.get(job)["task_id"], "cgt-test-001")
+
+    def test_short_vendor_result_is_not_delivered(self):
+        source = Path(self.temp.name) / "short-test-source.mp4"
+        shortened = Path(self.temp.name) / "short-test-output.mp4"
+        source.write_bytes(self.clip)
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-t", "1", "-c", "copy", str(shortened)],
+            check=True, capture_output=True,
+        )
+        job = self.submit()
+        self.worker.tick()
+        self.ark.status = "succeeded"
+        self.worker.tick()
+        self.ark.clip = shortened.read_bytes()
+        self.worker.tick("seedance", "archive")
+        record = self.client.get(f"/api/jobs/{job}").json
+        self.assertEqual(record["state"], "downloading")
+        self.assertIsNone(record["video_url"])
+        self.assertIn("时长", record["error"])
+        self.assertFalse(self.store.output(job).is_file())
+
+    def test_same_upload_is_reused_but_scene_registration_remains_separate(self):
+        first = self.upload("image", self.image, "same.png")
+        second = self.upload("image", self.image, "same.png")
+        self.assertEqual(first.json["id"], second.json["id"])
+        scene = self.client.post(
+            "/api/scenes", data={"file": (BytesIO(self.image), "same.png")}, content_type="multipart/form-data",
+        )
+        self.assertNotEqual(scene.json["id"], first.json["id"])
+        preview = self.client.get(scene.json["thumbnail_url"])
+        self.assertEqual(preview.mimetype, "image/jpeg")
+        with Image.open(BytesIO(preview.data)) as thumbnail:
+            self.assertLessEqual(max(thumbnail.size), 320)
+        cached = self.client.get(scene.json["thumbnail_url"], headers={"If-None-Match": preview.headers["ETag"]})
+        self.assertEqual(cached.status_code, 304)
+        original = self.client.get(scene.json["image_url"])
+        self.assertEqual(original.data, self.image)
+        original.close()
 
     def test_validation_missing_key_and_cross_origin(self):
         self.assertEqual(self.client.post("/api/jobs", json=self.spec, headers={"Origin": "https://other.example"}).status_code, 403)

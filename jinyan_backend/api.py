@@ -1,4 +1,5 @@
 """JinYan workbench HTTP API."""
+from io import BytesIO
 import json
 import math
 import os
@@ -9,6 +10,7 @@ from threading import Lock
 from uuid import UUID, uuid4
 
 from flask import Flask, abort, g, jsonify, redirect, request, send_file, send_from_directory
+from PIL import Image, ImageOps
 from werkzeug.exceptions import HTTPException
 
 from .body_profile import describe_body, read_body_profile
@@ -149,6 +151,8 @@ def read_spec(store, body, *, owner=None):
         spec[name] = read_text(body.get(name, ""), limit, label)
     if brief := read_text(body.get("brief", ""), 120, "复刻要求"):
         spec["brief"] = brief
+    if guidance := read_text(body.get("pose_guidance", ""), 320, "动作细节"):
+        spec["pose_guidance"] = guidance
     if not spec["garment"] and "garment" not in refs:
         raise ValueError("请填写穿搭描述或提供参考素材。")
     if not spec["character"] and "character" not in refs:
@@ -216,7 +220,9 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
+            is_thumbnail = request.endpoint == "scene_image" and request.args.get("thumbnail") == "1"
+            if not is_thumbnail or response.status_code not in (200, 304):
+                response.headers["Cache-Control"] = "no-store"
             if ident := g.get("request_id"):
                 response.headers["X-Request-Id"] = ident
                 if accounts and g.user and response.status_code >= 400:
@@ -476,6 +482,7 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         editable = not g.user or item["owner_id"] == g.user["id"]
         return {
             "id": item["id"], "name": name, "image_url": f"/api/scenes/{item['id']}/image",
+            "thumbnail_url": f"/api/scenes/{item['id']}/image?thumbnail=1",
             "folder_id": item["folder_id"] if editable else None, "description": item["description"],
             "editable": editable,
             "created_at": item["created_at"], "revision": item["revision"],
@@ -594,6 +601,23 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
             abort(404, "场景图片文件已丢失。")
         if g.user and item["owner_id"] != g.user["id"] and not item["shared"]:
             store.control.log(g.user["id"], "admin_scene_access", asset_id)
+        if request.args.get("thumbnail") == "1":
+            stat = path.stat()
+            etag = f"thumb320-v1-{asset_id}-{stat.st_size}-{stat.st_mtime_ns}"
+            if request.if_none_match.contains(etag):
+                response = app.response_class(status=304)
+                response.set_etag(etag)
+            else:
+                with Image.open(path) as image:
+                    image.draft("RGB", (320, 320))
+                    image = ImageOps.exif_transpose(image)
+                    image.thumbnail((320, 320))
+                    thumb = BytesIO()
+                    image.convert("RGB").save(thumb, "JPEG", quality=79)
+                    thumb.seek(0)
+                response = send_file(thumb, mimetype="image/jpeg", etag=etag)
+            response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+            return response
         return send_file(path, mimetype=item["mime"], conditional=True)
 
     @app.post("/api/assets")
@@ -717,6 +741,18 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
     @app.get("/api/jobs/<job_id>")
     def detail(job_id):
         return jsonify(view_job(job_or_404(job_id)))
+
+    @app.get("/api/jobs/<job_id>/repeat-spec")
+    def repeat_spec(job_id):
+        job = job_or_404(job_id)
+        if g.user and job["owner_id"] != g.user["id"]:
+            abort(404, "没有找到该任务。")
+        spec = json.loads(job["spec"])
+        if job["state"] not in ("succeeded", "failed", "cancelled", "expired") or spec["model"] == WHITE_MODEL:
+            abort(409, "请先核对或恢复原任务。")
+        if job["provider"] != worker.generation_provider:
+            abort(409, "当前生成渠道已改变，请在复刻面板重新确认参考素材。")
+        return jsonify(spec=spec)
 
     @app.post("/api/jobs/<job_id>/cancel")
     def cancel(job_id):

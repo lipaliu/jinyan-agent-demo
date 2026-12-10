@@ -243,7 +243,8 @@ function renderScenes() {
     const swatch = document.createElement(scene.image_url ? 'img' : 'div');
     swatch.className = 'lib-swatch';
     if (scene.image_url) {
-      swatch.src = scene.image_url;
+      swatch.src = scene.thumbnail_url || scene.image_url;
+      swatch.loading = 'lazy';
       swatch.alt = '';
     } else {
       swatch.style.background = scene.gradient;
@@ -529,13 +530,20 @@ function generationForm() {
   const poseImage = state.poseMode !== 'none' ? state.poseImages.start : null;
   const endPoseImage = state.poseMode === 'dynamic' ? state.poseImages.end : null;
   let pose = '';
-  if (state.poseMode === 'static' && !poseImage) pose = getPose(state.poseId).name;
+  let poseGuidance = '';
+  if (state.poseMode === 'static' && !poseImage) {
+    const opening = getPose(state.poseId);
+    pose = opening.name;
+    poseGuidance = opening.prompt || '';
+  }
   if (state.poseMode === 'dynamic') {
-    const start = getPose(state.startPoseId).name;
-    const end = getPose(state.endPoseId).name;
+    const start = getPose(state.startPoseId);
+    const end = getPose(state.endPoseId);
     pose = poseImage || endPoseImage
-      ? [!poseImage && '起始姿势为' + start, !endPoseImage && '结束姿势为' + end].filter(Boolean).join('，')
-      : start + '过渡到' + end;
+      ? [!poseImage && '起始姿势为' + start.name, !endPoseImage && '结束姿势为' + end.name].filter(Boolean).join('，')
+      : start.name + '过渡到' + end.name;
+    poseGuidance = [!poseImage && start.prompt && '开场 ' + start.prompt,
+      !endPoseImage && end.prompt && '结束 ' + end.prompt].filter(Boolean).join('，');
   }
   return {
     spec: {
@@ -550,6 +558,7 @@ function generationForm() {
       character: characterDescription,
       scene: scene?.file || scene?.image_url ? '使用上传的场景参考图' : scene ? scene.name + '，' + scene.lighting : '',
       pose,
+      ...(poseGuidance && { pose_guidance: poseGuidance.slice(0, 320) }),
       body: bodyProfile(),
       accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
     },
