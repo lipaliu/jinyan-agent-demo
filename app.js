@@ -76,13 +76,16 @@ function renderAtlasThumb(id, reference) {
   if (reference) thumb.src = reference.thumb;
   else thumb.removeAttribute('src');
 }
-
-// 01 Video
+// Reference video
 function renderVideo() {
   const bm = state.benchmark;
+  const hasPreview = Boolean(state.previewUrl);
+  const picker = document.getElementById('videoPicker');
+  picker.hidden = hasPreview;
+  picker.classList.toggle('filled', state.hasVideo);
+  document.getElementById('replaceVideo').hidden = !hasPreview;
   document.getElementById('videoEmpty').style.display = state.hasVideo ? 'none' : 'block';
   document.getElementById('videoFilled').style.display = state.hasVideo ? 'block' : 'none';
-  document.getElementById('videoPicker').classList.toggle('filled', state.hasVideo);
   document.getElementById('videoTitle').textContent = bm.title;
   document.getElementById('videoTypeTag').textContent = bm.type === 'transition' ? '转场变装' : '单人氛围感';
   document.getElementById('videoMeta').textContent = bm.platform;
@@ -731,6 +734,7 @@ function bindEvents() {
     reportImport('');
   };
   videoUrl.addEventListener('input', invalidateImport);
+  document.getElementById('replaceVideo').addEventListener('click', () => videoFile.click());
   videoFile.addEventListener('change', (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
