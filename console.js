@@ -327,6 +327,8 @@ function mountQueueHistory(host) {
   const queue = labelled(controls, '处理队列', 'history-queue', {
     options: [['preflight', '直链预检'], ['preview', '兼容预览转码']],
   });
+  period.setAttribute('aria-label', '时间范围');
+  queue.setAttribute('aria-label', '处理队列');
   const status = element('p', '');
   status.setAttribute('role', 'status');
   const columns = ['区间起点', '新入队', '启动次数', '完成', '失败', '超时', '等待峰值', '平均等待（秒）', '平均执行（秒）'];

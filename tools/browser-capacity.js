@@ -6,7 +6,7 @@ async (page) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   await page.goto(origin + '/');
   await page.locator('#submitBtn:not([disabled])').waitFor();
-  await page.locator('#videoUrlInput').fill('https://video.douyinvod.com/jinyan-offline.mp4');
+  await page.locator('#videoUrlInput').fill('https://video.douyinvod.com/jinyan-offline.mp4?fixture=' + Date.now());
   const reply = page.waitForResponse(response => response.url().endsWith('/api/references/check') && response.request().method() === 'POST');
   await page.locator('#checkVideoReference').click();
   const queued = await reply;
@@ -25,9 +25,9 @@ async (page) => {
   await page.getByRole('row', { name: /^兼容预览转码/ }).waitFor();
   await page.getByText('队列历史趋势', { exact: true }).click();
   await page.getByText(/按 5 分钟 汇总/).waitFor();
-  await page.getByLabel('时间范围', { exact: true }).selectOption('7d');
+  await page.getByRole('combobox', { name: '时间范围', exact: true }).selectOption('7d');
   await page.getByText(/按 1 小时 汇总/).waitFor();
-  await page.getByLabel('处理队列', { exact: true }).selectOption('preview');
+  await page.getByRole('combobox', { name: '处理队列', exact: true }).selectOption('preview');
   await page.getByRole('columnheader', { name: '平均执行（秒）', exact: true }).waitFor();
   await page.getByRole('button', { name: '生成配置', exact: true }).click();
   await page.getByRole('heading', { name: '供应商实测与调度', exact: true }).waitFor();
