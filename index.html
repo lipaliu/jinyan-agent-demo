@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>金颜 · 爆款颜值视频复刻工作台</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/console.css" />
   <link rel="stylesheet" href="/management-nav.css" />
 </head>
 <body>
@@ -19,16 +20,20 @@
         <nav class="nav">
           <a href="/" data-route><span aria-hidden="true">＋</span>爆款复刻</a>
           <a href="/trending" data-route><span aria-hidden="true">▤</span>爆款库</a>
-          <a href="/atlas" data-route><span aria-hidden="true">▧</span>参考图库</a>
-          <a href="/history" data-route><span aria-hidden="true">◷</span>任务记录</a>
-          <a href="/people" data-route><span aria-hidden="true">♙</span>我的人物</a>
-          <a href="/scenes" data-route><span aria-hidden="true">▦</span>场景库</a>
+          <a href="/history" data-route><span aria-hidden="true">◷</span>创作记录</a>
+          <a href="/atlas" data-route data-asset-group><span aria-hidden="true">▦</span>资产与主体</a>
+          <div class="asset-navigation" aria-label="资产与主体" hidden>
+            <a href="/atlas" data-route>参考图库</a>
+            <a href="/people" data-route>我的人物</a>
+            <a href="/scenes" data-route>场景库</a>
+          </div>
         </nav>
       </div>
       <div class="management-dock" id="managedNav" hidden></div>
       <div class="sidebar-foot" id="demoFooter">金颜 Agent</div>
     </aside>
 
+    <button type="button" class="sidebar-backdrop" aria-label="关闭导航" hidden></button>
     <!-- Main Workspace -->
     <div class="main-col">
       <header class="header">
@@ -36,11 +41,11 @@
           <button type="button" id="creative-menu" class="btn-secondary" aria-expanded="false" aria-controls="creative-sidebar">菜单</button>
           <span id="viewTitle">爆款复刻</span>
         </div>
-        <a class="header-right" href="/history" data-route>任务记录</a>
+        <a class="header-right" href="/history" data-route>创作记录</a>
       </header>
 
       <main class="content">
-        <section id="workView" data-view="/" tabindex="-1" aria-label="爆款复刻">
+        <section id="workView" data-view="/" tabindex="-1" aria-label="爆款复刻" hidden>
         <div class="intro">
           <h1>爆款复刻</h1>
           <p>用参考视频的运镜和节奏，搭配人物、穿搭与场景，生成新的短片。</p>
@@ -102,7 +107,7 @@
             <button class="link-btn" id="checkVideoReference" type="button">预检视频直链</button>
             <p class="field-hint" id="videoPreflight" role="status"></p>
             <p class="field-hint warn" id="videoValidation" hidden></p>
-            <a class="link-btn" id="videoConnectionLink" href="/admin/settings#overview" hidden>查看视频渠道配置</a>
+            <a class="link-btn" id="videoConnectionLink" href="/admin/settings#routing" hidden>查看视频渠道配置</a>
             <div class="white-model-controls">
               <button type="button" class="btn-secondary" id="submitWhiteModel">转白模</button>
               <span class="field-hint" id="whiteModelAvailability" hidden></span>
@@ -501,7 +506,7 @@
         </template>
 
         <section id="historyView" data-view="/history" tabindex="-1" hidden>
-          <div class="intro"><h1>任务记录</h1><p>查看生成进度、核对供应商单号和下载成片。</p></div>
+          <div class="intro"><h1>创作记录</h1><p>查看生成进度、核对供应商单号和下载成片。</p></div>
           <div class="workspace-toolbar">
             <label>状态<select class="select" id="historyFilter"><option value="">全部状态</option><option value="active">处理中</option><option value="success">已完成</option><option value="attention">待处理</option><option value="cancelled">已取消</option></select></label>
             <label>搜索任务<input class="input" id="historySearch" type="search" maxlength="160" placeholder="任务名称或单号" /></label>
@@ -611,6 +616,78 @@
           <p id="portraitMessage" class="field-hint" role="status"></p>
           <div class="catalog-grid" id="savedPeople"></div>
           <div class="catalog-grid" id="peopleGrid"></div>
+        </section>
+        <section id="management-view" class="management-view" tabindex="-1" hidden>
+          <p id="management-loading" class="message" role="status" hidden></p>
+    <section id="account-page" hidden>
+      <h1>我的账号</h1>
+      <p id="account-name"></p>
+      <nav class="tabs account-tabs" aria-label="账号分区">
+        <a href="#account-safety">账户安全</a>
+        <a href="#account-wallet">积分与创作权益</a>
+        <a href="#account-feedback">反馈记录</a>
+        <a href="#account-notices">公告</a>
+      </nav>
+      <button id="account-refresh" class="secondary" type="button" hidden>刷新</button>
+      <p id="account-message" class="message" role="status"></p>
+      <div class="account-panels">
+        <section class="card" id="account-safety" data-account-panel>
+          <h2>账户安全</h2>
+          <form id="password-form" class="fields">
+            <label>当前密码<input type="password" name="previous" autocomplete="current-password" maxlength="128" required></label>
+            <label>新密码<input type="password" name="replacement" autocomplete="new-password" minlength="10" maxlength="128" required></label>
+            <button class="primary">修改密码</button>
+            <p class="message" role="status"></p>
+          </form>
+        </section>
+        <section class="card" id="account-wallet" data-account-panel hidden>
+          <h2>我的积分</h2>
+          <p id="account-credit-balance"></p>
+          <div id="account-credit-records"></div>
+          <h2>积分套餐</h2>
+          <div id="account-packages"></div>
+          <p id="account-purchase-message" class="message" role="status"></p>
+          <h2>我的积分订单</h2>
+          <div id="account-orders"></div>
+        </section>
+        <section class="card" id="account-feedback" data-account-panel hidden>
+          <h2>反馈</h2>
+          <form id="feedback-form" class="fields">
+            <label>问题描述<textarea name="message" rows="4" maxlength="2000" required></textarea></label>
+            <label>我的任务编号（选填）<input name="job_id" maxlength="32"></label>
+            <label>错误提示中的请求编号（选填）<input name="request_id" maxlength="32"></label>
+            <button class="primary">提交反馈</button>
+            <p class="message" role="status"></p>
+          </form>
+          <div id="my-feedback"></div>
+        </section>
+        <section class="card" id="account-notices" data-account-panel hidden>
+          <h2>公告</h2>
+          <div id="notices"></div>
+        </section>
+      </div>
+    </section>
+    <section id="admin-page" hidden>
+      <div class="page-heading">
+        <div><h1 id="admin-title"></h1><p id="admin-subtitle"></p></div>
+        <button id="admin-refresh" type="button" class="secondary">刷新</button>
+      </div>
+      <nav id="admin-nav" class="tabs" aria-label="管理分区">
+        <a href="/admin/settings#overview" data-tab="overview">配置总览</a>
+        <a href="/admin/settings#routing" data-tab="routing">模型路由</a>
+        <a href="/admin/settings#generation" data-tab="settings">生成效果</a>
+        <a href="/admin/settings#system" data-tab="assets">素材与系统</a>
+        <a href="/admin/settings#jobs" data-tab="jobs">全部任务</a>
+        <a href="/admin/settings#templates" data-tab="templates">复刻模板</a>
+      </nav>
+      <nav id="user-admin-nav" class="tabs" aria-label="用户与任务" hidden>
+        <a href="/admin/users" data-tab="users">用户管理</a>
+        <a href="/admin/users#tasks" data-tab="jobs">任务记录</a>
+        <a href="/admin/users#audit" data-tab="operations">操作审计</a>
+      </nav>
+      <p id="admin-message" class="message" role="status"></p>
+      <div id="admin-content"></div>
+    </section>
         </section>
       </main>
     </div>

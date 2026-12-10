@@ -396,8 +396,12 @@ export function mountSceneLibrary(onUse) {
   sort.addEventListener('change', () => open());
   more.addEventListener('click', () => open(true));
 
-  return { open, close: () => {
-    if (preview.open) preview.close();
-    if (folderDialog.open) folderDialog.close();
-  } };
+  return {
+    activate: () => !loaded && !loading ? open() : undefined,
+    invalidate: () => { loaded = false; },
+    close: () => {
+      if (preview.open) preview.close();
+      if (folderDialog.open) folderDialog.close();
+    },
+  };
 }

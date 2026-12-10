@@ -1,5 +1,5 @@
 import { api, el, fillDurations, ratioLabel, resolutionLabel, videoOptionsLabel, wireVideoPreview } from './generation.js';
-import { mountManagementNavigation } from './management-nav.js';
+import { managementRoute } from './management-nav.js';
 import { mountAccountPicker, mountUserDirectory } from './admin-directory.js';
 import { button, count, drawer, empty, filteredTable, labelled, metrics, node, pill, rowCells, section,
   statusLine, submitForm, table, timestamp } from './admin-ui.js';
@@ -9,29 +9,20 @@ const runtime = byId('admin-content');
 const adminMessage = byId('admin-message');
 let superAdmin = false;
 let actor;
-let billingSection = null;
-let activeTab = '';
-let settingsDirty = false;
 const models = ['seedance-2.0', 'seedance-2.5'];
 const statusOptions = [['', '全部状态'], ['active', '处理中'], ['success', '已完成'],
   ['attention', '待核查'], ['cancelled', '已取消']];
-const adminPages = {
-  '/admin': ['overview', '后台配置'],
-  '/admin/settings': ['overview', '后台配置'],
-  '/admin/billing': ['billing', '积分与计费'],
-  '/admin/logs': ['operations', '日志管理'],
-  '/admin/users': ['users', '用户管理'],
-  '/admin/announcements': ['announcements', '公告管理'],
-  '/admin/feedback': ['feedback', '反馈处理'],
-};
 const tabHeadings = {
-  overview: ['后台配置', '查看运行状态、任务容量和供应商连接。'],
-  settings: ['生成配置', '设置新任务的模型、并发、队列和重试策略。'],
+  overview: ['配置总览', '查看运行状态、任务容量和供应商连接。'],
+  routing: ['模型路由', '查看当前视频渠道并管理供应商连接。'],
+  settings: ['生成效果', '设置新任务的模型、并发、队列和重试策略。'],
   jobs: ['全部任务', '按账号、状态和原供应商单号查找任务。'],
   templates: ['复刻模板', '维护创作端爆款库可使用的模板。'],
-  assets: ['素材管理', '查看和管理共享场景与人物授权记录。'],
-  users: ['用户管理', '查找账号、查看任务与积分，并管理登录和访问权限。'],
-  billing: ['积分与计费', '查看账号积分、生成费率与供应商结算。'],
+  assets: ['素材与系统', '查看和管理共享场景与人物授权记录。'],
+  users: ['用户与任务', '查找账号、查看任务与积分，并管理登录和访问权限。'],
+  billing: ['消费统计', '查看账号积分、任务用量及供应商费用。'],
+  pricing: ['计费规则', '按模型、清晰度和素材设置积分费率。'],
+  orders: ['套餐与订单', '管理积分套餐，核对收款和积分发放。'],
   operations: ['日志管理', '按账号、操作和请求编号追踪后台与任务事件。'],
   announcements: ['公告管理', '编辑公告、发布变更或下架过期内容。'],
   feedback: ['反馈处理', '查看用户反馈、定位关联任务并回复。'],
@@ -172,13 +163,13 @@ function jobLine(host, job) {
     actions.append(action('取消等待', async () => {
       if (!confirm('取消该待提交任务？')) return;
       await request(base + '/cancel', {});
-      showTab('jobs');
+      refreshTab('jobs');
     }));
   }
   if (['query_failed', 'archive_failed'].includes(job.state)) {
     actions.append(action('按原单号恢复', async () => {
       await request(base + '/resume', {});
-      showTab('jobs');
+      refreshTab('jobs');
     }));
   }
   if (job.state === 'submit_unknown' && (!job.white_model || superAdmin)) {
@@ -197,7 +188,7 @@ function jobLine(host, job) {
     }
     actions.append(action('核对原单号', async () => {
       await request(base + '/reconcile', { task_id: receipt.value.trim(), evidence: evidence?.value.trim() });
-      showTab('jobs');
+      refreshTab('jobs');
     }));
   }
   item.append(actions);
@@ -207,7 +198,7 @@ function jobLine(host, job) {
     const close = form(details, async () => {
       if (!confirm('确认终止任务并释放用户预留积分？供应商账单仍需独立核查。')) return;
       await request('/api/admin/jobs/' + encodeURIComponent(job.id) + '/close-unfulfilled', values(close));
-      await showTab('jobs');
+      await refreshTab('jobs');
     }, '确认终止任务');
     input(close, '核实依据', 'evidence', { required: true, maxLength: 240 });
     item.append(details);
@@ -272,6 +263,13 @@ async function overview(host) {
     const counts = Object.entries(report.counts).map(([name, count]) => name + ' ' + count).join('，');
     message(databaseResult, '完整性检查通过 · 结构版本 ' + report.schema_version + ' · ' + counts);
   }), databaseResult);
+}
+
+async function routing(host) {
+  const state = await api('/api/admin/overview');
+  const current = card('视频生成渠道', host);
+  current.append(element('p', state.generation_provider === 'toapis' ? '当前渠道 · ToAPIs' : '当前渠道 · 火山方舟'));
+  if (!superAdmin) return;
   const services = element('div', undefined, 'grid');
   host.append(services);
 
@@ -286,6 +284,9 @@ async function overview(host) {
     const connection = form(box, async () => {
       const result = await request(path, { ...values(connection), save: true });
       for (const field of connection.querySelectorAll('input[type=password]')) field.value = '';
+      heading.replaceChildren(node('strong', title), pill('已配置', 'green'));
+      invalidateTabs('overview');
+      window.dispatchEvent(new Event('workspace-config-change'));
       return result;
     }, '验证并保存');
     if (service === 'tos') {
@@ -402,6 +403,8 @@ async function settings(host) {
     payload.default_duration = Number(payload.default_duration);
     const saved = await request('/api/admin/settings', { ...payload, revision: state.revision }, 'PUT');
     state = saved;
+    invalidateTabs('overview');
+    window.dispatchEvent(new Event('workspace-config-change'));
     initial = savedFields;
     updateDirty();
     void loadStorage();
@@ -473,9 +476,10 @@ async function settings(host) {
   config.append(preview, actions);
   let initial = JSON.stringify(values(config));
   function updateDirty() {
-    settingsDirty = JSON.stringify(values(config)) !== initial;
-    changed.textContent = settingsDirty ? '有未保存的修改' : '配置已保存';
-    save.disabled = !superAdmin || !settingsDirty;
+    const dirty = JSON.stringify(values(config)) !== initial;
+    host.dataset.dirty = String(dirty);
+    changed.textContent = dirty ? '有未保存的修改' : '配置已保存';
+    save.disabled = !superAdmin || !dirty;
     save.dataset.clean = String(save.disabled);
   }
   config.addEventListener('input', updateDirty);
@@ -581,11 +585,11 @@ async function providerCapacity(host, updateRevision) {
   await load();
 }
 
-async function jobs(host) {
+async function jobs(host, url) {
   const box = card('全部任务', host);
   const filters = element('form', undefined, 'inline');
   const query = input(filters, '任务名称或单号', 'q');
-  query.value = new URLSearchParams(location.search).get('q') || '';
+  query.value = url.searchParams.get('q') || '';
   const status = input(filters, '任务状态', 'status', { options: statusOptions });
   const findOwner = input(filters, '搜索账号', 'find_owner', { type: 'search', maxLength: 120 });
   const owner = input(filters, '账号', 'owner', { options: [['', '全部账号']] });
@@ -613,7 +617,7 @@ async function jobs(host) {
     event.preventDefault();
     load().catch(error => message(adminMessage, error.message, true));
   };
-  await mountAccountPicker(findOwner, owner, new URLSearchParams(location.search).get('owner') || '');
+  await mountAccountPicker(findOwner, owner, url.searchParams.get('owner') || '');
   await load();
 }
 
@@ -624,7 +628,8 @@ async function templates(host) {
   const template = form(box, async () => {
     const body = values(template);
     await request('/api/admin/templates', { ...body, duration: Number(body.duration) }, 'PUT');
-    await showTab('templates');
+    window.dispatchEvent(new Event('workspace-templates-change'));
+    await refreshTab('templates');
   });
   const id = document.createElement('input');
   id.type = 'hidden'; id.name = 'id'; template.append(id);
@@ -663,7 +668,8 @@ async function assets(host) {
       url('/api/scenes/' + id + '/image', '查看图片'),
       action(item.shared ? '收回共享' : '共享到场景库', async () => {
         await request('/api/admin/scenes/' + id, { shared: !item.shared }, 'PATCH');
-        showTab('assets');
+        window.dispatchEvent(new Event('workspace-scenes-change'));
+        refreshTab('assets');
       }),
     );
   }
@@ -673,7 +679,7 @@ async function assets(host) {
     row(people, item.label, item.username + ' · ' + item.asset_id).append(action('移除记录', async () => {
       if (!confirm('移除金颜里的素材引用记录？')) return;
       await api('/api/admin/portraits/' + encodeURIComponent(item.id), { method: 'DELETE' });
-      showTab('assets');
+      refreshTab('assets');
     }));
   }
   if (!payload.portraits.length) people.append(element('p', '用户可在「我的人物」保存方舟已授权的素材 ID。'));
@@ -836,7 +842,7 @@ function costRow(host, job, refresh) {
   }
 }
 
-async function billing(host) {
+async function billing(host, url) {
   const nav = node('nav', undefined, 'tabs secondary-tabs');
   nav.setAttribute('aria-label', '计费分区');
   host.append(nav);
@@ -889,7 +895,7 @@ async function billing(host) {
   const summary = node('div', undefined, 'billing-metrics');
   const output = element('div');
   costs.append(options, summary, output);
-  const selectedOwner = new URLSearchParams(location.search).get('owner') || '';
+  const selectedOwner = url.searchParams.get('owner') || '';
   await Promise.all([mountAccountPicker(findBillOwner, filter, selectedOwner),
     superAdmin ? mountAccountPicker(findCreditOwner, account, selectedOwner) : Promise.resolve()]);
   let filters = { owner: filter.value, state: '', q: '' };
@@ -968,16 +974,12 @@ async function billing(host) {
   });
   importPanel.append(importStatus, confirmImport);
   costs.insertBefore(importPanel, options);
-  const management = node('div');
-  host.append(management);
   const holds = card('超时积分预留', host);
   const tabs = [['供应商核账', costs, loadCosts], ['账号积分', points, loadCredits],
-    ['超时积分预留', holds, () => holdReview(holds)],
-    ['费率与套餐', management, () => pointManagement(management)]];
+    ['超时积分预留', holds, () => holdReview(holds)]];
   const visited = new Set();
   const controls = tabs.map(([label]) => button(label));
   function select(index) {
-    billingSection = index;
     tabs.forEach(([, pane], i) => {
       pane.hidden = i !== index;
       if (i === index) controls[i].setAttribute('aria-current', 'page');
@@ -994,7 +996,7 @@ async function billing(host) {
   controls.forEach((control, index) => {
     control.onclick = () => select(index).catch(error => message(adminMessage, error.message, true));
   });
-  await select(billingSection ?? (account.value ? 1 : 0));
+  await select(account.value ? 1 : 0);
 }
 
 async function holdReview(host, offset = 0) {
@@ -1019,10 +1021,8 @@ async function holdReview(host, offset = 0) {
   if (result.next_offset != null) host.append(action('下一页', () => holdReview(host, result.next_offset)));
 }
 
-async function pointManagement(host) {
-  const [rates, packages, orders] = await Promise.all([
-    api('/api/admin/billing/rules'), api('/api/admin/point-packages'), api('/api/admin/point-orders'),
-  ]);
+async function pointRates(host) {
+  const rates = await api('/api/admin/billing/rules');
   const rateCard = card('模型积分定价', host);
   rateCard.append(element('p', '分辨率费率留空时使用默认每秒积分。音频按生成时长计算，参考视频时长经核验后向上取整到秒。'));
   for (const rate of rates.items) {
@@ -1035,6 +1035,7 @@ async function pointManagement(host) {
         { points_per_second, enabled, revision, pricing: { resolutions, audio_per_second, reference_per_second } }, 'PUT');
       revision = result.revision;
       item.querySelector('p').textContent = '规则版本 ' + revision;
+      window.dispatchEvent(new Event('workspace-config-change'));
     });
     edit.classList.add('two');
     input(edit, '每秒积分', 'points_per_second', { type: 'number', min: 0, max: 100000, required: true,
@@ -1049,6 +1050,10 @@ async function pointManagement(host) {
     input(edit, '参考视频积分 / 秒', 'reference_per_second', { type: 'number', min: 0, max: 100000, required: true,
       value: rate.pricing.reference_per_second ?? 0 });
   }
+}
+
+async function pointOrders(host) {
+  const [packages, orders] = await Promise.all([api('/api/admin/point-packages'), api('/api/admin/point-orders')]);
   const packageCard = card('积分套餐', host);
   let current = null;
   const editor = form(packageCard, async () => {
@@ -1056,7 +1061,8 @@ async function pointManagement(host) {
     await request('/api/admin/point-packages', {
       ...payload, id: current?.id, revision: current?.revision || 0, amount_fen: parseCurrency(payload.price),
     }, 'PUT');
-    await showTab('billing');
+    invalidateAccount('account-wallet');
+    await refreshTab('orders');
   }, '保存套餐');
   input(editor, '套餐名称', 'title', { maxLength: 60, required: true });
   input(editor, '发放积分', 'points', { type: 'number', min: 1, max: 1000000, required: true });
@@ -1093,7 +1099,8 @@ async function pointManagement(host) {
         const reverse = form(reversal, async () => {
           if (!confirm('按原订单扣回 ' + item.points + ' 积分？')) return;
           await request('/api/admin/point-orders/' + encodeURIComponent(item.id) + '/reverse', values(reverse));
-          await showTab('billing');
+          invalidateAccount('account-wallet');
+          await refreshTab('orders');
         }, '确认冲正积分');
         input(reverse, '已核实的错账或退款凭证', 'evidence', { required: true, minLength: 8, maxLength: 240 });
         detail.append(reversal);
@@ -1103,7 +1110,8 @@ async function pointManagement(host) {
         const { receipt, amount, late_review } = values(check);
         await request('/api/admin/point-orders/' + encodeURIComponent(item.id) + '/confirm',
           { receipt, amount_fen: parseCurrency(amount), late_review });
-        await showTab('billing');
+        invalidateAccount('account-wallet');
+        await refreshTab('orders');
       }, '确认到账并发放');
       check.classList.add('two');
       input(check, '实收金额（元）', 'amount', { required: true, maxLength: 11 });
@@ -1160,7 +1168,7 @@ function showOperation(item, { dialog, title, content }, date) {
   dialog.showModal();
 }
 
-async function operations(host) {
+async function operations(host, url) {
   const { panel } = section('操作日志');
   host.append(panel);
   const search = node('form', undefined, 'filter-bar');
@@ -1169,7 +1177,7 @@ async function operations(host) {
     ['', '全部日志'], ['requests', '异常请求'], ['accounts', '账号与权限'], ['settings', '后台配置'],
     ['billing', '积分与费用'], ['tasks', '任务与素材'], ['communications', '公告与反馈'],
   ] });
-  const filters = new URLSearchParams(location.search);
+  const filters = url.searchParams;
   query.value = filters.get('q') || '';
   kind.value = filters.get('kind') || '';
   const submit = button('查询', 'secondary');
@@ -1234,58 +1242,176 @@ async function operations(host) {
   await load();
 }
 
-const tabs = { overview, settings, jobs, templates, assets, users, announcements, feedback: feedbackInbox, operations, billing };
-let requestVersion = 0;
-async function showTab(name) {
-  if (activeTab === 'settings' && name !== 'settings' && settingsDirty &&
-      !confirm('生成配置有未保存的修改。确定离开？')) {
-    history.replaceState(null, '', '#settings');
-    return;
+const tabs = {
+  overview, routing, settings, jobs, templates, assets, users, announcements, feedback: feedbackInbox,
+  operations, billing, pricing: pointRates, orders: pointOrders,
+};
+const cachedTabs = new Map();
+let activeEntry = null;
+const accountLoads = new Map();
+let accountMounted = false;
+let accountContext = '';
+
+function identifyTab(url) {
+  const route = managementRoute(url, actor);
+  if (!route || route.name === 'account' || actor?.role !== 'admin') return null;
+  const search = ['jobs', 'billing', 'operations'].includes(route.name) ? url.search : '';
+  return { ...route, key: route.name + search };
+}
+
+function mountTab(route, url, replace = false) {
+  const { key, name } = route;
+  if (!replace && cachedTabs.has(key)) return cachedTabs.get(key);
+  const panel = node('div', undefined, 'admin-tab');
+  panel.hidden = true;
+  const entry = { key, name, url, panel, loaded: false };
+  entry.pending = Promise.resolve().then(() => tabs[name](panel, url)).then(() => {
+    entry.loaded = true;
+    if (!panel.isConnected) runtime.append(panel);
+  }).catch(error => {
+    if (cachedTabs.get(key) === entry) cachedTabs.delete(key);
+    throw error;
+  });
+  if (!replace) {
+    cachedTabs.set(key, entry);
+    // Deep-linked searches can create extra panels. Keep the visited ordinary tabs.
+    const searchEntries = [...cachedTabs.values()].filter(item => item.key.includes('?') && item.loaded && item !== activeEntry);
+    if (searchEntries.length > 12) {
+      const oldest = searchEntries[0];
+      cachedTabs.delete(oldest.key);
+      oldest.panel.remove();
+    }
   }
-  if (name !== activeTab) settingsDirty = false;
-  activeTab = name;
-  const current = ++requestVersion;
-  const tab = tabs[name] || overview;
-  const panel = document.createElement('div');
-  const [title, subtitle] = tabHeadings[name] || tabHeadings.overview;
-  byId('admin-title').textContent = title;
-  byId('admin-subtitle').textContent = subtitle;
-  byId('workspace-location').textContent = title;
-  document.title = title + ' · 金颜';
-  runtime.replaceChildren();
-  runtime.setAttribute('aria-busy', 'true');
-  message(adminMessage, '正在读取…');
-  for (const button of document.querySelectorAll('[data-tab]')) {
-    if (button.dataset.tab === name) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
-  }
-  try {
-    await tab(panel);
-    if (current !== requestVersion) return;
-    runtime.replaceChildren(...panel.childNodes);
-    message(adminMessage);
-  } catch (error) {
-    if (current === requestVersion) message(adminMessage, error.message, true);
-  } finally {
-    if (current === requestVersion) runtime.removeAttribute('aria-busy');
+  return entry;
+}
+
+function invalidateTabs(name) {
+  for (const [key, entry] of cachedTabs) {
+    if (entry.name !== name || entry === activeEntry) continue;
+    cachedTabs.delete(key);
+    entry.pending.then(() => entry.panel.remove(), () => {});
   }
 }
 
-async function loadAccount(user) {
-  byId('account-page').hidden = false;
-  byId('account-name').textContent = user.username + ' · ' + (user.role === 'admin' ? '管理员' : '用户');
-  const sections = [...document.querySelectorAll('[data-account-panel]')];
-  function showPanel() {
-    const current = sections.find(section => '#' + section.id === location.hash) || sections[0];
-    sections.forEach(section => { section.hidden = section !== current; });
-    for (const link of document.querySelectorAll('.account-tabs a')) {
-      if (link.hash === '#' + current.id) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
-    }
+async function refreshTab(name) {
+  invalidateTabs(name);
+  const previous = activeEntry;
+  if (previous?.name !== name) return;
+  if (!previous.loaded) {
+    await showAdmin(previous.url);
+    return;
   }
-  window.addEventListener('hashchange', showPanel);
-  showPanel();
-  loadOwnWallet(user).catch(error => message(byId('account-purchase-message'), error.message, true));
+  if (previous.refreshing) return;
+  previous.refreshing = true;
+  const replacement = mountTab(previous, previous.url, true);
+  byId('admin-refresh').disabled = true;
+  try {
+    await replacement.pending;
+    cachedTabs.set(previous.key, replacement);
+    previous.panel.remove();
+    if (activeEntry === previous) {
+      activeEntry = replacement;
+      replacement.panel.hidden = false;
+      message(adminMessage);
+    }
+  } catch (error) {
+    if (activeEntry === previous) message(adminMessage, error.message, true);
+  } finally {
+    previous.refreshing = false;
+    if (activeEntry === previous || activeEntry === replacement) byId('admin-refresh').disabled = false;
+  }
+}
+
+function setActor(user) {
+  actor = user;
+  superAdmin = Boolean(user.is_super_admin);
+}
+
+export function prefetchManagement(user, url) {
+  setActor(user);
+  const route = identifyTab(url);
+  if (route) return mountTab(route, url).pending.catch(() => {});
+}
+
+export function hideManagement() {
+  if (activeEntry) {
+    for (const dialog of activeEntry.panel.querySelectorAll('dialog[open]')) dialog.close();
+    for (const video of activeEntry.panel.querySelectorAll('video')) video.pause();
+    activeEntry.panel.hidden = true;
+    activeEntry = null;
+  }
+}
+
+async function showAdmin(url) {
+  const route = identifyTab(url);
+  const entry = mountTab(route, url);
+  if (activeEntry !== entry) hideManagement();
+  activeEntry = entry;
+  const [title, subtitle] = tabHeadings[entry.name];
+  byId('admin-title').textContent = route.group === 'users' ? route.title : title;
+  byId('admin-subtitle').textContent = subtitle;
+  message(adminMessage, entry.loaded ? '' : '正在读取…');
+  byId('admin-refresh').disabled = false;
+  byId('admin-refresh').onclick = () => {
+    if (activeEntry.panel.dataset.dirty === 'true' && !confirm('刷新会丢弃本页未保存的修改。确定刷新？')) return;
+    return refreshTab(activeEntry.name);
+  };
+  byId('admin-nav').hidden = route.group !== 'settings';
+  byId('user-admin-nav').hidden = route.group !== 'users';
+  for (const link of byId('admin-page').querySelectorAll('nav [data-tab]')) {
+    if (link.dataset.tab === entry.name) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  runtime.setAttribute('aria-busy', String(!entry.loaded));
+  if (entry.loaded) entry.panel.hidden = false;
+  try {
+    await entry.pending;
+    if (activeEntry !== entry) return;
+    entry.panel.hidden = false;
+    message(adminMessage);
+  } catch (error) {
+    if (activeEntry === entry) message(adminMessage, error.message, true);
+  } finally {
+    if (activeEntry === entry) runtime.removeAttribute('aria-busy');
+  }
+}
+
+const accountPanels = {
+  'account-wallet': () => loadOwnWallet(actor),
+  'account-feedback': async () => {
+    const feedback = await api('/api/feedback');
+    const list = byId('my-feedback');
+    list.replaceChildren();
+    for (const item of feedback.items) row(list, item.state === 'closed' ? '已处理' : '等待处理',
+      [item.message, item.reply].filter(Boolean).join('\n'));
+    if (!feedback.items.length) list.append(element('p', '暂无反馈记录。'));
+  },
+  'account-notices': async () => {
+    const notices = await api('/api/notices');
+    const list = byId('notices');
+    list.replaceChildren();
+    for (const item of notices.items) row(list, item.title, item.body);
+    if (!notices.items.length) list.append(element('p', '暂无公告。'));
+  },
+};
+
+function invalidateAccount(id) {
+  accountLoads.delete(id);
+}
+
+function loadAccountPanel(id) {
+  if (!accountPanels[id]) return Promise.resolve();
+  if (!accountLoads.has(id)) {
+    accountLoads.set(id, accountPanels[id]().catch(error => {
+      accountLoads.delete(id);
+      throw error;
+    }));
+  }
+  return accountLoads.get(id);
+}
+
+function bindAccount(user) {
+  byId('account-name').textContent = user.username + ' · ' + (user.role === 'admin' ? '管理员' : '用户');
   const password = byId('password-form');
   password.onsubmit = async event => {
     event.preventDefault();
@@ -1302,21 +1428,7 @@ async function loadAccount(user) {
       button.disabled = false;
     }
   };
-  async function refresh() {
-    const [notices, feedback] = await Promise.all([api('/api/notices'), api('/api/feedback')]);
-    byId('notices').replaceChildren();
-    byId('my-feedback').replaceChildren();
-    for (const item of notices.items) row(byId('notices'), item.title, item.body);
-    if (!notices.items.length) byId('notices').append(element('p', '暂无公告。'));
-    for (const item of feedback.items) row(byId('my-feedback'), item.state === 'closed' ? '已处理' : '等待处理',
-      [item.message, item.reply].filter(Boolean).join('\n'));
-  }
   const feedback = byId('feedback-form');
-  const context = new URLSearchParams(location.search);
-  for (const name of ['job_id', 'request_id']) {
-    const value = context.get(name) || '';
-    if (/^[a-f0-9]{32}$/.test(value)) feedback.elements[name].value = value;
-  }
   feedback.onsubmit = async event => {
     event.preventDefault();
     const button = feedback.querySelector('button');
@@ -1325,7 +1437,8 @@ async function loadAccount(user) {
     try {
       await request('/api/feedback', values(feedback));
       feedback.reset();
-      await refresh();
+      invalidateAccount('account-feedback');
+      await loadAccountPanel('account-feedback');
       message(feedback.querySelector('.message'), '反馈已提交。');
     } catch (error) {
       message(feedback.querySelector('.message'), error.message, true);
@@ -1333,8 +1446,70 @@ async function loadAccount(user) {
       button.disabled = false;
     }
   };
-  await refresh();
 }
+
+function showAccount(user, url) {
+  if (!accountMounted) {
+    bindAccount(user);
+    accountMounted = true;
+  }
+  const sections = [...byId('account-page').querySelectorAll('[data-account-panel]')];
+  const current = sections.find(section => '#' + section.id === url.hash) || sections[0];
+  sections.forEach(section => { section.hidden = section !== current; });
+  for (const link of byId('account-page').querySelectorAll('.account-tabs a')) {
+    if (link.hash === '#' + current.id) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (current.id === 'account-feedback' && accountContext !== url.search) {
+    accountContext = url.search;
+    const feedback = byId('feedback-form');
+    for (const name of ['job_id', 'request_id']) {
+      const value = url.searchParams.get(name) || '';
+      if (/^[a-f0-9]{32}$/.test(value)) feedback.elements[name].value = value;
+    }
+  }
+  const status = byId('account-message');
+  const refresh = byId('account-refresh');
+  refresh.hidden = !accountPanels[current.id];
+  function load() {
+    const selected = () => location.pathname === '/account' && location.hash === url.hash;
+    const pending = !accountLoads.has(current.id) && Boolean(accountPanels[current.id]);
+    message(status, pending ? '正在读取…' : '');
+    refresh.disabled = pending;
+    return loadAccountPanel(current.id).then(() => {
+      if (selected()) message(status);
+    }).catch(error => {
+      if (selected()) message(status, error.message, true);
+    }).finally(() => {
+      if (selected()) refresh.disabled = false;
+    });
+  }
+  refresh.onclick = () => {
+    invalidateAccount(current.id);
+    return load();
+  };
+  return load();
+}
+
+export function activateManagement(user, url) {
+  setActor(user);
+  const account = url.pathname === '/account';
+  byId('account-page').hidden = !account;
+  byId('admin-page').hidden = account || user.role !== 'admin';
+  if (account) {
+    hideManagement();
+    return showAccount(user, url);
+  }
+  if (user.role === 'admin') return showAdmin(url);
+}
+
+window.addEventListener('workspace-wallet-change', () => invalidateAccount('account-wallet'));
+window.addEventListener('beforeunload', event => {
+  if ([...cachedTabs.values()].some(entry => entry.panel.dataset.dirty === 'true')) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
 
 async function loadOwnWallet(user) {
   const [points, packages, orders] = await Promise.all([
@@ -1377,89 +1552,3 @@ async function loadOwnWallet(user) {
     }));
   }
 }
-
-async function start() {
-  const { user } = await api('/api/account/session');
-  if (location.pathname === '/login') {
-    byId('login-page').hidden = false;
-    const login = byId('login-form');
-    login.onsubmit = async event => {
-      event.preventDefault();
-      const button = login.querySelector('button');
-      if (button.disabled) return;
-      button.disabled = true;
-      const inputs = new FormData(login);
-      try {
-        await request('/api/account/login', { username: inputs.get('username').trim(), password: inputs.get('password') });
-        location.replace('/');
-      } catch (error) {
-        message(byId('login-message'), error.message, true);
-        button.disabled = false;
-      }
-    };
-    return;
-  }
-  if (!user) {
-    location.replace('/login');
-    return;
-  }
-  superAdmin = Boolean(user.is_super_admin);
-  actor = user;
-  byId('console-layout').classList.add('has-sidebar');
-  byId('console-sidebar').hidden = false;
-  byId('login-brand').hidden = true;
-  byId('workspace-topbar').hidden = false;
-  byId('workspace-user').textContent = user.username;
-  const navToggle = byId('workspace-nav-toggle');
-  navToggle.onclick = () => {
-    const open = byId('console-layout').classList.toggle('nav-open');
-    navToggle.setAttribute('aria-expanded', String(open));
-  };
-  mountManagementNavigation(byId('console-managed-nav'), user);
-  byId('logout').onclick = async () => {
-    await request('/api/account/logout', {});
-    location.replace('/login');
-  };
-  if (Object.hasOwn(adminPages, location.pathname)) {
-    const [defaultTab, title] = adminPages[location.pathname];
-    const settingsPage = defaultTab === 'overview';
-    document.title = title + ' · 金颜';
-    byId('admin-title').textContent = title;
-    byId('admin-page').hidden = false;
-    byId('admin-nav').hidden = !settingsPage;
-    for (const button of document.querySelectorAll('[data-tab]')) {
-      button.onclick = () => {
-        location.hash = button.dataset.tab;
-      };
-    }
-    const currentTab = () => {
-      const key = location.hash.slice(1);
-      const available = ['overview', 'settings', 'jobs', 'templates', 'assets'];
-      if (location.pathname === '/admin') {
-        if (key === 'community') return showTab('announcements');
-        if (Object.hasOwn(tabs, key)) return showTab(key);
-      }
-      return showTab(settingsPage && available.includes(key) ? key : defaultTab);
-    };
-    addEventListener('hashchange', currentTab);
-    await currentTab();
-  } else {
-    byId('workspace-location').textContent = '账户与安全';
-    await loadAccount(user);
-  }
-}
-start().catch(error => {
-  if (location.pathname === '/login') {
-    byId('login-page').hidden = false;
-    message(byId('login-message'), error.message, true);
-  } else {
-    byId('admin-page').hidden = false;
-    message(adminMessage, error.message, true);
-  }
-});
-window.addEventListener('beforeunload', event => {
-  if (activeTab === 'settings' && settingsDirty) {
-    event.preventDefault();
-    event.returnValue = '';
-  }
-});

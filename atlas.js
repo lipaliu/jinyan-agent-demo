@@ -337,16 +337,26 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
     full.removeAttribute('src');
   }
 
+  const savedFilters = new Map();
+  let pendingKind;
+
   async function open(requested, reset = false) {
     const next = Object.hasOwn(kinds, requested) ? requested : 'pose';
-    if (kind === next && model && !reset) return;
+    if (kind === next && (model || pendingKind === next) && !reset) return;
+    if (model) {
+      savedFilters.set(kind, {
+        page, query: search.value, flat: flat.checked,
+        values: Object.fromEntries([...filters.querySelectorAll('select')].map(select => [select.name, select.value])),
+      });
+    }
     closePreview();
     const request = ++loadId;
-    kind = next;
+    const selection = savedFilters.get(next);
+    pendingKind = kind = next;
     model = null;
-    page = 0;
-    search.value = '';
-    flat.checked = false;
+    page = selection?.page || 0;
+    search.value = selection?.query || '';
+    flat.checked = Boolean(selection?.flat);
     parts.FlatOption.hidden = kind !== 'pose';
     grid.dataset.kind = kind;
     filters.replaceChildren();
@@ -371,6 +381,8 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
         select.name = key;
         select.add(new Option('全部', ''));
         for (const [value, title] of names) select.add(new Option(title, value));
+        const previous = selection?.values[key];
+        if (previous && names.some(([value]) => value === previous)) select.value = previous;
         control.append(select);
         return control;
       }));
@@ -379,6 +391,8 @@ export function mountAtlas(root, onUse, { pageSize = 48, poseSelection } = {}) {
       if (request !== loadId) return;
       status.textContent = '暂时无法连接 RuiC-PoseAtlas。可先回到复刻页面上传自己的参考图。';
       parts.Retry.hidden = false;
+    } finally {
+      if (request === loadId) pendingKind = null;
     }
   }
 

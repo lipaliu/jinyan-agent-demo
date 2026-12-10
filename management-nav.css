@@ -25,7 +25,7 @@
 .management-links a:hover, .management-account:hover {
   background: #f1ecf5;
 }
-.management-links a[aria-current='page'], .management-account[aria-current='page'] {
+.management-links a[aria-current], .management-account[aria-current] {
   background: #eae3f1;
   color: #4c355e;
   font-weight: 650;
@@ -85,7 +85,62 @@
 }
 @media (max-width: 960px) {
   .management-dock { padding-top: 8px; }
-  .management-links { display: flex; flex-wrap: wrap; margin: 0 0 6px; }
+  .management-links { margin: 0 0 6px; }
   .management-links a { min-height: 34px; }
   .management-account { padding-top: 6px; }
+}
+
+.sidebar .management-links .nav-label { margin: 2px 0 5px; }
+.sidebar .nav .asset-navigation, .sidebar .management-subnav {
+  display: grid;
+  gap: 2px;
+  margin: 3px 10px 5px 19px;
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid #ffffff2a;
+}
+.sidebar .nav .asset-navigation a, .sidebar .management-subnav a {
+  min-height: 31px;
+  padding: 5px 8px;
+}
+.sidebar .nav .asset-navigation a[aria-current], .sidebar .management-subnav a[aria-current] {
+  color: #fff;
+  background: #ffffff18;
+}
+.sidebar .nav a, .sidebar .management-links a {
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.management-account-menu { border-top: 1px solid #ffffff24; }
+.management-account-menu .management-account { cursor: pointer; border-top: 0; list-style: none; }
+.management-account-menu .management-account::-webkit-details-marker { display: none; }
+.management-account-menu .management-account::after { content: '›'; margin-inline-start: auto; }
+.management-account-menu[open] .management-account::after { transform: rotate(-90deg); }
+.management-account-links { display: grid; gap: 2px; margin: 5px 0; padding: 5px; background: #302541; border-radius: 9px; }
+.management-account-links :is(a, button) {
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #ede7f8;
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+.management-account-links :is(a, button):hover { background: #ffffff15; color: white; }
+.management-account-links small { color: #f1c7ca; }
+.sidebar-backdrop { display: none; }
+@media (max-width: 960px) {
+  .creative-nav-open .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 52px 0 0;
+    z-index: 34;
+    background: #17122566;
+    border: 0;
+    border-radius: 0;
+  }
+  .creative-nav-open .sidebar.workspace-sidebar { height: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar .nav a, .sidebar .management-links a { transition: none; }
 }

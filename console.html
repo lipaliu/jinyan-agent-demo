@@ -3,37 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>金颜 Agent</title>
+  <title>登录 · 金颜</title>
   <link rel="stylesheet" href="/console.css">
-  <link rel="stylesheet" href="/management-nav.css">
 </head>
-<body>
-  <div id="console-layout" class="console-layout">
-    <aside id="console-sidebar" class="console-sidebar workspace-sidebar" aria-label="工作台导航" hidden>
-      <div>
-        <a class="brand" href="/">金颜 <span>Agent</span></a>
-        <nav class="console-workspace-links" aria-label="工作空间">
-          <a href="/">爆款复刻</a>
-          <a href="/trending">爆款库</a>
-          <a href="/atlas">参考图库</a>
-          <a href="/history">任务记录</a>
-          <a href="/people">我的人物</a>
-          <a href="/scenes">场景库</a>
-        </nav>
-      </div>
-      <div id="console-managed-nav" class="management-dock"></div>
-    </aside>
-    <div class="console-main">
-  <header id="login-brand" class="top"><a class="brand" href="/">金颜 <span>Agent</span></a></header>
-  <header id="workspace-topbar" class="workspace-topbar" hidden>
-    <div class="workspace-location">
-      <button id="workspace-nav-toggle" type="button" aria-expanded="false" aria-controls="console-sidebar">菜单</button>
-      <a href="/">工作台</a><span aria-hidden="true">/</span><strong id="workspace-location"></strong>
-    </div>
-    <a id="workspace-user" class="user-chip" href="/account"></a>
-  </header>
-  <main>
-    <section id="login-page" class="login card" hidden>
+<body class="login-shell">
+  <header class="top"><a class="login-brand" href="/">金颜 <span>Agent</span></a></header>
+  <main class="login-main">
+    <section id="login-page" class="login card">
       <h1>登录金颜</h1>
       <p>使用管理员分配的账号进入创作工作台。</p>
       <form id="login-form" class="fields">
@@ -43,71 +19,7 @@
       </form>
       <p id="login-message" class="message" role="status"></p>
     </section>
-    <section id="account-page" hidden>
-      <h1>我的账号</h1>
-      <p id="account-name"></p>
-      <button type="button" id="logout">退出登录</button>
-      <nav class="tabs account-tabs" aria-label="账号分区">
-        <a href="#account-safety">账户安全</a>
-        <a href="#account-wallet">积分与订单</a>
-        <a href="#account-feedback">反馈记录</a>
-        <a href="#account-notices">公告</a>
-      </nav>
-      <div class="account-panels">
-        <section class="card" id="account-safety" data-account-panel>
-          <h2>账户安全</h2>
-          <form id="password-form" class="fields">
-            <label>当前密码<input type="password" name="previous" autocomplete="current-password" maxlength="128" required></label>
-            <label>新密码<input type="password" name="replacement" autocomplete="new-password" minlength="10" maxlength="128" required></label>
-            <button class="primary">修改密码</button>
-            <p class="message" role="status"></p>
-          </form>
-        </section>
-        <section class="card" id="account-wallet" data-account-panel hidden>
-          <h2>我的积分</h2>
-          <p id="account-credit-balance"></p>
-          <div id="account-credit-records"></div>
-          <h2>积分套餐</h2>
-          <div id="account-packages"></div>
-          <p id="account-purchase-message" class="message" role="status"></p>
-          <h2>我的积分订单</h2>
-          <div id="account-orders"></div>
-        </section>
-        <section class="card" id="account-feedback" data-account-panel hidden>
-          <h2>反馈</h2>
-          <form id="feedback-form" class="fields">
-            <label>问题描述<textarea name="message" rows="4" maxlength="2000" required></textarea></label>
-            <label>我的任务编号（选填）<input name="job_id" maxlength="32"></label>
-            <label>错误提示中的请求编号（选填）<input name="request_id" maxlength="32"></label>
-            <button class="primary">提交反馈</button>
-            <p class="message" role="status"></p>
-          </form>
-          <div id="my-feedback"></div>
-        </section>
-        <section class="card" id="account-notices" data-account-panel hidden>
-          <h2>公告</h2>
-          <div id="notices"></div>
-        </section>
-      </div>
-    </section>
-    <section id="admin-page" hidden>
-      <div class="page-heading">
-        <h1 id="admin-title">后台配置</h1>
-        <p id="admin-subtitle"></p>
-      </div>
-      <nav id="admin-nav" class="tabs" aria-label="管理分区">
-        <button type="button" data-tab="overview">运行总览</button>
-        <button type="button" data-tab="settings">生成配置</button>
-        <button type="button" data-tab="jobs">全部任务</button>
-        <button type="button" data-tab="templates">复刻模板</button>
-        <button type="button" data-tab="assets">素材管理</button>
-      </nav>
-      <p id="admin-message" class="message" role="status"></p>
-      <div id="admin-content"></div>
-    </section>
   </main>
-    </div>
-  </div>
-  <script type="module" src="/console.js"></script>
+  <script type="module" src="/login.js"></script>
 </body>
 </html>

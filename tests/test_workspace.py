@@ -358,14 +358,22 @@ class WorkspaceTests(unittest.TestCase):
             "username": "creator-one", "password": "Offline-Replacement!",
         }).status_code, 200)
 
-    def test_sidebar_destinations_are_independent_and_admin_only(self):
+    def test_sidebar_destinations_share_one_shell_and_keep_admin_access_checks(self):
+        with self.admin.get("/") as response:
+            shell = response.data
+        self.assertTrue(b'id="creative-sidebar"' in shell and b'id="management-view"' in shell)
         for section in ("settings", "billing", "logs", "users", "announcements", "feedback"):
             route = "/admin/" + section
             with self.admin.get(route) as response:
                 self.assertEqual(response.status_code, 200, route)
-                self.assertIn(b"console-managed-nav", response.data)
+                self.assertTrue(response.data == shell, route + " did not return the workbench shell")
             self.assertEqual(self.creator.get(route).status_code, 403, route)
-            self.assertEqual(self.app.test_client().get(route).location, "/login", route)
+            with self.app.test_client().get(route) as response:
+                self.assertEqual(response.location, "/login", route)
+        with self.creator.get("/account") as response:
+            self.assertTrue(response.data == shell)
+        with self.app.test_client().get("/login") as response:
+            self.assertTrue(b'id="login-form"' in response.data and b'id="creative-sidebar"' not in response.data)
         self.assertEqual(self.creator.get("/api/admin/billing").status_code, 403)
 
     def test_points_and_provider_cost_evidence_are_separate_and_idempotent(self):

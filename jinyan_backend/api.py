@@ -40,7 +40,7 @@ from .worker import view_job, view_job_for
 
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
-    "console.css", "console.js", "admin-ui.js", "admin-directory.js", "management-nav.js", "management-nav.css",
+    "console.css", "console.js", "login.js", "admin-ui.js", "admin-directory.js", "management-nav.js", "management-nav.css",
     "white-model.js", "scene-library.js", "draft.js", "submission-recovery.js", "media-history.js",
     "pose-sketch.js", "lazy-mannequin.js", "creation-state.js",
 }
@@ -359,7 +359,8 @@ def create_app(worker, *, worker_alive=None, worker_status=None, refresh_connect
                 return redirect("/login")
             if filename in ADMIN_VIEWS and user["role"] != "admin":
                 abort(403)
-            response = send_from_directory(static_dir, "console.html", max_age=0)
+            document = "console.html" if filename == "login" else "index.html"
+            response = send_from_directory(static_dir, document, max_age=0)
             response.headers["Cache-Control"] = "no-store"
             return response
         if accounts and (filename == "index.html" or filename in VIEWS) and not store.control.session(request.cookies.get(COOKIE)):

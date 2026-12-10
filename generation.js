@@ -29,6 +29,15 @@ export async function api(path, options) {
   return data;
 }
 
+let sessionRequest;
+export function workspaceSession() {
+  sessionRequest ||= api('/api/account/session').catch(error => {
+    sessionRequest = null;
+    throw error;
+  });
+  return sessionRequest;
+}
+
 export async function recoverSubmission(payload) {
   try {
     return await api('/api/jobs/receipts/' + encodeURIComponent(payload.request_id));
@@ -909,6 +918,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady, editOri
       savePending(null);
       readPending();
       report('任务已建单 · ' + job.id);
+      window.dispatchEvent(new Event('workspace-wallet-change'));
       recentJobLink.href = '/history?job=' + encodeURIComponent(job.id);
       recentJobLink.hidden = false;
       void refreshQuote();
@@ -1049,21 +1059,26 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady, editOri
     clearTimeout(searchTimer);
     searchTimer = setTimeout(filterHistory, 200);
   });
-  window.addEventListener('workspace-view', (event) => {
+  let openedHistory = false;
+  let historyTarget = '';
+  window.addEventListener('workspace-config-change', () => void loadConfig());
+  window.addEventListener('workspace-view', event => {
     if (event.detail === '/history') {
-      if (new URLSearchParams(location.search).has('job')) {
+      const requested = new URLSearchParams(location.search).get('job') || '';
+      if (requested && requested !== historyTarget) {
         focusedJob = null;
         historyFilter.value = '';
         historySearch.value = '';
         resetHistory();
-      } else refreshHistory();
+      } else if (!openedHistory) void refreshHistory();
+      historyTarget = requested;
+      openedHistory = true;
     } else {
-      focusedJob = null;
       for (const video of strip.querySelectorAll('video')) video.pause();
     }
   });
   updateButton();
-  api('/api/account/session').then(async session => {
+  workspaceSession().then(async session => {
     if (session.enabled && !session.user) {
       location.replace('/login');
       return;
