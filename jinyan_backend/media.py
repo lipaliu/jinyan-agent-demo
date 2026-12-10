@@ -19,7 +19,8 @@ RESULT_LIMIT = 512 * MIB
 IMAGE_TYPES = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
 VIDEO_CODECS = {"h264", "hevc"}
 PRIVATE_TOS_ENDPOINT = "tos-cn-beijing.ivolces.com"
-TOS_ENDPOINT = "tos-cn-beijing.volces.com"
+DEFAULT_TOS_REGION = "cn-beijing"
+TOS_REGIONS = {DEFAULT_TOS_REGION, "cn-shanghai"}
 
 
 class MediaError(ValueError):
@@ -147,16 +148,21 @@ class TosStorage:
             return None
         return cls.configure(
             bucket, access, secret, token=os.getenv("JINYAN_TOS_TOKEN") or None,
-            internal=os.getenv("JINYAN_TOS_INTERNAL") == "1"
+            region=os.getenv("JINYAN_TOS_REGION", DEFAULT_TOS_REGION).strip(),
+            internal=os.getenv("JINYAN_TOS_INTERNAL") == "1",
         )
 
     @classmethod
-    def configure(cls, bucket, access, secret, *, token=None, internal=False):
+    def configure(cls, bucket, access, secret, *, token=None, region=DEFAULT_TOS_REGION, internal=False):
         import tos
 
+        if region not in TOS_REGIONS:
+            raise MediaError("TOS 地域请选择华北 2（北京）或华东 2（上海）。")
+        if internal and region != DEFAULT_TOS_REGION:
+            raise MediaError("方舟的 TOS 内网签名只支持华北 2（北京），上海桶请使用公网签名。")
         options = dict(security_token=token, max_retry_count=1, connection_time=6, socket_timeout=20)
-        client = tos.TosClientV2(access, secret, TOS_ENDPOINT, "cn-beijing", **options)
-        signer = tos.TosClientV2(access, secret, PRIVATE_TOS_ENDPOINT, "cn-beijing", **options) if internal else client
+        client = tos.TosClientV2(access, secret, f"tos-{region}.volces.com", region, **options)
+        signer = tos.TosClientV2(access, secret, PRIVATE_TOS_ENDPOINT, region, **options) if internal else client
         return cls(client, signer, bucket)
 
     def check_bucket(self):
@@ -167,11 +173,11 @@ class TosStorage:
         except tos.exceptions.TosServerError as error:
             messages = {
                 403: "TOS 拒绝访问。请核对 AK/SK 和私有桶的 HeadBucket 权限。",
-                404: "未找到北京区 TOS 桶，请核对桶名和地域。",
+                404: "未找到 TOS 桶，请核对桶名和地域。",
             }
             raise MediaError(messages.get(error.status_code, f"TOS 校验失败（HTTP {error.status_code}）。")) from None
         except tos.exceptions.TosError:
-            raise MediaError("无法连接北京区 TOS，请稍后重试。") from None
+            raise MediaError("无法连接 TOS，请核对桶的地域并稍后重试。") from None
 
     def stage(self, path, mime):
         import tos

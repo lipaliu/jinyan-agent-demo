@@ -308,7 +308,11 @@
           <summary><span>本地视频上传</span><span class="summary-state" id="tosState">尚未配置 TOS</span></summary>
           <div class="details-body">
             <form class="tos-form" id="tosForm" autocomplete="off">
-              <label>北京区私有桶名<input class="input" id="tosBucket" maxlength="63" required /></label>
+              <label>私有桶名<input class="input" id="tosBucket" maxlength="63" required /></label>
+              <label>桶的地域<select class="select" id="tosRegion">
+                <option value="cn-beijing">华北 2（北京）</option>
+                <option value="cn-shanghai">华东 2（上海）</option>
+              </select></label>
               <label>Access Key ID<input class="input" id="tosAccess" type="password" maxlength="256" required /></label>
               <label>Secret Access Key<input class="input" id="tosSecret" type="password" maxlength="256" required /></label>
               <label>会话 Token（临时凭证时填写）<input class="input" id="tosToken" type="password" maxlength="8192" /></label>

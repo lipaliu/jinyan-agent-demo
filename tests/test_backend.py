@@ -12,7 +12,7 @@ import requests
 from PIL import Image
 
 from jinyan_backend.api import create_app
-from jinyan_backend.media import MIB
+from jinyan_backend.media import MIB, MediaError, TosStorage
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
 from jinyan_backend.worker import Worker
@@ -136,9 +136,44 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(response.json["local_video_ready"])
             for name in ("access", "secret", "token"):
                 self.assertNotIn(payload[name], response.get_data(as_text=True))
-            setup.assert_called_with(payload["bucket"], payload["access"], payload["secret"], token=payload["token"])
+            setup.assert_called_with(
+                payload["bucket"], payload["access"], payload["secret"], token=payload["token"], region="cn-beijing",
+            )
             self.assertEqual(self.client.post(endpoint, json=payload).status_code, 409)
             self.assertEqual(setup.call_count, 2)
+
+    def test_shanghai_bucket_uses_the_public_endpoint_and_reference_prefix(self):
+        with patch("tos.TosClientV2") as create_client:
+            storage = TosStorage.configure("existing-bucket", "dummy-access", "dummy-secret", region="cn-shanghai")
+            self.assertEqual(create_client.call_args.args[2:], ("tos-cn-shanghai.volces.com", "cn-shanghai"))
+            self.assertEqual(create_client.call_count, 1)
+            self.assertIs(storage.client, storage.signer)
+            clip = Path(self.temp.name) / "smoke.mp4"
+            clip.write_bytes(self.clip)
+            storage.check_bucket()
+            storage.stage(clip, "video/mp4")
+            storage.client.head_bucket.assert_called_once_with("existing-bucket")
+            self.assertEqual(storage.client.put_object.call_args.args[:2],
+                             ("existing-bucket", "jinyan/references/smoke.mp4"))
+            self.assertEqual(storage.signer.pre_signed_url.call_args.args[1:],
+                             ("existing-bucket", "jinyan/references/smoke.mp4"))
+            with self.assertRaisesRegex(MediaError, "公网签名"):
+                TosStorage.configure("existing-bucket", "dummy-access", "dummy-secret", region="cn-shanghai", internal=True)
+
+    def test_storage_form_passes_the_selected_region(self):
+        result = self.client.post("/api/config/tos", json={
+            "bucket": "existing-bucket", "access": "dummy-access", "secret": "dummy-secret", "region": "cn-wrong",
+        })
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("TOS 地域", result.json["error"])
+        self.assertFalse(self.client.get("/api/config").json["local_video_ready"])
+        with patch("tos.TosClientV2") as create_client:
+            result = self.client.post("/api/config/tos", json={
+                "bucket": "existing-bucket", "access": "dummy-access", "secret": "dummy-secret", "region": "cn-shanghai",
+            })
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertTrue(result.json["local_video_ready"])
+            self.assertEqual(create_client.call_args.args[2:], ("tos-cn-shanghai.volces.com", "cn-shanghai"))
 
     def test_history_cursor_avoids_duplicates_when_new_job_arrives(self):
         for index in range(53):

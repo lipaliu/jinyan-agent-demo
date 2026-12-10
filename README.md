@@ -43,7 +43,8 @@ python -m jinyan_backend --check-key --prompt-key
 - 在「姿势参考」选择「静态参考 / 起始姿」，可从 [RuiC-PoseAtlas](https://hruiccc.github.io/RuiC-PoseAtlas/?lang=zh) 选择姿势和视角。姿势图引导开场体态，参考视频提供后续动作节奏和运镜。 [原作者使用规则](https://ai-pose-gallery.pages.dev/)
 - 图鉴虚构人像从原站按编号引用，提交后由方舟审核。真人素材使用现有的授权 ID 入口。 [人像原站](https://ai-portrait-gallery.pages.dev/) · [方舟肖像指南](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
 - 使用真人形象先在方舟完成授权，并填入相应的素材 ID。素材权限取决于方舟项目和授权配置。 [素材授权说明](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
-- 本地视频上传还需要华北 2（北京）私有 TOS 桶。可在工作台「本地视频上传」填写桶名、AK、SK 和可选 STS Token，在本机验证桶访问，凭据只存进程内存。服务进程也可读取 JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。浏览器配置需要 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的签名链接读入视频。可在 TOS 上为该前缀设置对象生命周期；在国内北京区且已验证方舟能访问内网桶时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
+- 本地视频上传可复用华北 2（北京）或华东 2（上海）的私有 TOS 桶。在工作台「本地视频上传」填写地域、桶名、AK、SK 和可选 STS Token。表单凭据只存进程内存。服务进程也可读取 JINYAN_TOS_REGION、JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。未指定地域时默认北京。
+- 配置验证需要桶级 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的预签名链接读取视频。上海桶使用公网签名。使用北京桶且已验证方舟能访问内网端点时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
 
 ## 任务和数据
 

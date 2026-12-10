@@ -10,7 +10,7 @@ from uuid import UUID
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from .media import MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
+from .media import DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
 from .seedance import MODELS, TASK_ID, ArkError, public_https
 from .store import JOB_GROUPS, RequestConflict
 from .worker import view_job
@@ -218,6 +218,7 @@ def create_app(worker, *, worker_alive=None):
         if not isinstance(payload, dict):
             abort(400, "请填写 TOS 桶名和访问凭据。")
         bucket = read_text(payload.get("bucket", ""), 63, "桶名", required=True)
+        region = read_text(payload.get("region", DEFAULT_TOS_REGION), 32, "TOS 地域", required=True)
         access = read_text(payload.get("access", ""), 256, "Access Key ID", required=True)
         secret = read_text(payload.get("secret", ""), 256, "Secret Access Key", required=True)
         token = read_text(payload.get("token", ""), 8192, "会话 Token")
@@ -226,7 +227,7 @@ def create_app(worker, *, worker_alive=None):
         with credential_lock:
             if worker.storage is not None:
                 abort(409, "此进程已配置 TOS。如需更换，请重启金颜后端。")
-            storage = TosStorage.configure(bucket, access, secret, token=token or None)
+            storage = TosStorage.configure(bucket, access, secret, token=token or None, region=region)
             storage.check_bucket()
             worker.storage = storage
         return config()
