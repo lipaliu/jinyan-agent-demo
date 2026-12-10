@@ -5,7 +5,8 @@ import os
 import threading
 
 from .links import LinkError, ShareResolver
-from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
+from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space
+from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
 from .store import JOB_GROUPS, SUBMISSION_UNKNOWN
 
@@ -32,6 +33,9 @@ STATUS_EXPLAINED = {
 def view_job(job):
     spec = json.loads(job["spec"])
     progress, label = STATUS_EXPLAINED[job["state"]]
+    white_model = spec["model"] == WHITE_MODEL
+    if white_model:
+        label = label.replace("方舟", "RunningHub").replace("正在生成", "正在转换白模")
     video = f"/api/jobs/{job['id']}/video" if job["state"] == "succeeded" else None
     return {
         "id": job["id"], "task_id": job["task_id"], "model": spec["model"],
@@ -39,16 +43,18 @@ def view_job(job):
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
         "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
         "download_url": video + "?download=1" if video else None,
+        "white_model": white_model,
         "created_at": job["created_at"], "updated_at": job["updated_at"],
     }
 
 
 class Worker:
-    def __init__(self, store, ark, storage, *, poll_seconds=5):
+    def __init__(self, store, ark, storage, *, poll_seconds=5, runninghub=None):
         self.store = store
         self.ark = ark
         self.storage = storage
         self.poll_seconds = poll_seconds
+        self.runninghub = runninghub if runninghub is not None else RunningHub(os.getenv("JINYAN_RUNNINGHUB_API_KEY", "").strip())
         self.share_resolver = ShareResolver(os.getenv("JINYAN_TIKHUB_API_KEY", "").strip())
 
     def recover(self):
@@ -63,6 +69,11 @@ class Worker:
                 references[role] = reference["url"]
             elif "share_url" in reference:
                 references[role] = self.share_resolver(reference["share_url"])
+            elif "white_job_id" in reference:
+                path = self.store.output(reference["white_job_id"])
+                if not path.is_file():
+                    raise MediaError("白模视频已丢失，请重新选择。")
+                references[role] = self.storage.stage(path, "video/mp4")
             else:
                 item = self.store.asset(reference["upload_id"])
                 if not item:
@@ -80,7 +91,7 @@ class Worker:
             if self.store.transition(job["id"], "queued", "preparing"):
                 raise MediaError("该任务使用了旧版图鉴人像图片，请用人物描述或填写方舟人像素材 ID 后重新创建。")
             return
-        if self.storage is None and "upload_id" in spec["references"]["video"]:
+        if self.storage is None and (spec["references"]["video"].keys() & {"upload_id", "white_job_id"}):
             self.store.transition(job["id"], "queued", "queued", error="等待配置私有 TOS 后继续。", delay=30)
             return
         if not self.store.transition(job["id"], "queued", "preparing"):
@@ -91,8 +102,40 @@ class Worker:
         receipt = self.ark.create(payload)
         self.store.update(job["id"], "provider_queued", task_id=receipt, delay=self.poll_seconds)
 
-    def poll(self, job):
-        raw = self.ark.query(job["task_id"])
+    def submit_white_model(self, job, spec):
+        ident = job["id"]
+        if not self.store.transition(ident, "queued", "preparing"):
+            return
+        reserve_space(self.store.root, RESULT_LIMIT)
+        source = spec["references"]["video"]
+        temporary = None
+        try:
+            if "upload_id" in source:
+                item = self.store.asset(source["upload_id"])
+                if not item or item["kind"] != "video":
+                    raise MediaError("参考视频已丢失，请重新上传。")
+                path = self.store.uploads / item["filename"]
+                mime = item["mime"]
+            else:
+                url = self.share_resolver(source["share_url"]) if "share_url" in source else source["url"]
+                reserve_space(self.store.root, RESULT_LIMIT + VIDEO_LIMIT)
+                temporary = self.store.output(ident).with_suffix(".source.part")
+                mime = self.runninghub.fetch_source(url, temporary)
+                path = temporary
+                model_video_constraints(probe_video(path), "seedance-2.5")
+            if not path.is_file():
+                raise MediaError("参考视频文件不存在，请重新上传。")
+            filename = self.runninghub.upload_video(path, mime)
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+        self.store.update(ident, "submitting")
+        receipt = self.runninghub.create(filename)
+        self.store.update(ident, "provider_queued", task_id=receipt, delay=self.poll_seconds)
+
+    def poll(self, job, provider):
+        raw = provider.query(job["task_id"])
+        name = "RunningHub" if provider is self.runninghub else "方舟"
         state = raw.get("status")
         key = job["id"]
         if state in ("queued", "running"):
@@ -102,31 +145,31 @@ class Worker:
         elif state == "failed":
             details = raw.get("error")
             code = details.get("code") if isinstance(details, dict) else None
-            message = "方舟返回生成失败，请在控制台按任务单号查看详情。"
+            message = f"{name} 返回任务失败，请在控制台按任务单号查看详情。"
             if is_portrait_error(code):
                 message = "参考素材未通过方舟隐私审核。" + PORTRAIT_ASSET_HINT
             self.store.update(key, "failed", error=message)
         elif state in ("cancelled", "canceled", "expired"):
             self.store.update(key, "cancelled" if state in ("cancelled", "canceled") else "expired")
         else:
-            raise ArkError("方舟返回未知任务状态，等待再次查询。", retryable=True)
+            raise ArkError(f"{name} 返回未知任务状态，等待再次查询。", retryable=True)
 
-    def archive(self, job):
+    def archive(self, job, provider):
         result = self.store.output(job["id"])
         if not result.is_file():
             reserve_space(self.store.root, RESULT_LIMIT)
-            response = self.ark.query(job["task_id"])
+            response = provider.query(job["task_id"])
             content = response.get("content")
             url = content.get("video_url") if isinstance(content, dict) else None
             if not url:
-                raise ArkError("方舟暂未返回可归档的成片地址。", retryable=True)
+                raise ArkError("供应商暂未返回可归档的 MP4 地址。", retryable=True)
             temporary = result.with_suffix(".part")
             try:
-                self.ark.download(url, temporary)
                 try:
+                    provider.download(url, temporary)
                     probe_video(temporary)
                 except MediaError as error:
-                    raise ArkError(f"方舟成片无法通过视频校验。{error}", retryable=True) from None
+                    raise ArkError(f"成片无法通过视频校验。{error}", retryable=True) from None
                 temporary.replace(result)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -142,20 +185,28 @@ class Worker:
             result = "failed"
         self.store.update(job["id"], result, error=message)
 
-    def tick(self):
-        if not self.ark.ready:
+    def tick(self, channel=None):
+        seedance_ready = self.ark.ready and channel != WHITE_MODEL
+        white_model_ready = self.runninghub.ready and channel != "seedance"
+        if not (seedance_ready or white_model_ready):
             return False
-        job = self.store.next_job()
+        job = self.store.next_job(seedance_ready=seedance_ready, white_model_ready=white_model_ready, white_model=WHITE_MODEL)
         if not job:
             return False
         state = job["state"]
+        spec = json.loads(job["spec"])
+        white_model = spec["model"] == WHITE_MODEL
+        provider = self.runninghub if white_model else self.ark
         try:
             if state == "queued":
-                self.submit(job)
+                if white_model:
+                    self.submit_white_model(job, spec)
+                else:
+                    self.submit(job)
             elif state == "downloading":
-                self.archive(job)
+                self.archive(job, provider)
             else:
-                self.poll(job)
+                self.poll(job, provider)
         except ArkError as error:
             if error.uncertain:
                 self.store.update(job["id"], "submit_unknown", error=SUBMISSION_UNKNOWN)
@@ -179,10 +230,10 @@ class Worker:
                 self.report_failure(job, "本地处理发生异常，请核对存储和任务记录。")
         return True
 
-    def run(self, stop: threading.Event):
+    def run(self, stop: threading.Event, *, channel=None):
         while not stop.is_set():
             try:
-                worked = self.tick()
+                worked = self.tick(channel)
             except Exception as error:
                 LOG.error("Worker error: %s", type(error).__name__)
                 stop.wait(5)

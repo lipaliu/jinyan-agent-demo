@@ -22,7 +22,7 @@ export async function api(path, options) {
   return data;
 }
 
-async function upload(file, kind) {
+export async function upload(file, kind) {
   const data = new FormData();
   data.append('kind', kind);
   data.append('file', file);
@@ -63,7 +63,8 @@ function jobElement(job, onAction) {
   const header = el('div', 'run-heading');
   header.append(
     el('strong', '', job.title),
-    el('span', 'field-hint', job.model.replace('seedance-', 'Seedance ') + ' · ' + job.duration + ' 秒'),
+    el('span', 'field-hint', [job.white_model ? 'RunningHub 白模' : job.model.replace('seedance-', 'Seedance '),
+      job.duration == null ? '' : job.duration + ' 秒'].filter(Boolean).join(' · ')),
     el('span', 'job-status status-' + job.group, job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
   );
   item.append(header);
@@ -79,7 +80,7 @@ function jobElement(job, onAction) {
   const stamp = new Date(job.created_at * 1000).toLocaleString('zh-CN', { hour12: false });
   taskInfo.append(el('time', 'field-hint', stamp));
   const taskId = job.task_id || job.id;
-  taskInfo.append(el('small', 'field-hint', (job.task_id ? '方舟单号 ' : '本地单号 ') + taskId));
+  taskInfo.append(el('small', 'field-hint', (job.task_id ? (job.white_model ? 'RunningHub 单号 ' : '方舟单号 ') : '本地单号 ') + taskId));
   const copy = el('button', 'link-btn', '复制单号');
   copy.type = 'button';
   copy.addEventListener('click', async () => {
@@ -97,7 +98,7 @@ function jobElement(job, onAction) {
     queued: ['cancel', '取消未提交任务'],
     query_failed: ['resume', '恢复查询'],
     archive_failed: ['resume', '重新归档'],
-    submit_unknown: ['reconcile', '关联方舟单号'],
+    submit_unknown: job.white_model ? null : ['reconcile', '关联方舟单号'],
   }[job.state];
   if (action) {
     const form = el('form', 'run-actions');
@@ -142,6 +143,12 @@ function jobElement(job, onAction) {
     const link = el('a', 'link-btn', '下载 MP4');
     link.href = job.download_url;
     actions.append(preview, link);
+    if (job.white_model) {
+      const use = el('button', 'btn-secondary', '用作参考视频');
+      use.type = 'button';
+      use.addEventListener('click', () => window.dispatchEvent(new CustomEvent('white-model-reference', { detail: job })));
+      actions.append(use);
+    }
     item.append(actions);
   }
   return item;
@@ -309,7 +316,7 @@ export function mountGeneration(readForm) {
   async function makeRequest() {
     const { spec, video, garment, scene, sceneId, characterReferences, poseImage, endPoseImage } = readForm();
     if (!video) throw new Error('请先上传参考视频，或应用 HTTPS 文件直链、方舟素材 ID。');
-    if (video.file && !config.local_video_ready) {
+    if ((video.file || video.white_job_id) && !config.local_video_ready) {
       throw new Error('本地视频需要配置私有 TOS。可以先使用 HTTPS 文件直链或方舟素材 ID。');
     }
     if (video.share_url && !config.share_links_ready) {

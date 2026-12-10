@@ -58,6 +58,8 @@ function go(href) {
   openView(target.pathname);
 }
 
+window.addEventListener('white-model-reference', () => go('/'));
+
 function includesQuery(values, query) {
   return values.some((value) => value?.toLowerCase().includes(query));
 }

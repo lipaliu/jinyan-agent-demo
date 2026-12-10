@@ -11,11 +11,12 @@ from uuid import UUID
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-from .links import LinkError, share_address, source
+from .links import MEDIA_HOSTS, LinkError, share_address, source, under
 from .media import (
-    DEFAULT_TOS_REGION, MIB, POSE_FRAMES_LIMIT, VIDEO_LIMIT, TosStorage,
-    encode_pose_video, model_video_constraints, save_upload, uploaded_image_reference,
+    DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, TosStorage,
+    model_video_constraints, probe_video, save_upload, uploaded_image_reference,
 )
+from .runninghub import WHITE_MODEL
 from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
 from .store import JOB_GROUPS, RequestConflict
 from .worker import view_job
@@ -23,6 +24,7 @@ from .worker import view_job
 
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
+    "white-model.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
@@ -57,6 +59,16 @@ def checked_ref(store, ref, role, model):
         url = read_text(ref["share_url"], 1800, "分享链接", required=True)
         source(url)
         return {"share_url": url}
+    if role == "video" and "white_job_id" in ref:
+        job_id = read_text(ref["white_job_id"], 32, "白模任务编号", required=True)
+        job = store.get(job_id) if re.fullmatch(r"[a-f0-9]{32}", job_id) else None
+        if not job or job["state"] != "succeeded" or json.loads(job["spec"])["model"] != WHITE_MODEL:
+            raise ValueError("白模视频尚未完成或已经不可用。")
+        path = store.output(job_id)
+        if not path.is_file():
+            raise ValueError("白模视频文件已经不可用。")
+        model_video_constraints(probe_video(path), model)
+        return {"white_job_id": job_id}
     if "asset_id" in ref:
         asset_id = read_text(ref["asset_id"], 130, "方舟素材 ID", required=True).removeprefix("asset://")
         if not ASSET_ID.fullmatch(asset_id):
@@ -148,7 +160,6 @@ def create_app(worker, *, worker_alive=None):
     )
     store = worker.store
     credential_lock = Lock()
-    pose_export_lock = Lock()
     image_edit_lock = Lock()
     image_model = os.getenv("JINYAN_SEEDREAM_MODEL", "").strip()
 
@@ -206,6 +217,7 @@ def create_app(worker, *, worker_alive=None):
             abort(503, "任务数据库暂不可读。")
         return jsonify(
             status="ready", generation_ready=worker.ark.ready, local_video_ready=worker.storage is not None,
+            white_model_ready=worker.runninghub.ready,
         )
 
     @app.get("/api/config")
@@ -214,6 +226,7 @@ def create_app(worker, *, worker_alive=None):
             provider="火山方舟", models=list(MODELS), generation_ready=worker.ark.ready,
             local_video_ready=worker.storage is not None, share_links_ready=worker.share_resolver.ready,
             image_edit_ready=bool(image_model and worker.ark.ready),
+            white_model_ready=worker.runninghub.ready,
         )
 
     @app.post("/api/images/prepare/<operation>")
@@ -283,18 +296,35 @@ def create_app(worker, *, worker_alive=None):
                 return jsonify(error=str(error)), error.status or 502
         return config()
 
-    @app.post("/api/poses/video")
-    def export_pose_video():
-        request.max_content_length = POSE_FRAMES_LIMIT
-        if request.mimetype != "application/octet-stream":
-            abort(415, "请从白模动作预览导出视频。")
-        if not pose_export_lock.acquire(blocking=False):
-            abort(429, "有白模视频正在导出，请稍后重试。")
+    @app.post("/api/white-model/jobs")
+    def create_white_model_job():
+        request.max_content_length = 16 * 1024
+        body = request.get_json()
+        if not isinstance(body, dict):
+            abort(400, "请选择一段参考视频。")
         try:
-            result = encode_pose_video(store.root, request.get_data(cache=False))
-        finally:
-            pose_export_lock.release()
-        return send_file(result, mimetype="video/mp4", as_attachment=True, download_name="pose-motion.mp4")
+            req_id = str(UUID(body.get("request_id", "")))
+        except (ValueError, AttributeError, TypeError):
+            abort(400, "请求单号格式不正确。")
+        ref = checked_ref(store, body.get("video"), "video", "seedance-2.5")
+        if "asset_id" in ref or "white_job_id" in ref:
+            abort(400, "转白模请上传原始参考视频，或选择支持的分享链接。")
+        if "url" in ref and not under(public_https(ref["url"]).hostname.rstrip("."), MEDIA_HOSTS):
+            abort(400, "请先下载原视频，再上传文件转换白模。")
+        metadata = store.asset(ref["upload_id"])["metadata"] if "upload_id" in ref else None
+        spec = {"model": WHITE_MODEL, "title": read_text(body.get("title", "参考视频 · 白模"), 160, "任务名称", required=True),
+                "duration": round(metadata["duration"], 1) if metadata else None, "references": {"video": ref}}
+        try:
+            job = store.request_receipt(req_id, spec)
+            if job is None:
+                if not worker.runninghub.ready:
+                    abort(503, "管理员尚未配置 RunningHub 白模。")
+                if "share_url" in ref and not worker.share_resolver.ready:
+                    abort(503, "分享链接解析未配置，请上传视频文件转换白模。")
+                job = store.create(req_id, spec)
+        except RequestConflict:
+            abort(409, "该请求单号已用于其他任务。")
+        return jsonify(view_job(job)), 202
 
     @app.post("/api/config/tos")
     def register_tos():
@@ -362,7 +392,7 @@ def create_app(worker, *, worker_alive=None):
             if job is None:
                 if not worker.ark.ready:
                     abort(503, "尚未配置金颜的火山方舟 API Key。")
-                if "upload_id" in spec["references"]["video"] and worker.storage is None:
+                if (spec["references"]["video"].keys() & {"upload_id", "white_job_id"}) and worker.storage is None:
                     abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
                 if "share_url" in spec["references"]["video"] and not worker.share_resolver.ready:
                     abort(503, "分享链接解析未配置，请上传视频或使用 HTTPS 视频文件直链。")
@@ -420,8 +450,10 @@ def create_app(worker, *, worker_alive=None):
     @app.post("/api/jobs/<job_id>/resume")
     def resume(job_id):
         job = job_or_404(job_id)
-        if not worker.ark.ready:
-            abort(503, "请先配置金颜的方舟 Key。")
+        is_white_model = json.loads(job["spec"])["model"] == WHITE_MODEL
+        provider = worker.runninghub if is_white_model else worker.ark
+        if not provider.ready:
+            abort(503, "请先配置 RunningHub。" if is_white_model else "请先配置金颜的方舟 Key。")
         target = {"query_failed": "provider_queued", "archive_failed": "downloading"}.get(job["state"])
         if target is None or not job["task_id"] or not store.transition(job_id, job["state"], target):
             abort(409, "该任务当前无需恢复。")
@@ -430,6 +462,8 @@ def create_app(worker, *, worker_alive=None):
     @app.post("/api/jobs/<job_id>/reconcile")
     def reconcile(job_id):
         job = job_or_404(job_id)
+        if json.loads(job["spec"])["model"] == WHITE_MODEL:
+            abort(409, "请在 RunningHub 控制台核对是否受理，避免重复提交。")
         request.max_content_length = 1024
         payload = request.get_json()
         task_id = payload.get("task_id") if isinstance(payload, dict) else None

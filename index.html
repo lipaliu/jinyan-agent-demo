@@ -80,6 +80,16 @@
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
             </div>
             <p class="field-hint" id="videoImportMessage" role="status" hidden></p>
+            <div class="white-model-controls">
+              <button type="button" class="btn-secondary" id="submitWhiteModel">转白模</button>
+              <a class="link-btn" href="/history" data-route id="whiteModelHistory" hidden>查看白模任务</a>
+              <p class="field-hint" id="whiteModelStatus" role="status" hidden></p>
+              <div id="whiteModelResult" hidden>
+                <video id="whiteModelPreview" class="reference-preview" controls playsinline preload="metadata"></video>
+                <a class="link-btn" id="downloadWhiteModel">下载白模 MP4</a>
+                <button type="button" class="btn-secondary" id="useWhiteModel">用作参考视频</button>
+              </div>
+            </div>
 
             <div class="asset-footer">
               <span>参考类型示例</span>
@@ -275,14 +285,7 @@
                 <div class="dynamic-bar" id="dynamicBar" hidden>
                   <button type="button" class="btn-secondary" id="playPauseBtn">⏸ 暂停</button>
                   <input type="range" id="timelineSlider" aria-label="内置动作预览进度" min="0" max="100" value="0" />
-                  <button type="button" class="btn-secondary" id="exportPoseVideo">导出白模 MP4</button>
                 </div>
-                <div class="pose-export-result" id="poseExportResult" hidden>
-                  <video id="poseExportPreview" class="reference-preview" controls playsinline preload="metadata"></video>
-                  <a class="link-btn" id="poseExportDownload" download="白模动作.mp4">下载 MP4</a>
-                  <button type="button" class="btn-secondary" id="usePoseVideo">替换当前参考视频</button>
-                </div>
-                <p class="field-hint" id="poseExportStatus" role="status" hidden></p>
                 <div class="pose-layout">
                   <canvas id="posePreviewCanvas" width="180" height="230"></canvas>
                   <div>

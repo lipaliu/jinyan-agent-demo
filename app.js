@@ -13,6 +13,7 @@ import {
   renderMiniPoseSvg
 } from './mannequin3d.js';
 import { api, mountGeneration } from './generation.js';
+import { bindWhiteModel } from './white-model.js';
 
 const SHARE_HOST = /(^|\.)(douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.(com|cn)|kuaishou\.com|gifshow\.com)$/i;
 const UNSUPPORTED_SHARE_HOST = /(^|\.)(tiktok\.com|bilibili\.com)$/i;
@@ -400,12 +401,17 @@ export function useTemplate(template) {
   renderVideo();
 }
 
-function generationForm() {
+function selectedVideo() {
   const sourceInput = document.getElementById('videoUrlInput');
   const address = sourceInput.value.trim();
   if (address && address !== (state.videoReference?.url || state.videoReference?.asset_id || state.videoReference?.share_url)) {
     if (!applyVideoAddress(address)) throw new Error('请粘贴一条支持的分享链接，或使用视频直链、方舟素材 ID。');
   }
+  return state.videoReference;
+}
+
+function generationForm() {
+  const video = selectedVideo();
   const garment = GARMENTS[state.garmentIdx];
   const character = CHARACTERS.find((item) => item.id === state.charId) || CHARACTERS[0];
   const characterReferences = Object.fromEntries(Object.entries(portraitFields)
@@ -446,7 +452,7 @@ function generationForm() {
       body: { height: state.body.height, weight: state.body.weight },
       accessories: ACCESSORIES.filter((item) => state.accIds.has(item.id)).map((item) => item.name),
     },
-    video: state.videoReference,
+    video,
     garment: state.garmentFile,
     poseImage,
     endPoseImage,
@@ -529,27 +535,6 @@ function captureWhiteModel(renderer, progress) {
     if (frame) resolve(frame);
     else reject(new Error('浏览器无法渲染白模帧。'));
   }, 'image/png'));
-}
-
-async function exportPoseMotion(start, end, body, report) {
-  const renderer = createWhiteModel(body, start, end);
-  const frames = [];
-  const total = 84;
-  for (let index = 0; index < total; index += 1) {
-    const progress = Math.max(0, Math.min(1, (index - 5) / (total - 11)));
-    frames.push(await captureWhiteModel(renderer, progress));
-    if (index % 12 === 0) report(`正在绘制动作 ${Math.round((index + 1) * 100 / total)}%`);
-  }
-  report('正在编码 MP4…');
-  const response = await fetch('/api/poses/video', {
-    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
-    body: new Blob(frames), signal: AbortSignal.timeout(45000),
-  });
-  if (!response.ok || !response.headers.get('Content-Type')?.startsWith('video/mp4')) {
-    const error = await response.json().catch(() => null);
-    throw new Error(error?.error || '动作视频导出失败，请重试。');
-  }
-  return response.blob();
 }
 
 function bindImagePreparation() {
@@ -723,45 +708,11 @@ function bindEvents() {
       document.getElementById('characterAssetCount').textContent = count ? `已填 ${count} 个视角` : '可选';
     });
   }
-  const exportButton = document.getElementById('exportPoseVideo');
-  const exportStatus = document.getElementById('poseExportStatus');
-  const exportPreview = document.getElementById('poseExportPreview');
-  const exportDownload = document.getElementById('poseExportDownload');
-  let exportedMotion;
-  const reportExport = (message, warning = false) => {
-    exportStatus.hidden = !message;
-    exportStatus.textContent = message;
-    exportStatus.classList.toggle('warn', warning);
-  };
-  exportButton.addEventListener('click', async () => {
-    if (state.poseMode !== 'dynamic' || state.poseImages.start || state.poseImages.end) return;
-    const start = getPose(state.startPoseId);
-    const end = getPose(state.endPoseId);
-    exportButton.disabled = true;
-    try {
-      reportExport('正在绘制动作…');
-      const blob = await exportPoseMotion(start.pose, end.pose, { ...state.body }, reportExport);
-      const name = `白模动作-${start.name}-${end.name}.mp4`;
-      exportedMotion = new File([blob], name, { type: 'video/mp4' });
-      if (exportPreview.src.startsWith('blob:')) URL.revokeObjectURL(exportPreview.src);
-      exportPreview.src = URL.createObjectURL(exportedMotion);
-      exportDownload.href = exportPreview.src;
-      exportDownload.download = name;
-      document.getElementById('poseExportResult').hidden = false;
-      reportExport(`${start.name} → ${end.name} · 3.5 秒`);
-    } catch (error) {
-      reportExport(error.name === 'TimeoutError' ? '导出超时，请重试。' : error.message, true);
-    } finally {
-      exportButton.disabled = false;
-    }
-  });
-  document.getElementById('usePoseVideo').addEventListener('click', () => {
-    if (!exportedMotion) return;
+  bindWhiteModel(() => ({ video: selectedVideo(), title: state.benchmark.title }), (job) => {
     invalidateImport();
     videoUrl.value = '';
     videoFile.value = '';
-    pickVideo({ file: exportedMotion }, exportedMotion.name, '白模动作 · 提交时上传');
-    reportExport('白模 MP4 已设为参考视频。');
+    pickVideo({ white_job_id: job.id }, job.title, 'RunningHub 白模 · 已选参考', job.video_url);
   });
   document.getElementById('clearTemplate').addEventListener('click', () => {
     const brief = document.getElementById('creativeBrief');

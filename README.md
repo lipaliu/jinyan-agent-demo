@@ -42,9 +42,15 @@ python -m jinyan_backend --check-key --prompt-key
 - 穿搭、场景和静态姿势参考图支持 PNG、JPEG 或 WebP，单张最多 8 MiB。服务校验图片后将原图作为参考传给 Seedance。内置姿势、身材、场景描述、配饰与胶片颗粒通过文字指令传递。
 - 展开「姿势参考」即可浏览和搜索 [RuiC-PoseAtlas](https://hruiccc.github.io/RuiC-PoseAtlas/?lang=zh)。在卡片上切换视角并点「设为起始」或「设为结束」，也可点缩略图应用到当前姿势位置。选择结束会切换到「动态动作」，提交时会读取所选原图，并随参考视频一起发送。 [原作者使用规则](https://ai-pose-gallery.pages.dev/)
 - 「人像图鉴」可预览原图并带入可编辑的发型、风格描述。「指定同一人物」可填写方舟可信虚拟人像或已授权真人素材的主要视角，另选填同一人的侧面和斜侧素材 ID。提交时会分别引用各视角并说明它们属于同一人物。素材权限和最终人物一致性分别以方舟素材状态和成片验收为准。 [人像原站](https://ai-portrait-gallery.pages.dev/) · [方舟肖像指南](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
-- 在「姿势参考 → 动态动作 → 内置姿势与 3D 预览」选择两个内置姿势，可导出一段单向过渡的白模 MP4（720 × 1280、24 fps、3.5 秒）。可下载或主动替换参考视频。图库图片继续作为静态姿势参考。白模编码需要服务器安装带 `libx264` 的 FFmpeg。
+- 在「爆款参考视频」选一段原视频后点「转白模」即可调用 Mira 使用的 RunningHub 视频转白模工作流。支持上传 MP4 或 MOV、已接入的分享链接及其视频文件直链。任务记录可预览、下载白模 MP4，也可主动将它设为复刻参考。白模结果供 Seedance 使用时仍由私有 TOS 暂存。
 - 本地视频上传可复用华北 2（北京）或华东 2（上海）的私有 TOS 桶。在工作台「本地视频上传」填写地域、桶名、AK、SK 和可选 STS Token。表单凭据只存进程内存。服务进程也可读取 JINYAN_TOS_REGION、JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。未指定地域时默认北京。
 - 配置验证需要桶级 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的预签名链接读取视频。上海桶使用公网签名。使用北京桶且已验证方舟能访问内网端点时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
+
+## RunningHub 白模
+
+给金颜进程设置 `JINYAN_RUNNINGHUB_API_KEY`。该 Key 需要有 Mira 白模 AI App 的使用权限。默认应用为 `2100619095136890881`，上传节点为 `85`，字段为 `file`，使用普通队列。管理员可以通过 `JINYAN_RUNNINGHUB_WHITE_APP_ID`、`JINYAN_RUNNINGHUB_WHITE_NODE_ID`、`JINYAN_RUNNINGHUB_WHITE_VIDEO_FIELD`、`JINYAN_RUNNINGHUB_WHITE_INSTANCE_TYPE` 和 `JINYAN_RUNNINGHUB_WHITE_PERSONAL_QUEUE` 对齐所用环境。RunningHub 使用自定义归档域名时可设置 `JINYAN_RUNNINGHUB_OUTPUT_HOSTS`，多个域名用逗号分隔。
+
+上传、提交、查询和归档使用任务记录。RunningHub 的转换进程和方舟的生成进程分别处理任务。已拿到 RunningHub 单号时，重启可继续查询，归档失败可用原任务重试。提交响应不明确时可先到 RunningHub 控制台核对原请求。
 
 ## 素材图处理
 

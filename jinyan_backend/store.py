@@ -14,7 +14,7 @@ JOB_GROUPS = {
     "attention": ("failed", "submit_unknown", "query_failed", "archive_failed", "expired"),
     "cancelled": ("cancelled",),
 }
-SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对方舟任务记录，避免重复提交。"
+SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对供应商任务记录，避免重复提交。"
 
 
 class RequestConflict(Exception):
@@ -120,11 +120,12 @@ class Store:
                 (*values, limit, offset)
             )]
 
-    def next_job(self):
+    def next_job(self, *, seedance_ready, white_model_ready, white_model):
         with self.connection() as db:
             row = db.execute(
                 """SELECT * FROM jobs WHERE state IN (?, ?, ?, ?) AND next_at <= ?
-                   ORDER BY next_at, created_at LIMIT 1""", (*WAITING, time.time())
+                   AND CASE WHEN json_extract(spec, '$.model') = ? THEN ? ELSE ? END
+                   ORDER BY next_at, created_at LIMIT 1""", (*WAITING, time.time(), white_model, white_model_ready, seedance_ready)
             ).fetchone()
             return dict(row) if row else None
 

@@ -14,7 +14,8 @@ from PIL import Image
 
 from jinyan_backend.api import create_app
 from jinyan_backend.links import ShareResolver, resolve, share_address
-from jinyan_backend.media import MIB, POSE_VIDEO_FRAMES, MediaError, TosStorage, probe_video
+from jinyan_backend.media import MIB, MediaError, TosStorage
+from jinyan_backend.runninghub import RunningHub, WHITE_MODEL
 from jinyan_backend.seedance import Ark, ArkError, create_payload
 from jinyan_backend.store import Store
 from jinyan_backend.worker import Worker
@@ -149,18 +150,85 @@ class BackendTests(unittest.TestCase):
         self.assertEqual([item["image_url"]["url"] for item in content[3:]],
                          ["asset://asset-front", "asset://asset-side", "asset://asset-angle"])
 
-    def test_white_model_exports_a_supported_video(self):
-        frame = BytesIO()
-        Image.new("RGBA", (720, 1280), "#20242c").save(frame, "PNG")
-        reply = self.client.post("/api/poses/video", data=frame.getvalue() * POSE_VIDEO_FRAMES,
-                                 content_type="application/octet-stream")
-        self.assertEqual(reply.status_code, 200, reply.json)
-        self.assertEqual(reply.content_type, "video/mp4")
-        result = Path(self.temp.name) / "probe.mp4"
-        result.write_bytes(reply.data)
-        metadata = probe_video(result)
-        self.assertEqual(metadata, {"duration": 3.5, "codec": "h264", "width": 720, "height": 1280, "fps": 24.0})
-        self.assertEqual(self.upload("video", reply.data, "白模.mp4").status_code, 201)
+    def test_runninghub_white_model_archives_and_feeds_seedance_after_restart(self):
+        self.ark.ready = False
+        runninghub = Mock(spec=RunningHub, ready=True)
+        runninghub.upload_video.return_value = 'uploaded.mp4'
+        runninghub.create.return_value = '2100619095136890882'
+        runninghub.query.return_value = {'status': 'succeeded', 'content': {'video_url': 'https://cdn.runninghub.cn/model.mp4'}}
+        runninghub.download.side_effect = lambda _, destination: destination.write_bytes(self.clip)
+        self.worker.runninghub = runninghub
+        video = self.upload('video', self.clip, '源视频.mp4').json
+        payload = {'video': {'upload_id': video['id']}, 'request_id': str(uuid4()), 'title': '源视频转白模'}
+        white_url = '/api/white-model/jobs'
+        response = self.client.post(white_url, json=payload)
+        self.assertEqual(response.status_code, 202, response.json)
+        self.assertTrue(response.json['white_model'])
+        ident = response.json['id']
+        self.assertEqual(self.client.post(white_url, json=payload).json['id'], ident)
+        self.assertFalse(self.worker.tick('seedance'))
+        self.assertTrue(self.worker.tick(WHITE_MODEL))
+        runninghub.create.assert_called_once_with('uploaded.mp4')
+        restored = Worker(self.store, self.ark, None, poll_seconds=0, runninghub=runninghub)
+        restored.recover()
+        restored.tick(WHITE_MODEL)
+        restored.tick(WHITE_MODEL)
+        after = self.client.get(f'/api/jobs/{ident}').json
+        self.assertEqual(after['state'], 'succeeded')
+        self.assertEqual(after['task_id'], '2100619095136890882')
+        with self.client.get(after['download_url']) as download:
+            self.assertEqual(download.data, self.clip)
+        self.ark.ready = True
+        self.worker.storage = Mock()
+        self.worker.storage.stage.return_value = 'https://media.example.org/model.mp4'
+        self.spec['references']['video'] = {'white_job_id': ident}
+        seedance_job = self.submit()
+        self.assertFalse(self.worker.tick(WHITE_MODEL))
+        self.worker.tick('seedance')
+        self.worker.storage.stage.assert_called_once_with(self.store.output(ident), 'video/mp4')
+        self.assertEqual(self.store.get(seedance_job)['state'], 'provider_queued')
+
+    def test_runninghub_ambiguous_submission_is_not_replayed(self):
+        self.worker.runninghub = Mock(spec=RunningHub, ready=True)
+        self.worker.runninghub.create.side_effect = ArkError('连接超时', uncertain=True)
+        uploaded = self.upload('video', self.clip, '源视频.mp4').json
+        payload = {'video': {'upload_id': uploaded['id']}, 'request_id': str(uuid4())}
+        job = self.client.post('/api/white-model/jobs', json=payload).json
+        self.assertTrue(self.worker.tick(WHITE_MODEL))
+        self.assertEqual(self.store.get(job['id'])['state'], 'submit_unknown')
+        self.worker.recover()
+        self.assertFalse(self.worker.tick(WHITE_MODEL))
+        self.worker.runninghub.create.assert_called_once()
+        invalid = self.client.post('/api/white-model/jobs', json={**payload, 'video': {'url': 'https://media.example.org/a.mp4'}})
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_runninghub_wire_uses_existing_mira_application_and_input_field(self):
+        http = Mock()
+        with patch.dict('os.environ', {'JINYAN_RUNNINGHUB_WHITE_APP_ID': '2100619095136890881',
+                                      'JINYAN_RUNNINGHUB_WHITE_NODE_ID': '85', 'JINYAN_RUNNINGHUB_WHITE_VIDEO_FIELD': 'file'}):
+            client = RunningHub('fixture-key', http=http)
+        response = http.post.return_value
+        response.status_code = 200
+        response.json.side_effect = [
+            {'code': 0, 'data': {'fileName': 'runninghub/input.mp4'}},
+            {'taskId': '2100619095136890882'},
+            {'taskId': '2100619095136890882', 'status': 'SUCCESS', 'results': [
+                {'url': 'https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/poster.png'},
+                {'url': 'https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/white.mp4'}]},
+        ]
+        path = Path(self.temp.name) / 'fixture.mp4'
+        path.write_bytes(self.clip)
+        uploaded = client.upload_video(path, 'video/mp4')
+        self.assertTrue(http.post.call_args.args[0].endswith('/media/upload/binary'))
+        self.assertIn(b'name="file"', b''.join(http.post.call_args.kwargs['data']))
+        task_id = client.create(uploaded)
+        self.assertTrue(http.post.call_args.args[0].endswith('/run/ai-app/2100619095136890881'))
+        self.assertEqual(http.post.call_args.kwargs['json']['nodeInfoList'], [
+            {'nodeId': '85', 'fieldName': 'file', 'fieldValue': 'runninghub/input.mp4', 'description': 'file'}])
+        result = client.query(task_id)
+        self.assertTrue(http.post.call_args.args[0].endswith('/query'))
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertTrue(result['content']['video_url'].endswith('/white.mp4'))
 
     def test_image_preparation_sends_correct_inputs_and_returns_image(self):
         self.ark.key = "fixture-key"

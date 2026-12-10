@@ -1449,11 +1449,11 @@ img.lib-swatch {
   gap: 4px;
 }
 
-.pose-export-result {
-  margin: 12px 0;
+.white-model-controls {
+  margin: 8px 0;
 }
 
-.pose-export-result video {
+.white-model-controls video {
   display: block;
   max-width: 180px;
   margin-bottom: 8px;
