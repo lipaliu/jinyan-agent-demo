@@ -94,6 +94,9 @@ class Store:
                 upgrade_account_directory(db)
             if version < 6:
                 db.execute("ALTER TABLE templates ADD COLUMN example_url TEXT")
+            if version < 7:
+                db.execute("ALTER TABLE templates ADD COLUMN resolution TEXT")
+                db.execute("ALTER TABLE templates ADD COLUMN ratio TEXT")
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.control = Control(self)
 

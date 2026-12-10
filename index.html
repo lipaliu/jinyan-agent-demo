@@ -364,25 +364,24 @@
         </div>
 
         <!-- Generation settings -->
-        <section class="generation-bar">
+        <section class="generation-bar" aria-label="成片设置">
           <div class="gen-controls">
-            <select id="modelSelect" aria-label="生成模型">
-              <option value="seedance-2.0">Seedance 2.0</option>
-              <option value="seedance-2.5">Seedance 2.5</option>
-            </select>
-            <select id="durationSelect" aria-label="生成时长">
-              <option value="10">10 秒</option>
-              <option value="15">15 秒</option>
-              <option value="5">5 秒</option>
-            </select>
-            <label>
-              <input type="checkbox" id="chkSilent" checked />
-              无声生成
-            </label>
-            <label>
-              <input type="checkbox" id="chkGrain" checked />
-              胶片颗粒
-            </label>
+            <div class="gen-specs">
+              <label class="gen-field">模型
+                <select id="modelSelect">
+                  <option value="seedance-2.0">Seedance 2.0</option>
+                  <option value="seedance-2.5">Seedance 2.5</option>
+                </select>
+              </label>
+              <label class="gen-field">时长 <select id="durationSelect"></select></label>
+              <label class="gen-field">清晰度 <select id="resolutionSelect"></select></label>
+              <label class="gen-field">画幅 <select id="ratioSelect"></select></label>
+            </div>
+            <div class="gen-switches">
+              <label><input type="checkbox" id="chkSilent" checked /> 无声生成</label>
+              <label><input type="checkbox" id="chkGrain" checked /> 胶片颗粒</label>
+            </div>
+            <p class="field-hint" id="outputHint" aria-live="polite" hidden></p>
           </div>
           <button type="button" class="btn-submit" id="submitBtn" aria-describedby="generationMessage videoValidation" disabled>开始生成</button>
           <p class="field-hint" id="pointsQuote" role="status" hidden></p>

@@ -2,7 +2,7 @@ import { BENCHMARKS, CHARACTERS } from './data.js';
 import { atlasPoseSelection, selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { mountSceneLibrary } from './scene-library.js';
-import { api, el } from './generation.js';
+import { api, el, videoOptionsLabel } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
 
 const byId = (id) => document.getElementById(id);
@@ -190,8 +190,8 @@ function renderTemplates() {
     extra: item.lighting,
     gradient: item.gradient,
     details: item.type === 'configured'
-      ? '带入模型、' + item.duration + ' 秒和' + (item.audio ? '有声' : '无声') + '设置'
-      : '带入 ' + (Number.parseInt(item.duration, 10) >= 13 ? '15' : '10') + ' 秒、起始姿势和复刻要求',
+      ? [item.model, videoOptionsLabel(item), item.audio ? '有声' : '无声'].join(' · ')
+      : '带入 ' + Number.parseInt(item.duration, 10) + ' 秒、起始姿势和复刻要求',
     example: item.example_url,
     shots: item.shots,
     action: '使用模板',

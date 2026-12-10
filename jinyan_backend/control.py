@@ -16,10 +16,12 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from .database import apply_schema
 from .seedance import MODELS
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, read_output_options
 
 
 DEFAULTS = {
     "models": list(MODELS), "default_model": "seedance-2.5", "default_duration": 10,
+    "default_resolution": DEFAULT_RESOLUTION, "default_ratio": DEFAULT_RATIO,
     "default_audio": False, "prompt": "", "poll_seconds": 5, "retry_limit": 8,
     "provider_wait_minutes": 0, "max_active": 4, "max_active_per_user": 2,
     "max_queued_per_user": 12, "tos_expires": 86400, "paused": False, "links_enabled": False,
@@ -350,8 +352,7 @@ class Control:
                 raise ValueError(f"{key} 超出允许范围 {low}–{high}。")
         if values["max_active_per_user"] > values["max_active"]:
             raise ValueError("单账号并发不能超过全站并发。")
-        if type(values["default_duration"]) is not int or values["default_duration"] not in (5, 10, 15):
-            raise ValueError("默认时长请选择 5、10、15 秒。")
+        read_output_options({name: values["default_" + name] for name in ("model", "duration", "resolution", "ratio")})
         if not isinstance(values["prompt"], str) or len(values["prompt"]) > 3000:
             raise ValueError("默认提示词最多 3000 字。")
         with self.store.connection() as db:

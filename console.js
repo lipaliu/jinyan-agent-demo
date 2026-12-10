@@ -1,4 +1,4 @@
-import { api, el } from './generation.js';
+import { addPreviewError, api, el, fillDurations, ratioLabel, resolutionLabel, videoOptionsLabel } from './generation.js';
 import { mountManagementNavigation } from './management-nav.js';
 import { mountUserDirectory } from './admin-directory.js';
 import { button, count, drawer, empty, filteredTable, labelled, metrics, node, pill, rowCells, section,
@@ -153,9 +153,9 @@ function url(path, label) {
 }
 
 function jobLine(host, job) {
-  const info = [job.owner, job.model, job.label, job.task_id || '尚无方舟单号', job.error,
-    job.usage ? '方舟已返回用量 ' + Object.entries(job.usage).map(([key,value]) => key + ' ' + value).join('，')
-      : '暂无方舟用量记录'].filter(Boolean).join('\n');
+  const info = [job.owner, job.model, videoOptionsLabel(job), job.label, job.task_id || '尚无上游单号', job.error,
+    job.usage ? '供应商已返回用量 ' + Object.entries(job.usage).map(([key,value]) => key + ' ' + value).join('，')
+      : '暂无供应商用量记录'].filter(Boolean).join('\n');
   const item = row(host, job.title, info);
   const actions = element('div', undefined, 'actions');
   const base = '/api/jobs/' + encodeURIComponent(job.id);
@@ -165,6 +165,7 @@ function jobLine(host, job) {
     const video = element('video');
     video.preload = 'none'; video.controls = true; video.playsInline = true;
     details.append(element('summary', '预览'), video);
+    addPreviewError(video, details);
     details.addEventListener('toggle', () => {
       if (details.open) video.src = job.video_url;
       else {
@@ -293,7 +294,9 @@ async function overview(host) {
 }
 
 async function settings(host) {
-  let state = (await api('/api/admin/overview')).settings;
+  const overview = await api('/api/admin/overview');
+  const { durations, resolutions, ratios } = overview.video_options;
+  let state = overview.settings;
   const box = card('模型、生成默认值与任务调度', host);
   const config = form(box, async () => {
     const payload = values(config);
@@ -310,8 +313,12 @@ async function settings(host) {
   for (const model of models) {
     input(config, '开放 ' + model, model, { type: 'checkbox', value: state.models.includes(model) });
   }
-  input(config, '默认模型', 'default_model', { options: models, value: state.default_model });
-  input(config, '默认时长', 'default_duration', { options: [5, 10, 15].map(value => [value, value + ' 秒']), value: state.default_duration });
+  const defaultModel = input(config, '默认模型', 'default_model', { options: models, value: state.default_model });
+  const defaultDuration = input(config, '默认时长', 'default_duration', { options: [] });
+  fillDurations(defaultDuration, durations[defaultModel.value], state.default_duration);
+  defaultModel.addEventListener('change', () => fillDurations(defaultDuration, durations[defaultModel.value], defaultDuration.value));
+  input(config, '默认清晰度', 'default_resolution', { options: resolutions.map(value => [value, resolutionLabel(value)]), value: state.default_resolution });
+  input(config, '默认画幅', 'default_ratio', { options: ratios.map(value => [value, ratioLabel(value)]), value: state.default_ratio });
   input(config, '默认生成音频', 'default_audio', { type: 'checkbox', value: state.default_audio });
   input(config, '工作台创作规范（追加到任务提示词）', 'prompt', { rows: 4, maxLength: 3000, value: state.prompt });
   for (const [label, name, min, max] of [
@@ -330,7 +337,7 @@ async function settings(host) {
     const draft = values(config);
     const result = await request('/api/admin/settings/preview', {
       model: draft.default_model, duration: Number(draft.default_duration),
-      audio: draft.default_audio, prompt: draft.prompt,
+      resolution: draft.default_resolution, ratio: draft.default_ratio, audio: draft.default_audio, prompt: draft.prompt,
     });
     preview.textContent = [result.model, result.ratio, result.resolution, result.duration + ' 秒', '', result.prompt].join('\n');
     preview.hidden = false;
@@ -343,7 +350,7 @@ async function settings(host) {
   changed.role = 'status';
   actions.append(changed, previewButton, save, output);
   for (const [name, fields] of [
-    ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_audio', 'prompt']],
+    ['生成模型与默认值', [...models, 'default_model', 'default_duration', 'default_resolution', 'default_ratio', 'default_audio', 'prompt']],
     ['并发与排队', ['max_active', 'max_active_per_user', 'max_queued_per_user', 'paused']],
     ['查询重试与素材', ['poll_seconds', 'retry_limit', 'provider_wait_minutes', 'tos_expires', 'links_enabled']],
   ]) {
@@ -405,6 +412,8 @@ async function jobs(host) {
 }
 
 async function templates(host) {
+  const [overview, listing] = await Promise.all([api('/api/admin/overview'), api('/api/admin/templates')]);
+  const { settings, video_options: { durations, resolutions, ratios } } = overview;
   const box = card('复刻模板', host);
   const template = form(box, async () => {
     const body = values(template);
@@ -418,13 +427,24 @@ async function templates(host) {
   input(template, '授权示例视频直链（选填）', 'example_url', {
     type: 'url', maxLength: 2048, placeholder: 'https://…/example.mp4',
   });
-  input(template, '模型', 'model', { options: models, value: 'seedance-2.5' });
-  input(template, '时长', 'duration', { options: [5, 10, 15].map(value => [value, value + ' 秒']), value: 10 });
+  const model = input(template, '模型', 'model', { options: models, value: settings.default_model });
+  const duration = input(template, '时长', 'duration', { options: [] });
+  fillDurations(duration, durations[model.value], settings.default_duration);
+  model.addEventListener('change', () => fillDurations(duration, durations[model.value], duration.value));
+  input(template, '清晰度', 'resolution', { options: resolutions.map(value => [value, resolutionLabel(value)]), value: settings.default_resolution });
+  input(template, '画幅', 'ratio', { options: ratios.map(value => [value, ratioLabel(value)]), value: settings.default_ratio });
   input(template, '生成音频', 'audio', { type: 'checkbox' });
   input(template, '在爆款库发布', 'enabled', { type: 'checkbox', value: true });
-  template.append(action('新建模板', () => { template.reset(); id.value = ''; }));
-  for (const item of (await api('/api/admin/templates')).items) {
-    row(box, item.title, item.enabled ? '已发布' : '草稿').append(action('编辑', () => setFields(template, item)));
+  const defaults = values(template);
+  template.append(action('新建模板', () => {
+    fillDurations(duration, durations[defaults.model], defaults.duration);
+    setFields(template, defaults);
+  }));
+  for (const item of listing.items) {
+    row(box, item.title, [item.enabled ? '已发布' : '草稿', videoOptionsLabel(item)].join(' · ')).append(action('编辑', () => {
+      fillDurations(duration, durations[item.model], item.duration);
+      setFields(template, { ...item, resolution: item.resolution || defaults.resolution, ratio: item.ratio || defaults.ratio });
+    }));
   }
 }
 
@@ -571,11 +591,11 @@ function creditHistory(host, entries) {
 
 function costRow(host, job, refresh) {
   const status = job.amount_fen !== null ? '已核实 ' + money(job.amount_fen)
-    : job.provider_cost_pending ? '待核账' : '尚无方舟计费记录';
+    : job.provider_cost_pending ? '待核账' : '尚无供应商计费记录';
   const usage = job.provider_usage ? Object.entries(job.provider_usage).map(([key, value]) => key + ' ' + value).join('，')
     : '暂无供应商用量';
-  const item = row(host, job.title, [job.owner || '历史任务', job.model, status, usage].join(' · '));
-  item.append(element('p', '方舟单号 ' + (job.task_id || '—') + ' · 任务编号 ' + job.id));
+  const item = row(host, job.title, [job.owner || '历史任务', job.model, videoOptionsLabel(job), status, usage].filter(Boolean).join(' · '));
+  item.append(element('p', '上游单号 ' + (job.task_id || '—') + ' · 任务编号 ' + job.id));
   if (job.points != null) {
     const states = { pending: '待结算', settled: '已结算', released: '已释放' };
     item.append(element('p', (job.points_account_type === 'internal' ? '内部用量 ' : '用户积分 ')

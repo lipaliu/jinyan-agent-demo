@@ -278,7 +278,7 @@ class BackendTests(unittest.TestCase):
         self.worker.relay = ToApis("test-key", transport)
         self.assertTrue(self.client.get("/api/config").json["local_video_ready"])
         self.assertEqual(self.client.post("/api/config/ark", json={"key": "anotherkey"}).status_code, 409)
-        self.spec["request_id"] = str(uuid4())
+        self.spec.update(request_id=str(uuid4()), duration=30, resolution="4k", ratio="16:9")
         self.spec["references"] = {
             "video": {"upload_id": self.upload("video", self.clip, "ref.mp4").json["id"]},
             "garment": {"upload_id": self.upload("image", self.image, "outfit.png").json["id"]},
@@ -288,6 +288,8 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         payload = transport.request.call_args_list[2].kwargs["json"]
         self.assertEqual(payload["model"], "seedance-2-5")
+        self.assertEqual((payload["duration"], payload["resolution"], payload["aspect_ratio"]), (30, "4k", "16:9"))
+        self.assertIn("16:9 画幅", payload["prompt"])
         self.assertEqual(payload["client_business_id"], self.spec["request_id"])
         self.assertEqual(payload["video_with_roles"][0]["role"], "reference_video")
         self.assertEqual(payload["image_with_roles"][1]["real_avatar_group_id"], "group_123")
@@ -603,7 +605,25 @@ class BackendTests(unittest.TestCase):
         self.assertIn("旧版图鉴人像图片", updated["error"])
         self.assertFalse(self.ark.receipts)
 
+    def test_output_options_validate_and_preserve_legacy_request_replay(self):
+        config = self.client.get("/api/config").json
+        self.assertEqual(config["video_options"]["durations"]["seedance-2.0"], {"min": 4, "max": 15})
+        self.assertEqual(config["video_options"]["durations"]["seedance-2.5"], {"min": 4, "max": 30})
+        for options in ({"duration": 31}, {"duration": 3}, {"duration": True}, {"duration": 5.0},
+                        {"model": "seedance-2.0", "duration": 16}, {"resolution": None}, {"ratio": "2:1"}):
+            with self.subTest(options=options):
+                self.assertEqual(self.client.post("/api/jobs", json={**self.spec, **options}).status_code, 400)
+        job = self.submit()
+        self.spec.update(resolution="720p", ratio="9:16")
+        self.assertEqual(self.submit(), job)
+        self.assertNotIn("resolution", json.loads(self.store.get(job)["spec"]))
+        result = self.client.get("/api/jobs").json["jobs"][0]
+        self.assertEqual((result["resolution"], result["ratio"]), ("720p", "9:16"))
+        self.spec["resolution"] = "1080p"
+        self.assertEqual(self.client.post("/api/jobs", json=self.spec).status_code, 409)
+
     def test_real_lifecycle_archive_and_restart(self):
+        self.spec.update(duration=17, resolution="1080p", ratio="1:1")
         uploaded = self.upload("image", self.image, "搭配.png")
         self.assertEqual(uploaded.status_code, 201, uploaded.json)
         self.spec["references"]["garment"] = {"upload_id": uploaded.json["id"]}
@@ -614,11 +634,12 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(len(self.ark.receipts), 1)
         payload = self.ark.receipts[0]
         self.assertEqual(payload["model"], "doubao-seedance-2-5-260628")
-        self.assertEqual(payload["duration"], 10)
+        self.assertEqual((payload["duration"], payload["resolution"], payload["ratio"]), (17, "1080p", "1:1"))
         self.assertEqual(payload["omni_reference_task_type"], "reference")
         self.assertEqual(payload["output_format"], "mp4")
         self.assertFalse(payload["generate_audio"])
         self.assertEqual(payload["content"][1]["role"], "reference_video")
+        self.assertIn("1:1 画幅", payload["content"][0]["text"])
         self.assertIn("转身", payload["content"][0]["text"])
         self.assertIn("胶片颗粒", payload["content"][0]["text"])
         self.assertTrue(payload["content"][2]["image_url"]["url"].startswith("data:image/png;base64,"))
@@ -637,6 +658,7 @@ class BackendTests(unittest.TestCase):
         job = api.get("/api/jobs").json["jobs"][0]
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual(job["progress"], 100)
+        self.assertEqual((job["duration"], job["resolution"], job["ratio"]), (17, "1080p", "1:1"))
         with api.get(job["download_url"]) as response:
             self.assertEqual(response.data, self.clip)
             self.assertIn("attachment", response.headers["Content-Disposition"])

@@ -109,6 +109,20 @@ class FinanceTests(unittest.TestCase):
             restore_database(backup, rejected, with_media=True)
         self.assertFalse(rejected.exists())
 
+    def test_quote_and_reservation_use_selected_seconds(self):
+        revision = self.model_price(4)
+        self.top_up(100)
+        address = "/api/account/points-quote?model=seedance-2.5&duration=17&resolution=1080p&ratio=16:9"
+        quote = self.member_client.get(address).json
+        self.assertEqual((quote["points"], quote["rate_revision"], quote["resolution"], quote["ratio"]),
+                         (68, revision, "1080p", "16:9"))
+        self.assertEqual(self.member_client.get(address.replace("2.5", "2.0")).status_code, 400)
+        reply = self.member_client.post("/api/jobs", json={
+            **self.spec(), "duration": 17, "resolution": "1080p", "ratio": "16:9", "points_rate_revision": revision,
+        })
+        self.assertEqual(reply.status_code, 202, reply.json)
+        self.assertEqual(self.amounts(), (100, 68, 32))
+
     def test_balance_precheck_price_snapshot_and_exact_one_charge(self):
         revision = self.model_price(4)
         missing = self.member_client.post("/api/jobs", json={**self.spec(), "points_rate_revision": revision})

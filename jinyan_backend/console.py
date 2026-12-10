@@ -16,6 +16,7 @@ from .database import DB_FILENAME, SCHEMA_VERSION, check_database
 from .media import DEFAULT_TOS_REGION, TosStorage
 from .seedance import MODELS, Ark, ArkError, create_payload, public_https
 from .store import JOB_GROUPS
+from .video_options import capabilities, read_output_options
 from .worker import view_job
 
 
@@ -178,6 +179,7 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
         usage = rows("""SELECT count(task_id) AS receipts, count(provider_usage) AS with_usage
                         FROM jobs WHERE task_id IS NOT NULL""")[0]
         return jsonify(
+            video_options=capabilities(),
             services={"ark": worker.ark.ready, "tos": worker.storage is not None, "links": worker.share_resolver.ready,
                       "toapis": bool(worker.relay and worker.relay.ready), "runninghub": worker.runninghub.ready,
                       "worker": worker_alive() if worker_alive is not None else None, "database": True},
@@ -207,12 +209,9 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     @console.post("/api/admin/settings/preview")
     def preview_prompt():
         body = data()
-        model = body.get("model")
-        duration = body.get("duration")
-        if not isinstance(model, str) or model not in MODELS or type(duration) is not int or duration not in (5, 10, 15):
-            abort(400, "请选择金颜支持的模型和时长。")
+        output = read_output_options(body)
         payload = create_payload(
-            {"model": model, "duration": duration, "audio": flag(body, "audio"), "grain": False, "lock_hair": True,
+            {**output, "audio": flag(body, "audio"), "grain": False, "lock_hair": True,
              "garment": "示例穿搭", "character": "示例虚构人物", "brief": field(body, "brief", 120, required=False)},
             {"video": "https://example.invalid/reference.mp4"},
             prompt=field(body, "prompt", 3000, required=False),
@@ -439,14 +438,13 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
 
     @console.get("/api/account/points-quote")
     def points_quote():
-        model = request.args.get("model")
-        duration = request.args.get("duration", type=int)
-        if model not in MODELS or duration not in (5, 10, 15):
-            abort(400, "请选择金颜支持的模型和生成时长。")
-        if model not in control.settings()["models"]:
+        selection = request.args.to_dict()
+        selection["duration"] = request.args.get("duration", type=int)
+        output = read_output_options(selection)
+        if output["model"] not in control.settings()["models"]:
             abort(400, "该模型当前未开放。")
         with store.connection() as db:
-            return jsonify(wallet.quote(db, g.user["id"], model, duration))
+            return jsonify(**wallet.quote(db, g.user["id"], output["model"], output["duration"]), **output)
 
     @console.get("/api/admin/billing/rules")
     def point_rates():
@@ -530,20 +528,20 @@ def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
     def save_template():
         body = data()
         ident = item_id(body)
-        model = body.get("model")
-        duration = body.get("duration")
-        if not isinstance(model, str) or model not in MODELS or type(duration) is not int or duration not in (5, 10, 15):
-            abort(400, "请选择金颜支持的模型和时长。")
+        output = read_output_options(body)
         example = field(body, "example_url", 2048, required=False) if "example_url" in body else None
         if example and not public_https(example).path.lower().endswith((".mp4", ".webm")):
             abort(400, "示例视频须为公网 HTTPS 的 MP4 或 WebM 直链。")
-        values = (ident, field(body, "title", 60), field(body, "brief", 120), model,
-                  duration, flag(body, "audio"), flag(body, "enabled"), time.time(), example)
-        write("""INSERT INTO templates(id,title,brief,model,duration,audio,enabled,updated_at,example_url)
-                  VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        values = (ident, field(body, "title", 60), field(body, "brief", 120), output["model"], output["duration"],
+                  flag(body, "audio"), flag(body, "enabled"), time.time(), example,
+                  body.get("resolution"), body.get("ratio"))
+        write("""INSERT INTO templates(id,title,brief,model,duration,audio,enabled,updated_at,example_url,resolution,ratio)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                   title=excluded.title,brief=excluded.brief,model=excluded.model,duration=excluded.duration,
                   audio=excluded.audio,enabled=excluded.enabled,updated_at=excluded.updated_at,
-                  example_url=COALESCE(excluded.example_url,templates.example_url)""", values)
+                  example_url=COALESCE(excluded.example_url,templates.example_url),
+                  resolution=COALESCE(excluded.resolution,templates.resolution),
+                  ratio=COALESCE(excluded.ratio,templates.ratio)""", values)
         audit("template_save", ident)
         return jsonify(id=ident)
 

@@ -12,7 +12,7 @@ import {
   ParametricMannequinRenderer,
   renderMiniPoseSvg
 } from './mannequin3d.js';
-import { api, mountGeneration } from './generation.js';
+import { api, applyVideoOptions, mountGeneration, readVideoOptions } from './generation.js';
 import { bindWhiteModel } from './white-model.js';
 import { mountDraft } from './draft.js';
 
@@ -474,9 +474,11 @@ export function useTemplate(template) {
   if (template) {
     if (template.brief) {
       document.getElementById('creativeBrief').value = template.brief;
-      const model = document.getElementById('modelSelect');
-      if ([...model.options].some(option => option.value === template.model && !option.disabled)) model.value = template.model;
-      document.getElementById('durationSelect').value = String(template.duration);
+      const current = readVideoOptions();
+      applyVideoOptions(generationConfig, {
+        model: template.model, duration: template.duration,
+        resolution: template.resolution || current.resolution, ratio: template.ratio || current.ratio,
+      });
       document.getElementById('chkSilent').checked = !template.audio;
       renderVideo();
       draftChanged();
@@ -484,8 +486,7 @@ export function useTemplate(template) {
       return;
     }
     document.getElementById('creativeBrief').value = template.camera + '，' + template.lighting;
-    const duration = Number.parseInt(template.duration, 10);
-    document.getElementById('durationSelect').value = duration >= 13 ? '15' : '10';
+    applyVideoOptions(generationConfig, { ...readVideoOptions(), duration: Number.parseInt(template.duration, 10) });
     state.poseId = template.suggestedPose;
     document.querySelector('#poseModeTabs [data-mode="static"]').click();
   }
@@ -540,8 +541,7 @@ function generationForm() {
     spec: {
       title: (document.getElementById('jobTitle').value.trim() || state.template?.title || state.benchmark.title).slice(0, 160),
       brief: document.getElementById('creativeBrief').value.trim(),
-      model: document.getElementById('modelSelect').value,
-      duration: Number(document.getElementById('durationSelect').value),
+      ...readVideoOptions(),
       audio: !document.getElementById('chkSilent').checked,
       grain: document.getElementById('chkGrain').checked,
       lock_hair: document.getElementById('chkLockHair').checked,
@@ -957,8 +957,8 @@ function bindEvents() {
 
 }
 
-const draftControls = ['videoUrlInput', 'jobTitle', 'creativeBrief', 'modelSelect', 'durationSelect', 'chkSilent',
-  'chkGrain', 'chkLockHair', 'atlasCharacterDescription', 'relayCharacterUrl', 'relayCharacterGroup', ...Object.values(portraitFields)];
+const draftControls = ['videoUrlInput', 'jobTitle', 'creativeBrief', 'modelSelect', 'durationSelect',
+  'resolutionSelect', 'ratioSelect', 'chkSilent', 'chkGrain', 'chkLockHair', 'atlasCharacterDescription', 'relayCharacterUrl', 'relayCharacterGroup', ...Object.values(portraitFields)];
 const draftFields = ['benchmark', 'videoReference', 'template', 'garmentFile', 'fittingProfile', 'atlasGarment',
   'garmentIdx', 'customGarmentName', 'bodyPresetId', 'body', 'charId', 'atlasPortrait', 'sceneEnabled',
   'poseMode', 'poseId', 'startPoseId', 'endPoseId', 'activeSlot'];
@@ -994,6 +994,9 @@ function restoreDraft(record) {
   state.poseImages = { start: null, end: null };
   if (poses?.start) setPoseImage('start', poses.start);
   if (poses?.end) setPoseImage('end', poses.end);
+  applyVideoOptions(generationConfig, {
+    model: values.modelSelect, duration: values.durationSelect, resolution: values.resolutionSelect, ratio: values.ratioSelect,
+  });
   for (const id of draftControls) {
     const field = document.getElementById(id);
     if (!(id in values)) continue;

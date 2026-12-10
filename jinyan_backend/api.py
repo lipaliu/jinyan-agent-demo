@@ -20,10 +20,11 @@ from .media import (
 from .runninghub import WHITE_MODEL
 from .seedance import CHARACTER_IMAGE_FIELDS, MODELS, TASK_ID, Ark, ArkError, public_https
 from .store import JOB_GROUPS, QueueFull, RequestConflict
-from .control import SettingsConflict
+from .control import DEFAULTS, SettingsConflict
 from .console import COOKIE, register_console
 from .wallet import InsufficientPoints
 from .toapis import MODELS as RELAY_MODELS, TASK_ID as RELAY_TASK_ID, VIDEO_UPLOAD_LIMIT, check_references
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, capabilities, read_output_options
 from .worker import view_job
 
 
@@ -114,12 +115,8 @@ def read_spec(store, body, *, owner=None):
         req_id = str(UUID(body.get("request_id", "")))
     except (ValueError, AttributeError, TypeError):
         raise ValueError("请求单号格式不正确。") from None
-    model = body.get("model")
-    if not isinstance(model, str) or model not in MODELS:
-        raise ValueError("请选择 Seedance 2.0 或 2.5。")
-    duration = body.get("duration")
-    if type(duration) is not int or duration not in (5, 10, 15):
-        raise ValueError("生成时长请选择 5、10 或 15 秒。")
+    output = read_output_options(body)
+    model = output["model"]
     refs = body.get("references")
     if not isinstance(refs, dict) or "video" not in refs:
         raise ValueError("请提供参考视频。")
@@ -129,9 +126,13 @@ def read_spec(store, body, *, owner=None):
         raise ValueError("参考素材类型不支持。")
     spec = {
         "model": model,
-        "duration": duration,
+        "duration": output["duration"],
         "title": read_text(body.get("title", "视频复刻"), 160, "任务名称", required=True),
     }
+    # Omit the original fixed settings so old request IDs can still be replayed.
+    for name, default in (("resolution", DEFAULT_RESOLUTION), ("ratio", DEFAULT_RATIO)):
+        if output[name] != default:
+            spec[name] = output[name]
     for name, default in (("audio", False), ("grain", False), ("lock_hair", True)):
         value = body.get(name, default)
         if not isinstance(value, bool):
@@ -301,16 +302,18 @@ def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False)
         relay = worker.generation_provider == "toapis"
         auxiliary_allowed = not g.user or g.user["account_type"] == "internal"
         result = dict(
-            provider="ToAPIs 中转" if relay else "火山方舟", models=list(MODELS),
+            provider="ToAPIs 中转" if relay else "火山方舟",
             generation_provider="toapis" if relay else "ark", generation_ready=worker.generation.ready,
             local_video_ready=worker.local_video_ready, video_upload_limit=VIDEO_UPLOAD_LIMIT if relay else VIDEO_LIMIT,
             share_links_ready=worker.share_resolver.ready,
             image_edit_ready=bool(image_model and worker.ark.ready and auxiliary_allowed),
             white_model_ready=worker.runninghub.ready and auxiliary_allowed,
         )
+        settings = store.control.settings() if accounts else {**DEFAULTS, "default_model": "seedance-2.0"}
+        result.update({key: settings[key] for key in ("models", "default_model", "default_duration", "default_audio",
+                                                      "default_resolution", "default_ratio", "paused")})
+        result["video_options"] = capabilities()
         if accounts:
-            settings = store.control.settings()
-            result.update({key: settings[key] for key in ("models", "default_model", "default_duration", "default_audio", "paused")})
             result.update(managed=True, share_links_ready=settings["links_enabled"] and worker.share_resolver.ready)
         return jsonify(result)
 

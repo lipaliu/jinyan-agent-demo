@@ -10,6 +10,7 @@ from PIL import Image, ImageOps
 
 from .body_profile import describe_body
 from .media import IMAGE_LIMIT, MIB, MediaError, RESULT_LIMIT, inspect_image, video_container
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION
 
 
 ARK_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -63,9 +64,9 @@ def create_payload(spec, references, *, prompt=""):
         motion = "参考视频1的运镜、动作节奏与剪辑时机，动作自然衔接并在视频结束时落到指定姿态。"
     elif has_start:
         motion = "参考视频1的运镜、动作节奏与剪辑时机，从指定开场姿态自然过渡到后续动作。"
-    text = (
-        f"创作一支全新的竖屏时尚短片。{motion}避免复刻原片水印、文字、品牌标识和具体人物身份。"
-    )
+    ratio = spec.get("ratio", DEFAULT_RATIO)
+    framing = "由模型根据参考素材适配画幅。" if ratio == "adaptive" else f"按 {ratio} 画幅构图。"
+    text = f"创作一支全新的时尚短片。{framing}{motion}避免复刻原片水印、文字、品牌标识和具体人物身份。"
     if prompt:
         text += f" 工作台创作规范：{prompt}。"
     if spec.get("brief"):
@@ -116,7 +117,8 @@ def create_payload(spec, references, *, prompt=""):
     content[0]["text"] = text
     payload = {
         "model": MODELS[spec["model"]], "content": content, "duration": spec["duration"],
-        "ratio": "9:16", "resolution": "720p", "generate_audio": spec["audio"], "watermark": False,
+        "ratio": ratio, "resolution": spec.get("resolution", DEFAULT_RESOLUTION),
+        "generate_audio": spec["audio"], "watermark": False,
     }
     if spec["model"] == "seedance-2.5":
         payload["omni_reference_task_type"] = "reference"

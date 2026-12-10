@@ -7,6 +7,7 @@ import threading
 import time
 
 from .links import LinkError, ShareResolver
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION
 from .media import MediaError, RESULT_LIMIT, VIDEO_LIMIT, image_reference, model_video_constraints, probe_video, reserve_space
 from .runninghub import RunningHub, WHITE_MODEL
 from .seedance import PORTRAIT_ASSET_HINT, ArkError, create_payload, is_portrait_error
@@ -46,6 +47,8 @@ def view_job(job):
         "id": job["id"], "request_id": job["request_id"], "task_id": job["task_id"], "model": spec["model"],
         "provider": job["provider"],
         "title": spec["title"], "duration": spec["duration"], "state": job["state"],
+        "resolution": None if white_model else spec.get("resolution", DEFAULT_RESOLUTION),
+        "ratio": None if white_model else spec.get("ratio", DEFAULT_RATIO),
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
         "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
         "download_url": video + "?download=1" if video else None,

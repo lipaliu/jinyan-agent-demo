@@ -61,6 +61,55 @@ export function el(tag, className, text) {
   return node;
 }
 
+const videoFields = {
+  model: 'modelSelect', duration: 'durationSelect', resolution: 'resolutionSelect', ratio: 'ratioSelect',
+};
+
+export const resolutionLabel = value => value === '4k' ? '4K' : value;
+export const ratioLabel = value => value === 'adaptive' ? '自动适配' : value;
+
+export function fillOptions(control, options, selected, label = value => value) {
+  control.replaceChildren(...options.map(value => new Option(label(value), value)));
+  if (options.some(value => String(value) === String(selected))) control.value = selected;
+}
+
+export function fillDurations(control, range, selected) {
+  const { min, max } = range;
+  const seconds = Math.min(max, Math.max(min, Number(selected) || 10));
+  fillOptions(control, Array.from({ length: max - min + 1 }, (_, i) => min + i), seconds, value => value + ' 秒');
+}
+
+export function readVideoOptions() {
+  return Object.fromEntries(Object.entries(videoFields).map(([name, id]) => {
+    const value = byId(id).value;
+    return [name, name === 'duration' ? Number(value) : value];
+  }));
+}
+
+export function applyVideoOptions(config, selected = readVideoOptions()) {
+  if (!config?.video_options) return;
+  const { durations, resolutions, ratios } = config.video_options;
+  const model = config.models.includes(selected.model) ? selected.model : config.default_model;
+  byId('modelSelect').value = model;
+  fillDurations(byId('durationSelect'), durations[model], selected.duration || config.default_duration);
+  fillOptions(byId('resolutionSelect'), resolutions,
+    resolutions.includes(selected.resolution) ? selected.resolution : config.default_resolution, resolutionLabel);
+  fillOptions(byId('ratioSelect'), ratios, ratios.includes(selected.ratio) ? selected.ratio : config.default_ratio, ratioLabel);
+}
+
+export function videoOptionsLabel({ duration, resolution, ratio }) {
+  return [duration == null ? '' : duration + ' 秒', resolutionLabel(resolution), ratioLabel(ratio)].filter(Boolean).join(' · ');
+}
+
+export function addPreviewError(video, host) {
+  const hint = el('p', 'field-hint', '当前无法预览成片，可下载原 MP4 播放。');
+  hint.hidden = true;
+  hint.role = 'status';
+  host.append(hint);
+  video.addEventListener('error', () => { hint.hidden = false; });
+  video.addEventListener('loadedmetadata', () => { hint.hidden = true; });
+}
+
 function timing(job) {
   if (job.group !== 'active') return new Date(job.updated_at * 1000).toLocaleString('zh-CN', { hour12: false });
   const minutes = Math.floor(Math.max(0, Date.now() / 1000 - job.created_at) / 60);
@@ -73,7 +122,7 @@ function jobElement(job, onAction, canReconcile) {
   header.append(
     el('strong', '', job.title),
     el('span', 'field-hint', [job.white_model ? 'RunningHub 白模' : job.model.replace('seedance-', 'Seedance '),
-      job.duration == null ? '' : job.duration + ' 秒'].filter(Boolean).join(' · ')),
+      videoOptionsLabel(job)].filter(Boolean).join(' · ')),
     el('span', 'job-status status-' + job.group, job.label + (job.progress == null ? '' : ' · ' + job.progress + '%'))
   );
   item.append(header);
@@ -166,6 +215,7 @@ function jobElement(job, onAction, canReconcile) {
     video.playsInline = true;
     video.src = job.video_url;
     preview.append(video);
+    addPreviewError(video, preview);
     const link = el('a', 'link-btn', '下载 MP4');
     link.href = job.download_url;
     actions.append(preview, link);
@@ -233,19 +283,28 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
   const tosMessage = byId('tosMessage');
   const quoteBanner = byId('pointsQuote');
 
-  function quoteKey(model = byId('modelSelect').value, duration = byId('durationSelect').value) {
-    return model + ':' + duration;
+  function quoteKey({ model, duration, resolution, ratio } = readVideoOptions()) {
+    return [model, duration, resolution, ratio].join('|');
+  }
+
+  function showOutputHint() {
+    const { model, resolution } = readVideoOptions();
+    const hint = byId('outputHint');
+    if (!config?.video_options?.durations[model]) return;
+    const codecHint = resolution === '4k' || model === 'seedance-2.5' && resolution === '1080p';
+    hint.hidden = !codecHint;
+    hint.textContent = codecHint ? '高清成片可能采用 HEVC 编码。预览失败时可下载原文件。' : '';
   }
 
   async function refreshQuote() {
     if (!config?.managed) return;
     const attempt = ++quoteRequest;
-    const model = byId('modelSelect').value;
-    const duration = byId('durationSelect').value;
+    const selection = readVideoOptions();
+    const key = quoteKey(selection);
     try {
-      const quote = await api('/api/account/points-quote?' + new URLSearchParams({ model, duration }));
-      if (attempt !== quoteRequest || quoteKey() !== quoteKey(model, duration)) return;
-      priceQuote = { ...quote, key: quoteKey(model, duration) };
+      const quote = await api('/api/account/points-quote?' + new URLSearchParams(selection));
+      if (attempt !== quoteRequest || quoteKey() !== key) return;
+      priceQuote = { ...quote, key };
       quoteBanner.hidden = false;
       if (!quote.allowed) {
         quoteBanner.textContent = quote.blocked_reason;
@@ -269,19 +328,17 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     keyForm.hidden = relay || config.managed || config.generation_ready;
     tosForm.hidden = relay || config.managed || config.local_video_ready;
     byId('tosDetails').hidden = relay || Boolean(config.managed);
-    if (config.managed) {
-      const model = byId('modelSelect');
-      for (const option of model.options) {
-        option.disabled = !config.models.includes(option.value);
-        option.hidden = option.disabled;
-      }
-      if (!defaultsApplied || !config.models.includes(model.value)) model.value = config.default_model;
-      if (!defaultsApplied) {
-        byId('durationSelect').value = String(config.default_duration);
-        byId('chkSilent').checked = !config.default_audio;
-      }
+    for (const option of byId('modelSelect').options) {
+      option.disabled = !config.models.includes(option.value);
+      option.hidden = option.disabled;
+    }
+    if (defaultsApplied) applyVideoOptions(config);
+    else {
+      applyVideoOptions(config, {});
+      byId('chkSilent').checked = !config.default_audio;
       defaultsApplied = true;
     }
+    showOutputHint();
     byId('tosState').textContent = config.local_video_ready ? 'TOS 已启用' : '尚未配置 TOS';
     byId('characterAssets').hidden = relay;
     byId('relayCharacter').hidden = !relay;
@@ -508,7 +565,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     if (relay && video.file?.size > config.video_upload_limit) {
       throw new Error('ToAPIs 本地参考视频不得超过 50 MB。');
     }
-    const key = quoteKey(spec.model, spec.duration);
+    const key = quoteKey(spec);
     if (config.managed && (priceQuote?.key !== key || !priceQuote.allowed)) await refreshQuote();
     if (config.managed && priceQuote?.key !== key) throw new Error('请刷新积分预估后重试。');
     if (config.managed && !priceQuote.allowed) throw new Error(priceQuote.blocked_reason);
@@ -632,11 +689,13 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     if (!busy && message.classList.contains('warn') && /请上传参考视频|请输入.*视频直链/.test(message.textContent)) report('');
     updateButton();
   });
-  window.addEventListener('generation-controls', () => {
+  function selectionChanged() {
+    showOutputHint();
     if (formReady) void refreshQuote();
-  });
-  byId('modelSelect').addEventListener('change', refreshQuote);
-  byId('durationSelect').addEventListener('change', refreshQuote);
+  }
+  window.addEventListener('generation-controls', selectionChanged);
+  byId('modelSelect').addEventListener('input', () => applyVideoOptions(config));
+  for (const id of Object.values(videoFields)) byId(id).addEventListener('change', selectionChanged);
   historyMore.addEventListener('click', () => refreshHistory(true));
   byId('historyRefresh').addEventListener('click', () => refreshHistory());
   historyFilter.addEventListener('change', filterHistory);
@@ -673,6 +732,7 @@ export function mountGeneration(readForm, { hasVideo, onConfig, onReady }) {
     await Promise.all([loadConfig(), refreshHistory()]);
     await onReady(session);
     formReady = true;
+    showOutputHint();
     updateButton();
     void refreshQuote();
   }).catch(error => report(error.message, true));

@@ -871,7 +871,15 @@ details.mira-details > summary:hover {
   color: #51475b;
 }
 
+.gen-specs, .gen-switches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .gen-controls select {
+  min-height: 32px;
   background: #f8f5fa;
   border: 1px solid #dfd5e7;
   border-radius: 10px;
@@ -885,6 +893,11 @@ details.mira-details > summary:hover {
   align-items: center;
   gap: 5px;
   cursor: pointer;
+}
+
+#outputHint {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .btn-submit {
@@ -1843,11 +1856,23 @@ img.lib-swatch {
     background: #fff;
     box-shadow: 0 -4px 20px #20152d18;
   }
-  .generation-bar .gen-controls { gap: 5px; }
-  .generation-bar .gen-controls select { min-width: 0; }
-  .generation-bar .gen-controls label { font-size: 11px; }
-  .generation-bar .btn-submit { padding-inline: 10px; }
+  .generation-bar .gen-controls { display: contents; }
+  .generation-bar .gen-specs {
+    grid-area: 1 / 1 / 2 / -1;
+    display: grid;
+    grid-template-columns: minmax(112px, 1.5fr) minmax(56px, 1fr) minmax(63px, 1fr) minmax(79px, 1fr);
+    gap: 6px 8px;
+  }
+  .generation-bar .gen-field { display: grid; gap: 3px; font-size: 12px; min-width: 0; }
+  .generation-bar .gen-specs select { min-width: 0; width: 100%; padding-inline: 4px; min-height: 36px; }
+  .generation-bar .gen-switches { grid-area: 2 / 1; color: #51475b; font-size: 12px; }
+  .generation-bar .btn-submit { grid-area: 2 / 2; padding-inline: 12px; min-height: 36px; }
+  #outputHint { grid-column: 1 / -1; }
   #generationMessage, #pointsQuote { margin: 0; }
+}
+
+@media (max-width: 380px) {
+  .generation-bar .gen-specs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 #imagePreparationPreview {

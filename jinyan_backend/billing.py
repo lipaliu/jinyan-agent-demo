@@ -3,6 +3,7 @@ import json
 import time
 
 from .control import SettingsConflict
+from .video_options import DEFAULT_RATIO, DEFAULT_RESOLUTION, DURATION_LIMITS
 from .wallet import account_points, audit_event
 
 
@@ -124,11 +125,20 @@ class Billing:
                 f"""SELECT j.id,j.request_id,j.task_id,j.state,j.provider_usage,j.created_at,
                            ({pending}) AS provider_cost_pending, closure.evidence AS closure_evidence,
                           json_extract(j.spec,'$.title') AS title,json_extract(j.spec,'$.model') AS model,
+                          json_extract(j.spec,'$.duration') AS duration,json_extract(j.spec,'$.ratio') AS ratio,
+                          json_extract(j.spec,'$.resolution') AS resolution,
                           u.username AS owner,c.amount_fen,c.evidence,COALESCE(c.revision,0) AS revision,
                           p.points,p.state AS points_state,p.account_type AS points_account_type """
                 + selection + " ORDER BY j.created_at DESC,j.id DESC LIMIT 51 OFFSET ?", (*params, offset),
             ).fetchall()
-            return {"totals": dict(totals),
-                    "items": [{**row, "provider_usage": json.loads(row["provider_usage"]) if row["provider_usage"] else None}
-                              for row in rows[:50]],
+            items = []
+            for row in rows[:50]:
+                item = dict(row)
+                if item["provider_usage"]:
+                    item["provider_usage"] = json.loads(item["provider_usage"])
+                if item["model"] in DURATION_LIMITS:
+                    item["ratio"] = item["ratio"] or DEFAULT_RATIO
+                    item["resolution"] = item["resolution"] or DEFAULT_RESOLUTION
+                items.append(item)
+            return {"totals": dict(totals), "items": items,
                     "next_offset": offset + 50 if len(rows) > 50 else None}

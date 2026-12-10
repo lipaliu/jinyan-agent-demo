@@ -10,7 +10,7 @@ import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DB_FILENAME = "jinyan.sqlite3"
 KEY_FILENAME = "configuration.key"
 MANIFEST = "database-backup.json"
@@ -116,10 +116,10 @@ def check_database(path):
             column[1] for column in db.execute("PRAGMA table_info(users)")
         }:
             raise ValueError("当前版本的数据库缺少账号管理字段。")
-        if version == SCHEMA_VERSION and "example_url" not in {
+        if version == SCHEMA_VERSION and not {"example_url", "resolution", "ratio"} <= {
             column[1] for column in db.execute("PRAGMA table_info(templates)")
         }:
-            raise ValueError("当前版本的数据库缺少模板示例字段。")
+            raise ValueError("当前版本的数据库缺少模板示例或成片参数字段。")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in
                   ("users", "jobs", "assets", "points_ledger", "job_point_records", "point_orders") if name in tables}
         return {"schema_version": version, "expected_version": SCHEMA_VERSION, "encrypted_credentials": encrypted,
