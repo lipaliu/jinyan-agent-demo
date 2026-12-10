@@ -12,7 +12,7 @@ import {
   ParametricMannequinRenderer,
   renderMiniPoseSvg
 } from './mannequin3d.js';
-import { mountGeneration } from './generation.js';
+import { api, mountGeneration } from './generation.js';
 
 const state = {
   benchmark: BENCHMARKS[0],
@@ -341,12 +341,27 @@ export function selectAtlasReference(reference) {
   return 'personPicker';
 }
 
+export function useSavedPortrait(asset) {
+  state.atlasPortrait = null;
+  document.getElementById('characterAssetInput').value = 'asset://' + asset.asset_id;
+  renderCharacter();
+}
+
 export function useTemplate(template) {
   state.template = template;
   document.getElementById('appliedTemplate').hidden = !template;
   document.getElementById('appliedTemplateName').textContent = template ? '已应用模板 · ' + template.title : '';
   document.getElementById('jobTitle').placeholder = template?.title || '默认使用参考视频名';
   if (template) {
+    if (template.brief) {
+      document.getElementById('creativeBrief').value = template.brief;
+      const model = document.getElementById('modelSelect');
+      if ([...model.options].some(option => option.value === template.model && !option.disabled)) model.value = template.model;
+      document.getElementById('durationSelect').value = String(template.duration);
+      document.getElementById('chkSilent').checked = !template.audio;
+      renderVideo();
+      return;
+    }
     document.getElementById('creativeBrief').value = template.camera + '，' + template.lighting;
     const duration = Number.parseInt(template.duration, 10);
     document.getElementById('durationSelect').value = duration >= 13 ? '15' : '10';
@@ -433,6 +448,31 @@ function applyVideoAddress(value) {
 function bindEvents() {
   const videoFile = document.getElementById('videoFileInput');
   const videoUrl = document.getElementById('videoUrlInput');
+  const resolveShare = document.getElementById('resolveShareBtn');
+  resolveShare.addEventListener('click', async () => {
+    const share = videoUrl.value.trim();
+    if (!share) {
+      document.getElementById('generationMessage').textContent = '请粘贴公开作品的分享链接。';
+      return;
+    }
+    resolveShare.disabled = true;
+    const status = document.getElementById('generationMessage');
+    status.textContent = '正在解析公开作品…';
+    try {
+      const result = await api('/api/links/resolve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: share }),
+      });
+      if (videoUrl.value.trim() !== share) return;
+      videoUrl.value = result.url;
+      document.getElementById('videoFileInput').value = '';
+      pickVideo({ url: result.url }, '已解析参考视频', '提交时由方舟读取');
+      status.textContent = '已选中解析后的参考视频。';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      resolveShare.disabled = false;
+    }
+  });
   videoFile.addEventListener('change', (event) => {
     const file = event.target.files?.[0];
     if (!file) return;

@@ -6,6 +6,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from .control import Control, migrate
+
 
 WAITING = ("queued", "provider_queued", "running", "downloading")
 JOB_GROUPS = {
@@ -18,6 +20,10 @@ SUBMISSION_UNKNOWN = "上游是否受理待核对。请核对方舟任务记录�
 
 
 class RequestConflict(Exception):
+    pass
+
+
+class QueueFull(ValueError):
     pass
 
 
@@ -60,6 +66,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_schedule ON jobs(state, next_at);
                 CREATE INDEX IF NOT EXISTS jobs_history ON jobs(created_at DESC);
             """)
+            migrate(db)
+        self.control = Control(self)
 
     @contextmanager
     def connection(self):
@@ -71,27 +79,34 @@ class Store:
         finally:
             db.close()
 
-    def create(self, request_id, spec):
+    def create(self, request_id, spec, *, owner=None, config=None):
         encoded = json.dumps(spec, ensure_ascii=False, sort_keys=True)
         key = uuid4().hex
         now = time.time()
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE request_id=?", (request_id,)).fetchone()
+            if row:
+                if row["owner_id"] != owner or row["spec"] != encoded:
+                    raise RequestConflict
+                return dict(row)
+            if config and owner:
+                pending = db.execute("SELECT count(*) FROM jobs WHERE owner_id=? AND state='queued'", (owner,)).fetchone()
+                if pending[0] >= config["max_queued_per_user"]:
+                    raise QueueFull("等待中的任务已到账号上限。")
             db.execute(
-                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at)
-                   VALUES (?, ?, ?, 'queued', ?, ?, ?) ON CONFLICT(request_id) DO NOTHING""",
-                (key, request_id, encoded, now, now, now),
+                """INSERT INTO jobs (id, request_id, spec, state, created_at, updated_at, next_at, owner_id, config)
+                   VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                (key, request_id, encoded, now, now, now, owner, json.dumps(config, ensure_ascii=False) if config else None),
             )
-            row = db.execute("SELECT * FROM jobs WHERE request_id = ?", (request_id,)).fetchone()
-            if row["spec"] != encoded:
-                raise RequestConflict
-            return dict(row)
+            return dict(db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone())
 
-    def request_receipt(self, request_id, spec):
+    def request_receipt(self, request_id, spec, *, owner=None):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM jobs WHERE request_id = ?", (request_id,)).fetchone()
+            row = db.execute("SELECT * FROM jobs WHERE request_id=?", (request_id,)).fetchone()
         if row is None:
             return None
-        if json.loads(row["spec"]) != spec:
+        if row["owner_id"] != owner or json.loads(row["spec"]) != spec:
             raise RequestConflict
         return dict(row)
 
@@ -100,16 +115,20 @@ class Store:
             row = db.execute("SELECT * FROM jobs WHERE id = ?", (key,)).fetchone()
             return dict(row) if row else None
 
-    def history(self, limit, offset, *, states=(), search="", before=None):
+    def history(self, limit, offset, *, states=(), search="", before=None, owner=None):
         filters = []
         values = []
+        if owner is not None:
+            filters.append("owner_id=?")
+            values.append(owner)
         if states:
             filters.append("state IN (" + ",".join("?" for _ in states) + ")")
             values.extend(states)
         if search:
             filters.append("""(instr(lower(json_extract(spec, '$.title')), lower(?)) > 0
-                OR instr(lower(id), lower(?)) > 0 OR instr(lower(COALESCE(task_id, '')), lower(?)) > 0)""")
-            values.extend((search, search, search))
+                OR instr(lower(id), lower(?)) > 0 OR instr(lower(COALESCE(task_id, '')), lower(?)) > 0
+                OR instr(lower(request_id), lower(?)) > 0)""")
+            values.extend((search,) * 4)
         if before:
             filters.append("(created_at, id) < (?, ?)")
             values.extend(before)
@@ -120,8 +139,21 @@ class Store:
                 (*values, limit, offset)
             )]
 
-    def next_job(self):
+    def next_job(self, config=None):
         with self.connection() as db:
+            if config:
+                active = ("preparing", "submitting", "provider_queued", "running")
+                total = db.execute("SELECT count(*) FROM jobs WHERE state IN (?,?,?,?)", active).fetchone()[0]
+                row = db.execute(
+                    """SELECT * FROM jobs AS j WHERE state IN (?,?,?,?) AND next_at<=?
+                       AND (state!='queued' OR (? AND (
+                            SELECT count(*) FROM jobs WHERE owner_id IS j.owner_id AND state IN (?,?,?,?)
+                       ) < ?))
+                       ORDER BY next_at, created_at LIMIT 1""",
+                    (*WAITING, time.time(), not config["paused"] and total < config["max_active"],
+                     *active, config["max_active_per_user"]),
+                ).fetchone()
+                return dict(row) if row else None
             row = db.execute(
                 """SELECT * FROM jobs WHERE state IN (?, ?, ?, ?) AND next_at <= ?
                    ORDER BY next_at, created_at LIMIT 1""", (*WAITING, time.time())
@@ -133,8 +165,10 @@ class Store:
         with self.connection() as db:
             db.execute(
                 """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
-                   updated_at = ?, next_at = ?, attempts = ? WHERE id = ?""",
-                (state, task_id, error, now, now + delay, attempts, key)
+                   updated_at = ?, next_at = ?, attempts = ?,
+                   provider_started_at=COALESCE(provider_started_at, CASE WHEN ? IS NOT NULL THEN ? END)
+                   WHERE id = ?""",
+                (state, task_id, error, now, now + delay, attempts, task_id, now, key)
             )
 
     def transition(self, key, previous, state, *, task_id=None, error=None, delay=0):
@@ -143,8 +177,10 @@ class Store:
             with self.connection() as db:
                 changed = db.execute(
                     """UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id), error = ?,
-                       updated_at = ?, next_at = ?, attempts = 0 WHERE id = ? AND state = ?""",
-                    (state, task_id, error, now, now + delay, key, previous),
+                       updated_at = ?, next_at = ?, attempts = 0,
+                       provider_started_at=CASE WHEN ? IN ('provider_queued','running') THEN ? ELSE provider_started_at END
+                       WHERE id = ? AND state = ?""",
+                    (state, task_id, error, now, now + delay, state, now, key, previous),
                 ).rowcount
         except sqlite3.IntegrityError as exc:
             raise RequestConflict from exc
@@ -162,33 +198,43 @@ class Store:
                 (SUBMISSION_UNKNOWN, now)
             )
 
-    def add_asset(self, asset, *, scene=False):
+    def add_asset(self, asset, *, scene=False, owner=None):
         values = (
             asset["id"], asset["kind"], asset["name"], asset["filename"], asset["mime"],
-            asset["size"], json.dumps(asset["metadata"]),
+            asset["size"], json.dumps(asset["metadata"]), owner,
         )
         with self.connection() as db:
-            db.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+            db.execute("INSERT INTO assets(id,kind,name,filename,mime,size,metadata,owner_id) VALUES (?,?,?,?,?,?,?,?)", values)
             if scene:
                 db.execute("INSERT INTO scenes (asset_id, created_at) VALUES (?, ?)", (asset["id"], time.time()))
 
-    def scene_assets(self, key=None):
+    def scene_assets(self, key=None, *, owner=None):
         with self.connection() as db:
             return [dict(row) for row in db.execute(
-                """SELECT assets.id, assets.name, assets.filename, assets.mime
+                """SELECT assets.id, assets.name, assets.filename, assets.mime, assets.owner_id, scenes.shared
                    FROM scenes JOIN assets ON scenes.asset_id = assets.id
-                   WHERE (? IS NULL OR assets.id = ?)
-                   ORDER BY scenes.created_at DESC, assets.id DESC""", (key, key)
+                   WHERE (? IS NULL OR assets.id = ?) AND (? IS NULL OR assets.owner_id=? OR scenes.shared=1)
+                   ORDER BY scenes.created_at DESC, assets.id DESC""", (key, key, owner, owner)
             )]
 
     def asset(self, key):
         with self.connection() as db:
-            row = db.execute("SELECT * FROM assets WHERE id = ?", (key,)).fetchone()
+            row = db.execute("SELECT assets.*, COALESCE(scenes.shared,0) AS shared FROM assets "
+                             "LEFT JOIN scenes ON scenes.asset_id=assets.id WHERE assets.id=?", (key,)).fetchone()
             if row is None:
                 return None
             asset = dict(row)
             asset["metadata"] = json.loads(asset["metadata"])
             return asset
+
+    def record_usage(self, key, usage):
+        if not isinstance(usage, dict):
+            return
+        numbers = {name: usage[name] for name in ("completion_tokens", "total_tokens", "input_tokens", "output_tokens")
+                   if type(usage.get(name)) is int and 0 <= usage[name] < 2**53}
+        if numbers:
+            with self.connection() as db:
+                db.execute("UPDATE jobs SET provider_usage=? WHERE id=?", (json.dumps(numbers), key))
 
     def output(self, key):
         return self.results / (key + ".mp4")

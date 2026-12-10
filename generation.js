@@ -17,7 +17,9 @@ export async function api(path, options) {
   }
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
-    throw new ApiError(data?.error || '后端响应异常，暂时无法核对结果。', response.ok ? 0 : response.status);
+    const ident = response.headers.get('X-Request-Id');
+    const label = data?.error || '后端响应异常，暂时无法核对结果。';
+    throw new ApiError(ident ? label + '（请求 ' + ident + '）' : label, response.ok ? 0 : response.status);
   }
   return data;
 }
@@ -37,7 +39,7 @@ export function el(tag, className, text) {
   return node;
 }
 
-function jobElement(job, onAction) {
+function jobElement(job, onAction, canReconcile) {
   const item = el('article', 'run-item');
   const header = el('div', 'run-heading');
   header.append(
@@ -76,8 +78,13 @@ function jobElement(job, onAction) {
     queued: ['cancel', '取消未提交任务'],
     query_failed: ['resume', '恢复查询'],
     archive_failed: ['resume', '重新归档'],
-    submit_unknown: ['reconcile', '关联方舟单号'],
+    submit_unknown: canReconcile ? ['reconcile', '关联方舟单号'] : null,
   }[job.state];
+  if (job.state === 'submit_unknown' && !canReconcile) {
+    const link = el('a', 'link-btn', '联系管理员核对');
+    link.href = '/account';
+    item.append(link);
+  }
   if (action) {
     const form = el('form', 'run-actions');
     const input = action[0] === 'reconcile' ? el('input', 'input') : null;
@@ -130,11 +137,16 @@ export function mountGeneration(readForm) {
   let config = null;
   let busy = false;
   let pending = null;
-  const pendingKey = 'jinyan-pending-job';
-  try {
-    pending = JSON.parse(sessionStorage.getItem(pendingKey));
-  } catch {
-    // A blocked session store still permits in-page retries.
+  let pendingKey = 'jinyan-pending-job';
+  let defaultsApplied = false;
+  let canReconcile = false;
+
+  function readPending() {
+    try {
+      pending = JSON.parse(sessionStorage.getItem(pendingKey));
+    } catch {
+      // A blocked session store still permits in-page retries.
+    }
   }
 
   function savePending(value) {
@@ -166,8 +178,23 @@ export function mountGeneration(readForm) {
   const tosMessage = byId('tosMessage');
 
   function showConfig() {
-    keyForm.hidden = config.generation_ready;
-    tosForm.hidden = config.local_video_ready;
+    keyForm.hidden = config.managed || config.generation_ready;
+    tosForm.hidden = config.managed || config.local_video_ready;
+    byId('tosDetails').hidden = Boolean(config.managed);
+    byId('resolveShareBtn').hidden = !config.links_enabled;
+    if (config.managed) {
+      const model = byId('modelSelect');
+      for (const option of model.options) {
+        option.disabled = !config.models.includes(option.value);
+        option.hidden = option.disabled;
+      }
+      if (!defaultsApplied || !config.models.includes(model.value)) model.value = config.default_model;
+      if (!defaultsApplied) {
+        byId('durationSelect').value = String(config.default_duration);
+        byId('chkSilent').checked = !config.default_audio;
+      }
+      defaultsApplied = true;
+    }
     byId('tosState').textContent = config.local_video_ready ? 'TOS 已启用' : '尚未配置 TOS';
     updateButton();
   }
@@ -178,7 +205,7 @@ export function mountGeneration(readForm) {
   }
 
   function updateButton() {
-    button.disabled = busy || !config?.generation_ready;
+    button.disabled = busy || (!pending && (!config?.generation_ready || config.paused));
     button.textContent = busy ? '正在提交…' : pending ? '重查上次提交' : '开始生成';
   }
 
@@ -187,7 +214,9 @@ export function mountGeneration(readForm) {
       config = await api('/api/config');
       showConfig();
       if (!config.generation_ready) {
-        report('火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
+        report(config.managed ? '方舟尚未就绪，请联系管理员。' : '火山方舟 API Key 尚未配置，请在上方验证金颜专用 Key。', true);
+      } else if (config.paused) {
+        report('管理员已暂停接收新任务。', true);
       } else if (!config.local_video_ready) {
         report('可使用 HTTPS 视频文件直链或方舟素材 ID。本地视频上传需要配置私有 TOS。');
       }
@@ -220,7 +249,7 @@ export function mountGeneration(readForm) {
       return null;
     }
     if (existing?.job.updated_at === job.updated_at && existing.job.state === job.state) return existing.node;
-    const node = jobElement(job, runAction);
+    const node = jobElement(job, runAction, canReconcile);
     if (existing) existing.node.replaceWith(node);
     visibleJobs.set(job.id, { node, job });
     return node;
@@ -304,7 +333,7 @@ export function mountGeneration(readForm) {
   }
 
   async function submit() {
-    if (busy || !config?.generation_ready) return;
+    if (busy || (!pending && (!config?.generation_ready || config.paused))) return;
     busy = true;
     updateButton();
     try {
@@ -394,7 +423,16 @@ export function mountGeneration(readForm) {
     else for (const video of strip.querySelectorAll('video')) video.pause();
   });
   updateButton();
-  loadConfig();
+  api('/api/account/session').then(session => {
+    if (session.enabled && !session.user) {
+      location.replace('/login');
+      return;
+    }
+    if (session.user) pendingKey += ':' + session.user.id;
+    canReconcile = !session.enabled || session.user?.role === 'admin';
+    readPending();
+    return loadConfig();
+  }).catch(error => report(error.message, true));
   setInterval(() => {
     if (!document.hidden) refreshHistory();
   }, 3000);

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>金颜 Agent</title>
+  <link rel="stylesheet" href="/console.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">金颜 <span>Agent</span></a>
+    <nav aria-label="工作台">
+      <a href="/" data-signed hidden>创作</a>
+      <a href="/history" data-signed hidden>我的任务</a>
+      <a href="/account" data-signed hidden>账号</a>
+      <a href="/admin" id="admin-link" hidden>管理后台</a>
+      <button type="button" id="logout" data-signed hidden>退出</button>
+    </nav>
+  </header>
+  <main>
+    <section id="login-page" class="login card" hidden>
+      <h1>登录金颜</h1>
+      <p>使用管理员分配的账号进入创作工作台。</p>
+      <form id="login-form" class="fields">
+        <label>账号<input name="username" autocomplete="username" required maxlength="32"></label>
+        <label>密码<input type="password" name="password" autocomplete="current-password" required maxlength="128"></label>
+        <button class="primary">登录</button>
+      </form>
+      <p id="login-message" class="message" role="status"></p>
+    </section>
+    <section id="account-page" hidden>
+      <h1>我的账号</h1>
+      <p id="account-name"></p>
+      <div class="grid">
+        <section class="card">
+          <h2>公告</h2>
+          <div id="notices"></div>
+          <h2>账户安全</h2>
+          <form id="password-form" class="fields">
+            <label>当前密码<input type="password" name="previous" autocomplete="current-password" maxlength="128" required></label>
+            <label>新密码<input type="password" name="replacement" autocomplete="new-password" minlength="10" maxlength="128" required></label>
+            <button class="primary">修改密码</button>
+            <p class="message" role="status"></p>
+          </form>
+        </section>
+        <section class="card">
+          <h2>反馈</h2>
+          <form id="feedback-form" class="fields">
+            <label>问题描述<textarea name="message" rows="4" maxlength="2000" required></textarea></label>
+            <label>我的任务编号（选填）<input name="job_id" maxlength="32"></label>
+            <label>错误提示中的请求编号（选填）<input name="request_id" maxlength="32"></label>
+            <button class="primary">提交反馈</button>
+            <p class="message" role="status"></p>
+          </form>
+          <div id="my-feedback"></div>
+        </section>
+      </div>
+    </section>
+    <section id="admin-page" hidden>
+      <h1>管理后台</h1>
+      <nav id="admin-nav" class="tabs" aria-label="管理分区">
+        <button type="button" data-tab="overview">运行总览</button>
+        <button type="button" data-tab="settings">生成配置</button>
+        <button type="button" data-tab="jobs">全部任务</button>
+        <button type="button" data-tab="templates">复刻模板</button>
+        <button type="button" data-tab="assets">素材管理</button>
+        <button type="button" data-tab="users">账号</button>
+        <button type="button" data-tab="community">公告与反馈</button>
+        <button type="button" data-tab="operations">操作与请求</button>
+      </nav>
+      <p id="admin-message" class="message" role="status"></p>
+      <div id="admin-content"></div>
+    </section>
+  </main>
+  <script type="module" src="/console.js"></script>
+</body>
+</html>

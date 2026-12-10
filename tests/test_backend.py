@@ -65,7 +65,7 @@ class BackendTests(unittest.TestCase):
         self.store = Store(Path(self.temp.name))
         self.ark = StubArk(self.clip)
         self.worker = Worker(self.store, self.ark, None, poll_seconds=0)
-        self.app = create_app(self.worker)
+        self.app = create_app(self.worker, accounts=False)
         self.client = self.app.test_client()
         self.spec = {
             "request_id": str(uuid4()), "title": "测试复刻", "model": "seedance-2.5",
@@ -112,7 +112,7 @@ class BackendTests(unittest.TestCase):
         with self.client.get(scene["image_url"]) as image:
             self.assertEqual(image.data, self.image)
             self.assertEqual(image.mimetype, "image/png")
-        reopened = create_app(Worker(Store(self.store.root), self.ark, None)).test_client()
+        reopened = create_app(Worker(Store(self.store.root), self.ark, None), accounts=False).test_client()
         self.assertEqual(reopened.get("/api/scenes").json["items"], [scene])
         self.spec["references"]["scene"] = {"upload_id": scene["id"]}
         self.submit()
@@ -282,7 +282,7 @@ class BackendTests(unittest.TestCase):
         self.worker.tick()
         self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json["state"], "downloading")
         self.worker.tick()
-        api = create_app(Worker(Store(self.store.root), self.ark, None, poll_seconds=0)).test_client()
+        api = create_app(Worker(Store(self.store.root), self.ark, None, poll_seconds=0), accounts=False).test_client()
         job = api.get("/api/jobs").json["jobs"][0]
         self.assertEqual(job["state"], "succeeded")
         self.assertEqual(job["progress"], 100)
@@ -428,7 +428,7 @@ class BackendTests(unittest.TestCase):
     def test_session_key_registration_requires_read_only_auth_and_never_returns_key(self):
         http = Mock()
         ark = Ark("", http=http)
-        client = create_app(Worker(self.store, ark, None)).test_client()
+        client = create_app(Worker(self.store, ark, None), accounts=False).test_client()
         key = "dummy-test-key-for-jinyan-only"
         http.request.return_value.status_code = 401
         self.assertEqual(client.post("/api/config/ark", json={"key": key}).status_code, 401)

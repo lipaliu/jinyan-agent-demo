@@ -2,6 +2,7 @@
 import json
 import logging
 import threading
+import time
 
 from .media import MediaError, RESULT_LIMIT, image_reference, probe_video, reserve_space
 from .seedance import ArkError, create_payload
@@ -32,12 +33,14 @@ def view_job(job):
     progress, label = STATUS_EXPLAINED[job["state"]]
     video = f"/api/jobs/{job['id']}/video" if job["state"] == "succeeded" else None
     return {
-        "id": job["id"], "task_id": job["task_id"], "model": spec["model"],
+        "id": job["id"], "request_id": job["request_id"], "task_id": job["task_id"], "model": spec["model"],
         "title": spec["title"], "duration": spec["duration"], "state": job["state"],
         "progress": progress, "label": label, "error": job["error"], "video_url": video,
         "group": next((group for group, states in JOB_GROUPS.items() if job["state"] in states), ""),
         "download_url": video + "?download=1" if video else None,
         "created_at": job["created_at"], "updated_at": job["updated_at"],
+        "owner_id": job.get("owner_id"),
+        "usage": json.loads(job["provider_usage"]) if job.get("provider_usage") else None,
     }
 
 
@@ -47,11 +50,13 @@ class Worker:
         self.ark = ark
         self.storage = storage
         self.poll_seconds = poll_seconds
+        self.managed = False
+        self.credentials_lock = threading.Lock()
 
     def recover(self):
         self.store.recover()
 
-    def resolve_references(self, spec):
+    def resolve_references(self, spec, *, expires=86400):
         references = {}
         for role, reference in spec["references"].items():
             if "asset_id" in reference:
@@ -64,7 +69,10 @@ class Worker:
                     raise MediaError("本地参考素材记录已丢失，请重新上传。")
                 path = self.store.uploads / item["filename"]
                 if role == "video":
-                    references[role] = self.storage.stage(path, item["mime"])
+                    if expires == 86400:
+                        references[role] = self.storage.stage(path, item["mime"])
+                    else:
+                        references[role] = self.storage.stage(path, item["mime"], expires=expires)
                 else:
                     references[role] = image_reference(path, item["mime"])
         return references
@@ -77,17 +85,26 @@ class Worker:
         if not self.store.transition(job["id"], "queued", "preparing"):
             return
         reserve_space(self.store.root, RESULT_LIMIT)
-        payload = create_payload(spec, self.resolve_references(spec))
+        config = json.loads(job["config"]) if job.get("config") else {}
+        payload = create_payload(spec, self.resolve_references(spec, expires=config.get("tos_expires", 86400)),
+                                 prompt=config.get("prompt", ""))
         self.store.update(job["id"], "submitting")
         receipt = self.ark.create(payload)
-        self.store.update(job["id"], "provider_queued", task_id=receipt, delay=self.poll_seconds)
+        self.store.update(job["id"], "provider_queued", task_id=receipt, delay=config.get("poll_seconds", self.poll_seconds))
 
     def poll(self, job):
+        config = json.loads(job["config"]) if job.get("config") else {}
+        maximum_wait = config.get("provider_wait_minutes", 0)
+        if maximum_wait and job.get("provider_started_at") and time.time() - job["provider_started_at"] > maximum_wait * 60:
+            self.store.update(job["id"], "query_failed", error="等待超过后台设定的时限，仍可按原单号恢复查询。")
+            return
         raw = self.ark.query(job["task_id"])
+        self.store.record_usage(job["id"], raw.get("usage"))
         state = raw.get("status")
         key = job["id"]
         if state in ("queued", "running"):
-            self.store.update(key, "provider_queued" if state == "queued" else "running", delay=self.poll_seconds)
+            self.store.update(key, "provider_queued" if state == "queued" else "running",
+                              delay=config.get("poll_seconds", self.poll_seconds))
         elif state == "succeeded":
             self.store.update(key, "downloading")
         elif state == "failed":
@@ -107,6 +124,7 @@ class Worker:
         if not result.is_file():
             reserve_space(self.store.root, RESULT_LIMIT)
             response = self.ark.query(job["task_id"])
+            self.store.record_usage(job["id"], response.get("usage"))
             content = response.get("content")
             url = content.get("video_url") if isinstance(content, dict) else None
             if not url:
@@ -136,10 +154,11 @@ class Worker:
     def tick(self):
         if not self.ark.ready:
             return False
-        job = self.store.next_job()
+        job = self.store.next_job(self.store.control.settings() if self.managed else None)
         if not job:
             return False
         state = job["state"]
+        config = json.loads(job["config"]) if job.get("config") else {}
         try:
             if state == "queued":
                 self.submit(job)
@@ -152,9 +171,9 @@ class Worker:
                 self.store.update(job["id"], "submit_unknown", error=SUBMISSION_UNKNOWN)
             elif error.status in (401, 403) and state != "queued":
                 self.store.update(job["id"], state, error=str(error), delay=30)
-            elif error.retryable and state != "queued" and job["attempts"] + 1 < RETRY_LIMIT:
+            elif error.retryable and state != "queued" and job["attempts"] + 1 < config.get("retry_limit", RETRY_LIMIT):
                 attempts = job["attempts"] + 1
-                delay = min(300, self.poll_seconds * (2 ** attempts))
+                delay = min(300, config.get("poll_seconds", self.poll_seconds) * (2 ** attempts))
                 self.store.update(job["id"], state, error=str(error), delay=delay, attempts=attempts)
             else:
                 self.report_failure(job, str(error))

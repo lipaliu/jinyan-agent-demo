@@ -8,10 +8,13 @@
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --port 18800 --prompt-key
+python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --init-admin administrator
+python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --port 18800
 ```
 
-然后访问 [本地工作台](http://127.0.0.1:18800/)。
+然后访问 [本地工作台](http://127.0.0.1:18800/) 并登录。首个管理员接管旧版工作台里的任务和素材。管理员可以在「管理后台 → 账号」新增用户。用户的历史、成片、参考素材和反馈按账号隔离。
+
+仅本机单人演示可加 --local-demo，继续使用原来的工作台表单。正式服务默认启用账号。管理员遗忘密码时，可在主机终端用 --reset-admin-password 指定账号重设。
 
 - 爆款复刻可设置参考视频、穿搭、人物、场景、姿势、任务名称和复刻要求。
 - 爆款库由本地模板组成，可搜索、按类型筛选并带入工作台。使用模板后仍需选择参考视频。
@@ -21,9 +24,18 @@ python -m jinyan_backend --data-dir D:/Mira/local-data/jinyan-agent/workbench --
 
 部署在服务器时加上 --production，使用 Waitress 处理 HTTP。服务监听回环地址，可通过 SSH 加密转发访问。/api/health 检查 Web，/api/ready 检查任务进程和数据库，并单独报告方舟和 TOS 配置状态。
 
+## 管理后台
+
+- 「运行总览」检查 Worker、数据库、磁盘和连接状态。方舟验证仅查询任务列表，TOS 验证仅检查 Bucket。验证和保存分开，已有待恢复任务时应处理完再更换方舟账号凭据。
+- 「生成配置」管理开放模型、默认模型与时长、音频默认值、工作台提示词、排队与并发、查询和重试参数、参考签名时效。提示词预览使用模拟素材，直接运行同一套提示词拼装。已有任务保留提交时的提示词和调度参数，暂停接单后继续查询和归档已受理的任务。
+- 「复刻模板」发布金颜自己的模型、时长、音频与复刻要求，发布后从创作端爆款库带入表单。「素材管理」管理共享场景和已保存的方舟授权人物引用。
+- 「全部任务」按状态、账号、任务名称和单号查找。管理员可以核对结果不明的原方舟单号，任务所有者可恢复已有单号的查询和归档。用量只展示方舟实际返回的字段，无凭证时标记为暂无用量。
+- 「公告与反馈」负责发布消息及跟进用户反馈。「操作与请求」可用错误提示里的请求编号找到接口和状态。
+- 如需解析抖音、小红书、快手公开单条视频，在总览保存专用 TikHub 凭据，并在生成配置开启。解析仅从提供方取视频地址，使用普通直链或上传文件仍沿用原流程。解析凭据验证需要实际调用提供方，测试环境可以用模拟响应验证。
+
 ## 方舟专用 Key
 
-在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。移除启动命令中的 --prompt-key 后，也可在本机工作台的密码框输入密钥。后端先查询任务列表验证鉴权，成功后只保存在进程内存，重启需重新输入。已有密钥管理设施可以通过进程环境变量 JINYAN_ARK_API_KEY 提供密钥。
+在 [火山方舟 API Key 管理](https://ark.volcengine.com/region:cn-beijing/apikey) 选择目标项目，创建普通模型调用 Key，并开通 Seedance 2.0 和 2.5。可将 Key 权限限制为这两个模型。正式启用账号后，到「管理后台 → 运行总览」验证并保存密钥。已有密钥管理设施可以通过 JINYAN_ARK_API_KEY 提供初始值，后台保存后优先使用已保存的配置。
 
 | 工作台选项 | 方舟模型 ID |
 | --- | --- |
@@ -43,12 +55,12 @@ python -m jinyan_backend --check-key --prompt-key
 - 在「姿势参考」选择「静态参考 / 起始姿」，可从 [RuiC-PoseAtlas](https://hruiccc.github.io/RuiC-PoseAtlas/?lang=zh) 选择姿势和视角。姿势图引导开场体态，参考视频提供后续动作节奏和运镜。 [原作者使用规则](https://ai-pose-gallery.pages.dev/)
 - 图鉴虚构人像从原站按编号引用，提交后由方舟审核。真人素材使用现有的授权 ID 入口。 [人像原站](https://ai-portrait-gallery.pages.dev/) · [方舟肖像指南](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
 - 使用真人形象先在方舟完成授权，并填入相应的素材 ID。素材权限取决于方舟项目和授权配置。 [素材授权说明](https://docs.volcengine.com/docs/ark/seedance-portrait-asset-guide?lang=zh)
-- 本地视频上传可复用华北 2（北京）或华东 2（上海）的私有 TOS 桶。在工作台「本地视频上传」填写地域、桶名、AK、SK 和可选 STS Token。表单凭据只存进程内存。服务进程也可读取 JINYAN_TOS_REGION、JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。未指定地域时默认北京。
+- 本地视频上传可复用华北 2（北京）或华东 2（上海）的私有 TOS 桶。在管理后台填写地域、桶名、AK、SK 和可选 STS Token。本机单人演示可继续使用工作台里的表单。服务进程也可读取 JINYAN_TOS_REGION、JINYAN_TOS_BUCKET、JINYAN_TOS_AK、JINYAN_TOS_SK 和 JINYAN_TOS_TOKEN。未指定地域时默认北京。
 - 配置验证需要桶级 HeadBucket 权限，生成需要专用前缀 jinyan/references/ 的 PutObject 和 GetObject 权限。方舟通过有效期 24 小时的预签名链接读取视频。上海桶使用公网签名。使用北京桶且已验证方舟能访问内网端点时，可将 JINYAN_TOS_INTERNAL 设为 1。 [TOS 预签名说明](https://docs.volcengine.com/docs/torch-object-storage/generalpresigned-python-sdk?lang=zh)
 
 ## 任务和数据
 
-工作台按真实建单、上游排队、生成、下载归档等阶段显示进度。浏览器刷新和后端重启后可以继续查看历史。SQLite 记录、本地上传和 MP4 成片位于指定数据目录。服务仅监听本机，同一数据目录只可运行一个工作进程。
+工作台按真实建单、上游排队、生成、下载归档等阶段显示进度。浏览器刷新和后端重启后可以继续查看历史。SQLite 记录、本地上传和 MP4 成片位于指定数据目录。服务仅监听本机，同一数据目录只可运行一个工作进程。后台保存的凭据在 SQLite 中加密，备份和恢复时需同时保留数据目录下的 configuration.key，禁止把密钥文件加入 Git。
 
 提交响应不明确时，任务显示「提交结果待核对」并保留本地单号。如果方舟已有对应视频任务，在记录里填入方舟单号，金颜会核对模型、创建时间和单号归属，再继续查询原任务。未开始上传或提交的本地任务可以取消。
 

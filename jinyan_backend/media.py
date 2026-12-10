@@ -93,7 +93,7 @@ def inspect_image(path):
     return extension, mime, {"width": width, "height": height}
 
 
-def save_upload(store, kind, upload, *, scene=False):
+def save_upload(store, kind, upload, *, scene=False, owner=None):
     media_id = uuid4().hex
     part = store.uploads / (media_id + ".part")
     target = None
@@ -120,7 +120,7 @@ def save_upload(store, kind, upload, *, scene=False):
             "id": media_id, "kind": kind, "name": Path(upload.filename or "").name[:160],
             "filename": filename, "mime": mime, "size": size, "metadata": metadata,
         }
-        store.add_asset(asset, scene=scene)
+        store.add_asset(asset, scene=scene, owner=owner)
         return asset
     except Exception:
         if target is not None:
@@ -163,7 +163,9 @@ class TosStorage:
         options = dict(security_token=token, max_retry_count=1, connection_time=6, socket_timeout=20)
         client = tos.TosClientV2(access, secret, f"tos-{region}.volces.com", region, **options)
         signer = tos.TosClientV2(access, secret, PRIVATE_TOS_ENDPOINT, region, **options) if internal else client
-        return cls(client, signer, bucket)
+        storage = cls(client, signer, bucket)
+        storage.region = region
+        return storage
 
     def check_bucket(self):
         import tos
@@ -179,7 +181,7 @@ class TosStorage:
         except tos.exceptions.TosError:
             raise MediaError("无法连接 TOS，请核对桶的地域并稍后重试。") from None
 
-    def stage(self, path, mime):
+    def stage(self, path, mime, *, expires=86400):
         import tos
 
         key = f"jinyan/references/{path.name}"
@@ -187,7 +189,7 @@ class TosStorage:
             with path.open("rb") as stream:
                 self.client.put_object(self.bucket, key, content=stream, content_type=mime)
             signed = self.signer.pre_signed_url(
-                tos.HttpMethodType.Http_Method_Get, self.bucket, key, expires=86_400
+                tos.HttpMethodType.Http_Method_Get, self.bucket, key, expires=expires
             ).signed_url
         except tos.exceptions.TosServerError as error:
             raise MediaError(f"参考视频上传到 TOS 失败（HTTP {error.status_code}），请核对对象写入与读取权限。") from None

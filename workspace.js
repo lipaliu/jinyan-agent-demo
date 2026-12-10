@@ -1,5 +1,5 @@
 import { BENCHMARKS, CHARACTERS, INITIAL_SCENES } from './data.js';
-import { selectAtlasReference, selectCharacter, selectScene, useTemplate } from './app.js';
+import { selectAtlasReference, selectCharacter, selectScene, useSavedPortrait, useTemplate } from './app.js';
 import { mountAtlas } from './atlas.js';
 import { api, el } from './generation.js';
 
@@ -15,6 +15,40 @@ const atlas = mountAtlas((reference) => {
 });
 let ownedScenes = [];
 let scenesLoading = false;
+let managed = false;
+let configuredTemplates = [];
+
+async function loadPublishedTemplates() {
+  if (!managed) return;
+  configuredTemplates = (await api('/api/templates')).items.map(item => ({ ...item, type: 'configured' }));
+  renderTemplates();
+}
+
+async function loadPortraits() {
+  if (!managed) return;
+  const { items } = await api('/api/portraits');
+  byId('savedPeople').replaceChildren(...items.map(item => {
+    const card = makeCard({
+      title: item.label, tags: '方舟授权素材', description: item.asset_id, action: '用于复刻',
+      onUse: () => { useSavedPortrait(item); go('/'); },
+    });
+    const remove = el('button', 'btn-secondary', '移除记录');
+    remove.type = 'button';
+    remove.addEventListener('click', async () => {
+      if (!confirm('移除这条保存的人物素材记录？')) return;
+      remove.disabled = true;
+      try {
+        await api('/api/portraits/' + encodeURIComponent(item.id), { method: 'DELETE' });
+        await loadPortraits();
+      } catch (error) {
+        byId('portraitMessage').textContent = error.message;
+        remove.disabled = false;
+      }
+    });
+    card.append(remove);
+    return card;
+  }));
+}
 
 function currentPath() {
   if (location.pathname === '/' && location.hash === '#runsStrip') return '/history';
@@ -37,6 +71,8 @@ function openView(path, focus = true) {
     window.scrollTo(0, 0);
   }
   if (path === '/scenes') loadScenes();
+  if (path === '/people') loadPortraits().catch(error => { byId('portraitMessage').textContent = error.message; });
+  if (path === '/trending') loadPublishedTemplates().catch(() => {});
   if (path === '/atlas') atlas.open(new URLSearchParams(location.search).get('kind'));
   window.dispatchEvent(new CustomEvent('workspace-view', { detail: path }));
 }
@@ -79,11 +115,11 @@ function makeCard({ title, tags, description, extra, gradient, image, action, on
 function renderTemplates() {
   const filter = byId('trendFilter').value;
   const query = byId('trendSearch').value.trim().toLowerCase();
-  const cards = BENCHMARKS.filter((item) => (!filter || item.type === filter)
-    && includesQuery([item.title, item.camera, item.lighting], query)).map((item) => makeCard({
+  const cards = [...configuredTemplates, ...BENCHMARKS].filter((item) => (!filter || item.type === filter)
+    && includesQuery([item.title, item.camera, item.lighting, item.brief], query)).map((item) => makeCard({
     title: item.title,
-    tags: item.type === 'transition' ? '转场变装' : '氛围感',
-    description: item.camera,
+    tags: item.type === 'configured' ? '工作台模板' : item.type === 'transition' ? '转场变装' : '氛围感',
+    description: item.brief || item.camera,
     extra: item.lighting,
     gradient: item.gradient,
     action: '使用模板',
@@ -181,3 +217,31 @@ window.addEventListener('popstate', () => openView(currentPath()));
 renderTemplates();
 renderSceneLibrary();
 openView(currentPath(), false);
+api('/api/account/session').then(session => {
+  managed = Boolean(session.user);
+  if (!managed) return;
+  byId('managedNav').hidden = false;
+  byId('workspaceAdminLink').hidden = session.user.role !== 'admin';
+  byId('portraitForm').hidden = false;
+  if (currentPath() === '/people') return loadPortraits();
+  if (currentPath() === '/trending') return loadPublishedTemplates();
+}).catch(error => { byId('generationMessage').textContent = error.message; });
+
+byId('portraitForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await api('/api/portraits', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.fromEntries(new FormData(form))) });
+    form.reset();
+    await loadPortraits();
+    byId('portraitMessage').textContent = '已保存人物素材。';
+  } catch (error) {
+    byId('portraitMessage').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});

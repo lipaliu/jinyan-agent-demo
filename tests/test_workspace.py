@@ -1,0 +1,248 @@
+from io import BytesIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from PIL import Image
+
+from jinyan_backend.api import create_app
+from jinyan_backend.console import restore_connections
+from jinyan_backend.links import resolve
+from jinyan_backend.store import Store
+from jinyan_backend.worker import Worker
+
+
+PASSWORD = "Offline-fixture-123"
+
+
+class MockArk:
+    ready = True
+
+    def __init__(self):
+        self.receipts = []
+        self.status = "running"
+
+    def check_key(self, key):
+        self.test_key = key
+
+    def create(self, payload):
+        self.receipts.append(payload)
+        return "cgt-jinyan-admin-fixture-" + str(len(self.receipts))
+
+    def query(self, ident):
+        return {"id": ident, "status": self.status, "usage": {"total_tokens": 125, "debug": "untrusted"}}
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name))
+        self.ark = MockArk()
+        self.worker = Worker(self.store, self.ark, None)
+        self.store.control.bootstrap("administrator", PASSWORD)
+        self.user = self.store.control.create_user("creator-one", PASSWORD, "user")
+        self.other = self.store.control.create_user("creator-two", PASSWORD, "user")
+        self.app = create_app(self.worker, accounts=True)
+        self.admin = self.login("administrator")
+        self.creator = self.login("creator-one")
+        self.second = self.login("creator-two")
+
+    def login(self, name):
+        client = self.app.test_client()
+        answer = client.post("/api/account/login", json={"username": name, "password": PASSWORD})
+        self.assertEqual(answer.status_code, 200, answer.json)
+        self.assertIn("HttpOnly", answer.headers["Set-Cookie"])
+        return client
+
+    def spec(self):
+        return {
+            "request_id": str(uuid4()), "title": "离线复刻", "model": "seedance-2.5", "duration": 10,
+            "garment": "米色夹克", "character": "虚构人物",
+            "references": {"video": {"url": "https://media.example.org/test.mp4"}},
+        }
+
+    def settings(self, **values):
+        original = self.store.control.settings()
+        return self.admin.put("/api/admin/settings", json={"revision": original["revision"], **values})
+
+    def image(self, client):
+        file = BytesIO()
+        Image.new("RGB", (320, 400), "red").save(file, "PNG")
+        file.seek(0)
+        answer = client.post("/api/scenes", data={"file": (file, "fixture.png")})
+        self.assertEqual(answer.status_code, 201, answer.json)
+        return answer.json["id"]
+
+    def test_sessions_roles_ownership_and_idempotency(self):
+        unsigned = self.app.test_client()
+        self.assertEqual(unsigned.get("/").location, "/login")
+        self.assertEqual(unsigned.get("/api/jobs").status_code, 401)
+        self.assertEqual(self.creator.get("/api/admin/overview").status_code, 403)
+        self.assertEqual(self.creator.get("/admin").status_code, 403)
+        with self.admin.get("/admin") as response:
+            self.assertEqual(response.status_code, 200)
+        spec = self.spec()
+        answer = self.creator.post("/api/jobs", json=spec)
+        job_id = answer.json["id"]
+        self.assertEqual(answer.status_code, 202)
+        self.assertEqual(self.creator.post("/api/jobs", json=spec).json["id"], job_id)
+        self.assertEqual(self.second.post("/api/jobs", json=spec).status_code, 409)
+        self.assertEqual(self.second.get("/api/jobs").json["jobs"], [])
+        for suffix in ("", "/video"):
+            self.assertEqual(self.second.get(f"/api/jobs/{job_id}{suffix}").status_code, 404)
+        for operation in ("cancel", "resume"):
+            self.assertEqual(self.second.post(f"/api/jobs/{job_id}/{operation}", json={}).status_code, 404)
+        self.assertEqual(self.creator.post(f"/api/jobs/{job_id}/reconcile", json={}).status_code, 403)
+        self.assertEqual(self.admin.get("/api/admin/jobs").json["items"][0]["owner"], "creator-one")
+        self.assertEqual(self.admin.get("/api/jobs").json["jobs"], [])
+        actor = self.admin.get("/api/account/session").json["user"]["id"]
+        response = self.admin.patch("/api/admin/users/" + actor, json={"role": "user", "enabled": True})
+        self.assertEqual(response.status_code, 409)
+        self.admin.patch("/api/admin/users/" + self.user["id"], json={"role": "user", "enabled": False})
+        self.assertEqual(self.creator.get("/api/jobs").status_code, 401)
+
+    def test_change_password_revokes_other_sessions(self):
+        second_session = self.login("creator-one")
+        self.assertEqual(self.creator.post("/api/account/password", json={
+            "previous": "incorrect", "replacement": "Offline-Replacement!",
+        }).status_code, 400)
+        self.assertEqual(self.creator.post("/api/account/password", json={
+            "previous": PASSWORD, "replacement": "Offline-Replacement!",
+        }).status_code, 200)
+        self.assertEqual(second_session.get("/api/jobs").status_code, 401)
+        self.assertEqual(self.creator.get("/api/jobs").status_code, 200)
+        self.assertEqual(self.app.test_client().post("/api/account/login", json={
+            "username": "creator-one", "password": "Offline-Replacement!",
+        }).status_code, 200)
+
+    def test_legacy_assets_and_jobs_attached_when_first_admin_is_created(self):
+        with tempfile.TemporaryDirectory() as folder:
+            legacy = Store(Path(folder))
+            job = legacy.create("legacy-request-id", self.spec())
+            legacy.add_asset({"id": "legacy-image", "kind": "image", "name": "image", "filename": "image.png",
+                              "mime": "image/png", "size": 1, "metadata": {}}, scene=True)
+            legacy.control.bootstrap("operator", PASSWORD)
+            principal, _ = legacy.control.login("operator", PASSWORD)
+            restored = Store(Path(folder))
+            self.assertEqual(restored.get(job["id"])["owner_id"], principal["id"])
+            self.assertEqual(restored.asset("legacy-image")["owner_id"], principal["id"])
+            self.assertEqual(len(restored.scene_assets(owner=principal["id"])), 1)
+
+    def test_private_and_shared_scene_assets(self):
+        image_id = self.image(self.creator)
+        self.assertEqual(self.second.get("/api/scenes").json["items"], [])
+        self.assertEqual(self.second.get(f"/api/scenes/{image_id}/image").status_code, 404)
+        spec = self.spec()
+        spec["references"]["scene"] = {"upload_id": image_id}
+        self.assertEqual(self.second.post("/api/jobs", json=spec).status_code, 400)
+        self.assertEqual(self.admin.patch(f"/api/admin/scenes/{image_id}", json={"shared": True}).status_code, 200)
+        with self.second.get(f"/api/scenes/{image_id}/image") as response:
+            self.assertEqual(response.status_code, 200)
+        receipt = self.second.post("/api/jobs", json=spec)
+        self.assertEqual(receipt.status_code, 202)
+        self.admin.patch(f"/api/admin/scenes/{image_id}", json={"shared": False})
+        self.assertEqual(self.second.get(f"/api/scenes/{image_id}/image").status_code, 404)
+        self.assertEqual(self.second.post("/api/jobs", json=spec).json["id"], receipt.json["id"])
+
+    def test_new_tasks_snapshot_settings_and_preserve_original_receipt(self):
+        self.assertEqual(self.settings(prompt="新任务使用这版模板", max_active=1, max_active_per_user=1).status_code, 200)
+        spec = self.spec()
+        first = self.creator.post("/api/jobs", json=spec).json["id"]
+        second = self.creator.post("/api/jobs", json=self.spec()).json["id"]
+        self.assertEqual(self.settings(prompt="更新后的模板", paused=True).status_code, 200)
+        self.assertIsNone(self.store.next_job(self.store.control.settings()))
+        self.assertEqual(self.creator.post("/api/jobs", json=self.spec()).status_code, 503)
+        self.assertEqual(self.creator.post("/api/jobs", json=spec).json["id"], first)
+        self.settings(paused=False)
+        self.assertTrue(self.worker.tick())
+        self.assertIn("新任务使用这版模板", self.ark.receipts[0]["content"][0]["text"])
+        self.assertIsNone(self.store.next_job(self.store.control.settings()))
+        self.assertEqual(self.store.get(second)["state"], "queued")
+        self.store.update(first, "provider_queued")
+        self.worker.poll(self.store.get(first))
+        self.assertEqual(self.creator.get(f"/api/jobs/{first}").json["usage"], {"total_tokens": 125})
+        self.assertEqual(self.settings(models=["seedance-2.0"], default_model="seedance-2.0").status_code, 200)
+        self.assertEqual(self.creator.get("/api/config").json["default_model"], "seedance-2.0")
+        self.assertEqual(self.creator.post("/api/jobs", json=self.spec()).status_code, 400)
+        self.assertEqual(self.creator.post("/api/jobs", json=spec).json["id"], first)
+        self.assertEqual(self.admin.put("/api/admin/settings", json={"revision": 1}).status_code, 409)
+
+    def test_credentials_validation_encrypts_and_recovers_without_echoing(self):
+        key = "offline-ark-secret-value"
+        self.assertEqual(self.creator.post("/api/admin/connection/ark", json={"key": key, "save": True}).status_code, 403)
+        self.assertEqual(self.admin.post("/api/admin/connection/ark", json={"key": key, "save": False}).status_code, 200)
+        self.assertIsNone(self.store.control.secret("ark"))
+        with patch("jinyan_backend.console.Ark", return_value=self.ark):
+            saved = self.admin.post("/api/admin/connection/ark", json={"key": key, "save": True})
+            self.assertEqual(saved.status_code, 200, saved.json)
+            reopened = Worker(Store(Path(self.temp.name)), MockArk(), None)
+            restore_connections(reopened)
+            self.assertIs(reopened.ark, self.ark)
+        self.assertNotIn(key.encode(), saved.data)
+        self.assertNotIn(key.encode(), self.admin.get("/api/admin/overview").data)
+        self.assertNotIn(key.encode(), (Path(self.temp.name) / "jinyan.sqlite3").read_bytes())
+        self.assertEqual(reopened.store.control.secret("ark"), {"key": key})
+        self.creator.post("/api/jobs", json=self.spec())
+        self.assertEqual(self.admin.post("/api/admin/connection/ark", json={"key": key, "save": True}).status_code, 409)
+        with patch("jinyan_backend.console.TosStorage.configure", return_value=Mock()) as TOS:
+            payload = dict(bucket="test-private-bucket", region="cn-shanghai", access="offline-AK-12345",
+                           secret="offline-SK-12345", save=True)
+            self.assertEqual(self.admin.post("/api/admin/connection/tos", json=payload).status_code, 200)
+            TOS.return_value.check_bucket.assert_called_once()
+
+    def test_templates_notices_feedback_diagnostics_and_link_bridge(self):
+        saved = self.admin.put("/api/admin/templates", json={
+            "title": "工作台模板", "brief": "运动风", "model": "seedance-2.5", "duration": 5,
+            "audio": False, "enabled": True,
+        })
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(self.creator.get("/api/templates").json["items"][0]["duration"], 5)
+        preview = self.admin.post("/api/admin/settings/preview", json={
+            "model": "seedance-2.5", "duration": 10, "audio": False, "prompt": "预览",
+        })
+        self.assertIn("预览".encode("utf8"), preview.json["prompt"].encode("utf8"))
+        self.assertEqual(self.ark.receipts, [])
+        self.admin.put("/api/admin/notices", json={"title": "金颜更新", "body": "公告", "published": True})
+        self.assertEqual(self.creator.get("/api/notices").json["items"][0]["title"], "金颜更新")
+        failed = self.creator.get("/api/jobs/missing")
+        ident = failed.headers["X-Request-Id"]
+        self.assertEqual(self.second.post("/api/feedback", json={"message": "测试", "request_id": ident}).status_code, 404)
+        feedback = self.creator.post("/api/feedback", json={"message": "我的任务加载失败", "request_id": ident})
+        self.assertEqual(feedback.status_code, 201, feedback.json)
+        self.admin.patch("/api/admin/feedback/" + feedback.json["id"], json={"reply": "已核对", "closed": True})
+        self.assertEqual(self.creator.get("/api/feedback").json["items"][0]["state"], "closed")
+        self.assertEqual(self.admin.get("/api/admin/operations", query_string={"q": ident}).json["items"][0]["action"],
+                         "request")
+        self.assertEqual(self.creator.post("/api/portraits", json={"label": "测试人物", "asset_id": "asset://photo-test"}).status_code, 200)
+        self.assertEqual(self.second.get("/api/portraits").json["items"], [])
+        url = "https://www.douyin.com/video/123"
+        self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 403)
+        self.settings(links_enabled=True)
+        self.store.control.save_secret("links", {"key": "offline-tikhub-key"})
+        with patch("jinyan_backend.console.links.resolve", return_value="https://v.douyinvod.com/reference.mp4") as call:
+            self.assertEqual(self.creator.post("/api/links/resolve", json={"url": url}).status_code, 200)
+            call.assert_called_once_with(url, "offline-tikhub-key")
+
+    def test_resolver_only_sends_credentials_to_provider_and_uses_main_post(self):
+        main_url = "https://v.douyinvod.com/main.mp4"
+        response = Mock(status_code=200)
+        response.iter_content.return_value = [json.dumps({"code": 200, "data": {
+            "aweme_detail": {"aweme_id": "123", "video": {"play_addr": {"url_list": [main_url]}}},
+            "recommend": {"video_url": "https://v.douyinvod.com/unrelated.mp4"},
+        }}).encode()]
+        with patch("jinyan_backend.links.requests.Session") as session:
+            client = session.return_value.__enter__.return_value
+            client.get.return_value.__enter__.return_value = response
+            self.assertEqual(resolve("https://www.douyin.com/video/123", "offline-tikhub-key"), main_url)
+            self.assertTrue(client.get.call_args.args[0].startswith("https://api.tikhub.io/"))
+            self.assertFalse(client.get.call_args.kwargs["allow_redirects"])
+            with self.assertRaises(ValueError):
+                resolve("https://www.douyin.com/video/456", "offline-tikhub-key")
+
+
+if __name__ == "__main__":
+    unittest.main()

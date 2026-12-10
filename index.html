@@ -25,7 +25,11 @@
           <a href="/scenes" data-route><span aria-hidden="true">▦</span>场景库</a>
         </nav>
       </div>
-      <div class="sidebar-foot">金颜 Agent · by mira</div>
+      <nav class="nav" aria-label="账号" id="managedNav" hidden>
+        <a href="/account">我的账号与反馈</a>
+        <a href="/admin" id="workspaceAdminLink" hidden>管理后台</a>
+      </nav>
+      <div class="sidebar-foot">金颜 Agent</div>
     </aside>
 
     <!-- Main Workspace -->
@@ -78,6 +82,7 @@
             <div class="inline-url-box">
               <input type="text" class="input" id="videoUrlInput" aria-label="参考视频地址或素材 ID" placeholder="HTTPS 视频直链或 asset:// 素材 ID" />
               <button type="button" class="btn-secondary" id="importUrlBtn">使用</button>
+              <button type="button" class="btn-secondary" id="resolveShareBtn" hidden>解析分享链接</button>
             </div>
 
             <div class="asset-footer">
@@ -401,6 +406,13 @@
 
         <section id="peopleView" data-view="/people" tabindex="-1" hidden>
           <div class="intro"><h1>我的人物</h1><p>选择人物风格，或在复刻表单填写经方舟授权的人物素材 ID。</p></div>
+          <form id="portraitForm" class="inline-url-box" hidden>
+            <input class="input" name="label" aria-label="人物名称" placeholder="人物名称" maxlength="60" required>
+            <input class="input" name="asset_id" aria-label="已授权的方舟素材 ID" placeholder="已授权的方舟素材 ID" maxlength="130" required>
+            <button class="btn-secondary">保存人物素材</button>
+          </form>
+          <p id="portraitMessage" class="field-hint" role="status"></p>
+          <div class="catalog-grid" id="savedPeople"></div>
           <div class="catalog-grid" id="peopleGrid"></div>
         </section>
       </main>

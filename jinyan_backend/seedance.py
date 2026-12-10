@@ -44,7 +44,7 @@ def public_https(value):
     return parts
 
 
-def create_payload(spec, references):
+def create_payload(spec, references, *, prompt=""):
     video = references["video"]
     has_pose_image = "pose" in references
     motion = (
@@ -55,6 +55,8 @@ def create_payload(spec, references):
     text = (
         f"创作一支全新的竖屏时尚短片。{motion}避免复刻原片水印、文字、品牌标识和具体人物身份。"
     )
+    if prompt:
+        text += f" 工作台创作规范：{prompt}。"
     if spec.get("brief"):
         text += f" 复刻要求：{spec['brief']}。"
     if spec.get("character"):

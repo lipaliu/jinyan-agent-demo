@@ -1,25 +1,28 @@
-"""Local single-user HTTP API for the JinYan workbench."""
+"""JinYan workbench HTTP API."""
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
-from threading import Lock
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from flask import Flask, abort, g, jsonify, redirect, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
 from .media import DEFAULT_TOS_REGION, MIB, VIDEO_LIMIT, TosStorage, model_video_constraints, save_upload
 from .seedance import MODELS, TASK_ID, ArkError, public_https
-from .store import JOB_GROUPS, RequestConflict
+from .store import JOB_GROUPS, QueueFull, RequestConflict
+from .control import SettingsConflict
+from .console import COOKIE, register_console
 from .worker import view_job
 
 
 STATIC = {
     "index.html", "app.js", "atlas.js", "generation.js", "workspace.js", "data.js", "mannequin3d.js", "styles.css",
+    "console.css", "console.js",
 }
 VIEWS = {"trending", "atlas", "history", "scenes", "people"}
+CONSOLE_VIEWS = {"login", "account", "admin"}
 BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
 SOCIAL_SITES = ("xiaohongshu.com", "xhslink.com", "douyin.com", "tiktok.com", "bilibili.com")
@@ -122,7 +125,7 @@ def read_spec(store, body):
     return req_id, spec
 
 
-def create_app(worker, *, worker_alive=None):
+def create_app(worker, *, worker_alive=None, accounts=True, secure_cookie=False):
     static_dir = Path(__file__).resolve().parent.parent
     app = Flask(__name__, static_folder=None)
     app.config.update(
@@ -130,17 +133,36 @@ def create_app(worker, *, worker_alive=None):
         MAX_CONTENT_LENGTH=VIDEO_LIMIT + MIB, MAX_FORM_PARTS=4, MAX_FORM_MEMORY_SIZE=128 * 1024,
     )
     store = worker.store
-    credential_lock = Lock()
+    credential_lock = worker.credentials_lock
+    worker.managed = accounts
+    if accounts:
+        register_console(app, worker, secure_cookie=secure_cookie, worker_alive=worker_alive)
+    else:
+        with store.connection() as db:
+            if db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                raise ValueError("已启用账号的数据目录不能用于单人演示。")
+        app.get("/api/account/session")(lambda: jsonify(enabled=False, user=None))
 
     @app.before_request
     def local_only():
+        g.user = None
         if not request.path.startswith("/api/"):
             return
+        g.request_id = uuid4().hex
         if request.remote_addr not in ("127.0.0.1", "::1"):
             abort(403, "金颜预览仅供本机使用。")
         origin = request.headers.get("Origin")
         if request.headers.get("Sec-Fetch-Site") == "cross-site" or (origin and origin != request.host_url.rstrip("/")):
             abort(403, "仅接受本站的 API 请求。")
+        if not accounts:
+            return
+        g.user = store.control.session(request.cookies.get(COOKIE))
+        if request.path in ("/api/health", "/api/ready", "/api/account/session", "/api/account/login"):
+            return
+        if not g.user:
+            abort(401, "请先登录金颜。")
+        if request.path.startswith("/api/admin/") and g.user["role"] != "admin":
+            abort(403, "需要管理员权限。")
 
     @app.after_request
     def response_headers(response):
@@ -149,6 +171,14 @@ def create_app(worker, *, worker_alive=None):
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+            if ident := g.get("request_id"):
+                response.headers["X-Request-Id"] = ident
+                if accounts and g.user and response.status_code >= 400:
+                    try:
+                        route = request.url_rule.rule if request.url_rule else "unknown"
+                        store.control.log(g.user["id"], "request", ident, f"{request.method} {route} {response.status_code}")
+                    except sqlite3.Error:
+                        app.logger.warning("Could not save the request record %s", ident)
         return response
 
     @app.errorhandler(HTTPException)
@@ -162,9 +192,32 @@ def create_app(worker, *, worker_alive=None):
     def invalid(error):
         return jsonify(error=str(error)), 400
 
+    @app.errorhandler(SettingsConflict)
+    def conflict(error):
+        return jsonify(error=str(error)), 409
+
+    @app.errorhandler(QueueFull)
+    def full(error):
+        return jsonify(error=str(error)), 429
+
     @app.get("/")
     @app.get("/<path:filename>")
     def frontend(filename="index.html"):
+        if filename in CONSOLE_VIEWS:
+            if not accounts:
+                abort(404)
+            user = store.control.session(request.cookies.get(COOKIE))
+            if filename == "login" and user:
+                return redirect("/")
+            if filename != "login" and not user:
+                return redirect("/login")
+            if filename == "admin" and user["role"] != "admin":
+                abort(403)
+            response = send_from_directory(static_dir, "console.html", max_age=0)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        if accounts and (filename == "index.html" or filename in VIEWS) and not store.control.session(request.cookies.get(COOKIE)):
+            return redirect("/login")
         if filename in VIEWS:
             filename = "index.html"
         if filename not in STATIC:
@@ -190,13 +243,20 @@ def create_app(worker, *, worker_alive=None):
 
     @app.get("/api/config")
     def config():
-        return jsonify(
+        result = dict(
             provider="火山方舟", models=list(MODELS), generation_ready=worker.ark.ready,
             local_video_ready=worker.storage is not None,
         )
+        if accounts:
+            settings = store.control.settings()
+            result.update({key: settings[key] for key in ("models", "default_model", "default_duration", "default_audio", "paused")})
+            result.update(managed=True, links_enabled=settings["links_enabled"] and store.control.has_secret("links"))
+        return jsonify(result)
 
     @app.post("/api/config/ark")
     def register_ark_key():
+        if accounts:
+            abort(404)
         request.max_content_length = 1024
         payload = request.get_json()
         key = payload.get("key") if isinstance(payload, dict) else None
@@ -213,6 +273,8 @@ def create_app(worker, *, worker_alive=None):
 
     @app.post("/api/config/tos")
     def register_tos():
+        if accounts:
+            abort(404)
         request.max_content_length = 16 * 1024
         payload = request.get_json()
         if not isinstance(payload, dict):
@@ -238,7 +300,7 @@ def create_app(worker, *, worker_alive=None):
 
     @app.get("/api/scenes")
     def scenes():
-        return jsonify(items=[scene_view(item) for item in store.scene_assets()])
+        return jsonify(items=[scene_view(item) for item in store.scene_assets(owner=g.user["id"] if g.user else None)])
 
     @app.post("/api/scenes")
     def add_scene():
@@ -246,11 +308,12 @@ def create_app(worker, *, worker_alive=None):
         upload = request.files.get("file")
         if not upload or not upload.filename:
             abort(400, "请先选择场景图片。")
-        return jsonify(scene_view(save_upload(store, "image", upload, scene=True))), 201
+        return jsonify(scene_view(save_upload(store, "image", upload, scene=True, owner=g.user["id"] if g.user else None))), 201
 
     @app.get("/api/scenes/<asset_id>/image")
     def scene_image(asset_id):
-        items = store.scene_assets(asset_id)
+        owner = g.user["id"] if g.user and g.user["role"] != "admin" else None
+        items = store.scene_assets(asset_id, owner=owner)
         if not items:
             abort(404, "未找到该场景图片。")
         item = items[0]
@@ -265,21 +328,34 @@ def create_app(worker, *, worker_alive=None):
         kind = request.form.get("kind")
         if kind not in ("video", "image") or not upload or not upload.filename:
             abort(400, "请选择要上传的素材文件和类型。")
-        item = save_upload(store, kind, upload)
+        item = save_upload(store, kind, upload, owner=g.user["id"] if g.user else None)
         return jsonify({key: item[key] for key in ("id", "name", "kind", "size", "metadata")}), 201
 
     @app.post("/api/jobs")
     def create():
         request.max_content_length = 32 * 1024
+        owner = g.user["id"] if g.user else None
         req_id, spec = read_spec(store, request.get_json())
         try:
-            job = store.request_receipt(req_id, spec)
-            if job is None:
-                if not worker.ark.ready:
-                    abort(503, "尚未配置金颜的火山方舟 API Key。")
-                if "upload_id" in spec["references"]["video"] and worker.storage is None:
-                    abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
-                job = store.create(req_id, spec)
+            with credential_lock:
+                job = store.request_receipt(req_id, spec, owner=owner)
+                if job is None:
+                    if owner:
+                        for role, reference in spec["references"].items():
+                            if upload_id := reference.get("upload_id"):
+                                asset = store.asset(upload_id)
+                                if not asset or asset["owner_id"] != owner and not (role == "scene" and asset["shared"]):
+                                    abort(400, "找不到可用于此任务的参考素材。")
+                    config = store.control.settings() if accounts else None
+                    if config and config["paused"]:
+                        abort(503, "工作台已暂停接收新任务。")
+                    if config and spec["model"] not in config["models"]:
+                        abort(400, "该模型已停用，请重新选择模型。")
+                    if not worker.ark.ready:
+                        abort(503, "尚未配置金颜的火山方舟 API Key。")
+                    if "upload_id" in spec["references"]["video"] and worker.storage is None:
+                        abort(503, "本地视频需要私有 TOS，或改用 HTTPS 文件直链、方舟素材 ID。")
+                    job = store.create(req_id, spec, owner=owner, config=config)
         except RequestConflict:
             abort(409, "这个请求单号已用于不同的任务。")
         return jsonify(view_job(job)), 202
@@ -304,7 +380,8 @@ def create_app(worker, *, worker_alive=None):
             if offset or not re.fullmatch(r"[a-f0-9]{32}", key) or not math.isfinite(timestamp):
                 abort(400, "任务列表游标无效。")
             before = (timestamp, key)
-        rows = store.history(51, offset, states=JOB_GROUPS.get(status, ()), search=search, before=before)
+        rows = store.history(51, offset, states=JOB_GROUPS.get(status, ()), search=search, before=before,
+                             owner=g.user["id"] if g.user else None)
         page = rows[:50]
         last = page[-1] if len(rows) > 50 else None
         return jsonify(
@@ -315,8 +392,10 @@ def create_app(worker, *, worker_alive=None):
 
     def job_or_404(job_id):
         job = store.get(job_id)
-        if not job:
+        if not job or g.user and job["owner_id"] != g.user["id"] and g.user["role"] != "admin":
             abort(404, "没有找到该任务。")
+        if g.user and job["owner_id"] != g.user["id"]:
+            store.control.log(g.user["id"], "admin_job_access", job_id, request.url_rule.rule)
         return job
 
     @app.get("/api/jobs/<job_id>")
@@ -342,6 +421,8 @@ def create_app(worker, *, worker_alive=None):
 
     @app.post("/api/jobs/<job_id>/reconcile")
     def reconcile(job_id):
+        if accounts and g.user["role"] != "admin":
+            abort(403, "关联待核对的方舟单号需要管理员处理。")
         job = job_or_404(job_id)
         request.max_content_length = 1024
         payload = request.get_json()
@@ -375,9 +456,9 @@ def create_app(worker, *, worker_alive=None):
 
     @app.get("/api/jobs/<job_id>/video")
     def video(job_id):
-        job = store.get(job_id)
+        job = job_or_404(job_id)
         path = store.output(job_id)
-        if not job or job["state"] != "succeeded" or not path.is_file():
+        if job["state"] != "succeeded" or not path.is_file():
             abort(404, "成片还不可用。")
         return send_file(
             path, mimetype="video/mp4", conditional=True, as_attachment=request.args.get("download") == "1",

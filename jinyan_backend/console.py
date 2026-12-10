@@ -1,0 +1,380 @@
+"""Admin and account HTTP endpoints for the managed workbench."""
+import json
+import os
+import re
+import shutil
+import time
+from uuid import uuid4
+
+from flask import Blueprint, abort, g, jsonify, request
+
+from . import links
+from .control import safe_user
+from .media import DEFAULT_TOS_REGION, TosStorage
+from .seedance import MODELS, Ark, ArkError, create_payload
+from .store import JOB_GROUPS
+from .worker import view_job
+
+
+COOKIE = "jinyan_session"
+IDENTIFIER = re.compile(r"[a-f0-9]{32}")
+ASSET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,123}")
+KEY_FORMAT = re.compile(r"[A-Za-z0-9_.-]{12,256}")
+SERVICE_TOKEN = re.compile(r"[A-Za-z0-9+/=_.-]{8,256}")
+BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+
+
+def data():
+    request.max_content_length = 32768
+    body = request.get_json()
+    if not isinstance(body, dict):
+        abort(400, "请提交有效的配置数据。")
+    return body
+
+
+def field(body, key, limit, *, required=True):
+    value = body.get(key, "")
+    if not isinstance(value, str) or len(value.strip()) > limit or (required and not value.strip()):
+        raise ValueError(f"{key} 格式不正确或超出允许长度。")
+    return value.strip()
+
+
+def flag(body, key):
+    value = body.get(key)
+    if type(value) is not bool:
+        raise ValueError(f"{key} 配置无效。")
+    return value
+
+
+def tos_candidate(body):
+    bucket = field(body, "bucket", 63)
+    region = field(body, "region", 32, required=False) or DEFAULT_TOS_REGION
+    access = field(body, "access", 256)
+    secret = field(body, "secret", 256)
+    token = field(body, "token", 8192, required=False) or None
+    if not BUCKET.fullmatch(bucket) or not SERVICE_TOKEN.fullmatch(access) or not SERVICE_TOKEN.fullmatch(secret):
+        raise ValueError("TOS 桶名或访问凭据格式不正确。")
+    return dict(bucket=bucket, region=region, access=access, secret=secret, token=token)
+
+
+def restore_connections(worker):
+    control = worker.store.control
+    if saved := control.secret("ark"):
+        worker.ark = Ark(saved["key"])
+    if saved := control.secret("tos"):
+        worker.storage = TosStorage.configure(**saved)
+
+
+def register_console(app, worker, *, secure_cookie=False, worker_alive=None):
+    console = Blueprint("workspace", __name__)
+    store = worker.store
+    control = store.control
+
+    def rows(sql, args=()):
+        with store.connection() as db:
+            return [dict(row) for row in db.execute(sql, args)]
+
+    def write(sql, args=()):
+        with store.connection() as db:
+            return db.execute(sql, args).rowcount
+
+    def audit(action, target="", detail=""):
+        control.log(g.user["id"], action, target, detail)
+
+    def item_id(body):
+        ident = body.get("id") or uuid4().hex
+        if not isinstance(ident, str) or not IDENTIFIER.fullmatch(ident):
+            raise ValueError("记录编号无效。")
+        return ident
+
+    @console.get("/api/account/session")
+    def account_session():
+        return jsonify(enabled=True, user=g.user)
+
+    @console.post("/api/account/login")
+    def account_login():
+        body = data()
+        session = control.login(body.get("username"), body.get("password"))
+        if session is False:
+            abort(429, "登录尝试过多，请十分钟后再试。")
+        if session is None:
+            abort(401, "账号或密码有误，或者账号已停用。")
+        user, token = session
+        control.logout(request.cookies.get(COOKIE))
+        response = jsonify(user=user)
+        response.set_cookie(COOKIE, token, max_age=43200, httponly=True, secure=secure_cookie or request.is_secure,
+                            samesite="Strict", path="/")
+        control.log(user["id"], "login")
+        return response
+
+    @console.post("/api/account/logout")
+    def account_logout():
+        control.logout(request.cookies.get(COOKIE))
+        response = jsonify(ok=True)
+        response.delete_cookie(COOKIE, path="/", httponly=True, samesite="Strict",
+                               secure=secure_cookie or request.is_secure)
+        return response
+
+    @console.post("/api/account/password")
+    def account_password():
+        body = data()
+        control.change_password(g.user["id"], request.cookies[COOKIE], body.get("previous"), body.get("replacement"))
+        audit("password_change")
+        return jsonify(ok=True)
+
+    @console.get("/api/admin/overview")
+    def overview():
+        disk = shutil.disk_usage(store.root)
+        saved = {row["service"] for row in rows("SELECT service FROM service_secrets")}
+        usage = rows("""SELECT count(task_id) AS receipts, count(provider_usage) AS with_usage
+                        FROM jobs WHERE task_id IS NOT NULL""")[0]
+        return jsonify(
+            services={"ark": worker.ark.ready, "tos": worker.storage is not None, "links": "links" in saved,
+                      "worker": worker_alive() if worker_alive is not None else None, "database": True},
+            disk={"free": disk.free, "total": disk.total}, settings=control.settings(),
+            jobs={row["state"]: row["count"] for row in rows("SELECT state,count(*) AS count FROM jobs GROUP BY state")},
+            tos={"bucket": worker.storage.bucket, "region": getattr(worker.storage, "region", None)}
+            if worker.storage else None, persisted=sorted(saved), usage=usage,
+        )
+
+    @console.put("/api/admin/settings")
+    def update_settings():
+        result = control.save_settings(data())
+        audit("settings", str(result["revision"]))
+        return jsonify(result)
+
+    @console.post("/api/admin/settings/preview")
+    def preview_prompt():
+        body = data()
+        model = body.get("model")
+        duration = body.get("duration")
+        if not isinstance(model, str) or model not in MODELS or type(duration) is not int or duration not in (5, 10, 15):
+            abort(400, "请选择金颜支持的模型和时长。")
+        payload = create_payload(
+            {"model": model, "duration": duration, "audio": flag(body, "audio"), "grain": False, "lock_hair": True,
+             "garment": "示例穿搭", "character": "示例虚构人物", "brief": field(body, "brief", 120, required=False)},
+            {"video": "https://example.invalid/reference.mp4"},
+            prompt=field(body, "prompt", 3000, required=False),
+        )
+        return jsonify(prompt=payload["content"][0]["text"], model=payload["model"],
+                       duration=payload["duration"], ratio=payload["ratio"], resolution=payload["resolution"])
+
+    @console.post("/api/admin/connection/<service>")
+    def connection(service):
+        body = data()
+        save = flag(body, "save")
+        try:
+            with worker.credentials_lock:
+                if service == "ark":
+                    key = field(body, "key", 256)
+                    if not KEY_FORMAT.fullmatch(key):
+                        raise ValueError("请填写有效的方舟 API Key。")
+                    # List-only verification never creates a chargeable video task.
+                    worker.ark.check_key(key)
+                    if save:
+                        open_jobs = rows("SELECT 1 FROM jobs WHERE state IN ("
+                                         "'queued','preparing','submitting','provider_queued','running','downloading',"
+                                         "'submit_unknown','query_failed','archive_failed') LIMIT 1")
+                        if worker.ark.ready and open_jobs:
+                            abort(409, "还有正在处理或可恢复的任务，处理完成后再切换方舟凭据。")
+                        control.save_secret("ark", {"key": key})
+                        worker.ark = Ark(key)
+                    detail = "方舟任务查询通过"
+                elif service == "tos":
+                    settings = tos_candidate(body)
+                    storage = TosStorage.configure(**settings)
+                    storage.check_bucket()
+                    if save:
+                        open_jobs = rows("SELECT 1 FROM jobs WHERE state IN ('queued','preparing','submitting') LIMIT 1")
+                        if worker.storage is not None and open_jobs:
+                            abort(409, "还有待提交的任务，提交完成后再切换 TOS 桶。")
+                        control.save_secret("tos", settings)
+                        worker.storage = storage
+                    detail = "TOS Bucket 检查通过"
+                elif service == "links":
+                    if not save:
+                        abort(400, "保存后可在复刻页使用一条公开作品链接验证解析能力。")
+                    key = field(body, "key", 256)
+                    if not KEY_FORMAT.fullmatch(key):
+                        raise ValueError("请填写有效的链接解析 Key。")
+                    control.save_secret("links", {"key": key})
+                    detail = "凭据已保存，尚未发起解析调用"
+                else:
+                    abort(404)
+            audit("connection_save" if save else "connection_test", service)
+            return jsonify(message=detail)
+        except ArkError as error:
+            abort(400 if error.status in (400, 401, 403) else 502, str(error))
+
+    @console.get("/api/admin/users")
+    def users():
+        return jsonify(items=[safe_user(row) for row in rows("SELECT * FROM users ORDER BY username")])
+
+    @console.post("/api/admin/users")
+    def create_user():
+        body = data()
+        user = control.create_user(body.get("username"), body.get("password"), body.get("role"))
+        audit("user_create", user["id"])
+        return jsonify(user), 201
+
+    @console.patch("/api/admin/users/<ident>")
+    def update_user(ident):
+        body = data()
+        user = control.set_user(ident, role=body.get("role"), enabled=body.get("enabled"), password=body.get("password"))
+        if not user:
+            abort(404, "账号不存在。")
+        audit("user_update", ident)
+        return jsonify(user)
+
+    @console.get("/api/admin/jobs")
+    def all_jobs():
+        status = request.args.get("status", "")
+        if status and status not in JOB_GROUPS:
+            abort(400, "任务筛选无效。")
+        offset = request.args.get("offset", 0, type=int)
+        if not 0 <= offset < 2**63:
+            abort(400, "任务偏移量无效。")
+        jobs = store.history(51, offset, states=JOB_GROUPS.get(status, ()),
+                             search=request.args.get("q", "")[:160], owner=request.args.get("owner") or None)
+        owners = {row["id"]: row["username"] for row in rows("SELECT id,username FROM users")}
+        return jsonify(items=[{**view_job(job), "owner": owners.get(job["owner_id"], "历史任务")} for job in jobs[:50]],
+                       next_offset=offset + 50 if len(jobs) > 50 else None)
+
+    @console.get("/api/templates")
+    def available_templates():
+        enabled_models = control.settings()["models"]
+        return jsonify(items=[item for item in rows("SELECT * FROM templates WHERE enabled=1 ORDER BY updated_at DESC")
+                              if item["model"] in enabled_models])
+
+    @console.get("/api/admin/templates")
+    def all_templates():
+        return jsonify(items=rows("SELECT * FROM templates ORDER BY updated_at DESC"))
+
+    @console.put("/api/admin/templates")
+    def save_template():
+        body = data()
+        ident = item_id(body)
+        model = body.get("model")
+        duration = body.get("duration")
+        if not isinstance(model, str) or model not in MODELS or type(duration) is not int or duration not in (5, 10, 15):
+            abort(400, "请选择金颜支持的模型和时长。")
+        values = (ident, field(body, "title", 60), field(body, "brief", 120), model,
+                  duration, flag(body, "audio"), flag(body, "enabled"), time.time())
+        write("""INSERT INTO templates VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                  title=excluded.title,brief=excluded.brief,model=excluded.model,duration=excluded.duration,
+                  audio=excluded.audio,enabled=excluded.enabled,updated_at=excluded.updated_at""", values)
+        audit("template_save", ident)
+        return jsonify(id=ident)
+
+    @console.get("/api/notices")
+    def notices():
+        return jsonify(items=rows("SELECT * FROM notices WHERE published=1 ORDER BY updated_at DESC LIMIT 30"))
+
+    @console.get("/api/admin/notices")
+    def all_notices():
+        return jsonify(items=rows("SELECT * FROM notices ORDER BY updated_at DESC LIMIT 100"))
+
+    @console.put("/api/admin/notices")
+    def save_notice():
+        body = data()
+        ident = item_id(body)
+        values = (ident, field(body, "title", 80), field(body, "body", 3000), flag(body, "published"), time.time())
+        write("""INSERT INTO notices VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                  body=excluded.body,published=excluded.published,updated_at=excluded.updated_at""", values)
+        audit("notice_save", ident)
+        return jsonify(id=ident)
+
+    @console.get("/api/feedback")
+    def my_feedback():
+        return jsonify(items=rows("SELECT * FROM feedback WHERE owner_id=? ORDER BY updated_at DESC LIMIT 50", (g.user["id"],)))
+
+    @console.post("/api/feedback")
+    def add_feedback():
+        body = data()
+        job_id = field(body, "job_id", 32, required=False) or None
+        request_id = field(body, "request_id", 32, required=False) or None
+        if job_id and not rows("SELECT 1 FROM jobs WHERE id=? AND owner_id=?", (job_id, g.user["id"])):
+            abort(404, "未找到自己的关联任务。")
+        if request_id and not rows("SELECT 1 FROM operations WHERE action='request' AND target=? AND actor=?",
+                                   (request_id, g.user["id"])):
+            abort(404, "未找到自己的请求编号。")
+        ident = uuid4().hex
+        write("INSERT INTO feedback(id,owner_id,message,job_id,request_id,updated_at) VALUES (?,?,?,?,?,?)",
+              (ident, g.user["id"], field(body, "message", 2000), job_id, request_id, time.time()))
+        return jsonify(id=ident), 201
+
+    @console.get("/api/admin/feedback")
+    def all_feedback():
+        return jsonify(items=rows("SELECT feedback.*,users.username FROM feedback JOIN users ON users.id=owner_id "
+                                  "ORDER BY updated_at DESC LIMIT 100"))
+
+    @console.patch("/api/admin/feedback/<ident>")
+    def reply(ident):
+        body = data()
+        state = "closed" if flag(body, "closed") else "open"
+        if not write("UPDATE feedback SET reply=?,state=?,updated_at=? WHERE id=?",
+                     (field(body, "reply", 2000, required=False), state, time.time(), ident)):
+            abort(404)
+        audit("feedback_reply", ident)
+        return jsonify(ok=True)
+
+    @console.get("/api/admin/operations")
+    def operations():
+        target = request.args.get("q", "")[:120]
+        return jsonify(items=rows(
+            "SELECT operations.*,users.username FROM operations LEFT JOIN users ON users.id=actor "
+            "WHERE (?='' OR instr(target,?)>0 OR instr(action,?)>0) ORDER BY operations.id DESC LIMIT 100",
+            (target, target, target),
+        ))
+
+    @console.get("/api/admin/assets")
+    def assets():
+        return jsonify(scenes=store.scene_assets(),
+                       portraits=rows("SELECT portraits.*,users.username FROM portraits JOIN users "
+                                      "ON users.id=owner_id ORDER BY label LIMIT 300"))
+
+    @console.patch("/api/admin/scenes/<ident>")
+    def share_scene(ident):
+        if not write("UPDATE scenes SET shared=? WHERE asset_id=?", (flag(data(), "shared"), ident)):
+            abort(404)
+        audit("scene_visibility", ident)
+        return jsonify(ok=True)
+
+    @console.get("/api/portraits")
+    def portraits():
+        return jsonify(items=rows("SELECT id,label,asset_id FROM portraits WHERE owner_id=? ORDER BY label", (g.user["id"],)))
+
+    @console.post("/api/portraits")
+    def add_portrait():
+        body = data()
+        asset_id = field(body, "asset_id", 130).removeprefix("asset://")
+        if not ASSET_ID.fullmatch(asset_id):
+            abort(400, "请填写在方舟已授权的人物素材 ID。")
+        write("INSERT INTO portraits VALUES (?,?,?,?) ON CONFLICT(owner_id,asset_id) DO UPDATE SET label=excluded.label",
+              (uuid4().hex, g.user["id"], field(body, "label", 60), asset_id))
+        return jsonify(ok=True)
+
+    @console.delete("/api/portraits/<ident>")
+    @console.delete("/api/admin/portraits/<ident>")
+    def remove_portrait(ident):
+        administrator = request.path.startswith("/api/admin/")
+        if not write("DELETE FROM portraits WHERE id=? AND (? OR owner_id=?)", (ident, administrator, g.user["id"])):
+            abort(404)
+        if administrator:
+            audit("portrait_remove", ident)
+        return jsonify(ok=True)
+
+    @console.post("/api/links/resolve")
+    def resolve_link():
+        if not control.settings()["links_enabled"]:
+            abort(403, "链接解析未启用，请上传视频文件。")
+        if not (config := control.secret("links")):
+            abort(503, "管理员尚未配置链接解析。")
+        url = field(data(), "url", 1800)
+        links.source(url)
+        returned = links.resolve(url, config["key"])
+        audit("link_resolved", "share")
+        return jsonify(url=returned)
+
+
+    app.register_blueprint(console)
